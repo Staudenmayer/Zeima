@@ -1,7 +1,7 @@
 // Presence on the shared database: two (or three) API replicas against one test database with the PostgreSQL bus.
 
 import { sql } from 'drizzle-orm'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { schema } from '../src/db/index.ts'
 import { BUS_CHANNEL, decode, encode, PgBus } from '../src/plugins/bus.ts'
 import type { Db } from '../src/db/index.ts'
@@ -186,11 +186,22 @@ describe.skipIf(!(await reachable()))('presence across replicas', () => {
     expect(await list(a, CAROL)).toEqual([])
     expect(await count('presence')).toBe(0)
     await put(a, BOB, { state: 'online' })
-    await database.db.execute(sql`update presence set seen = ${Date.now() - TTL_MS - 1_000}`)
-    expect(await list(a, CAROL)).toEqual([])
-    expect(await count('presence')).toBe(1) // hidden, not yet swept
-    await a.presence.sweep()
-    expect(await count('presence')).toBe(0)
+    // The background sweeps of both replicas (300 ms here) would delete the expired row between the update and the count:
+    // they are turned off for this check, and the sweep is run by hand.
+    const sweepA = a.presence.sweep.bind(a.presence)
+    const quiet = vi.spyOn(a.presence, 'sweep').mockResolvedValue(undefined as never)
+    const quietB = vi.spyOn(b.presence, 'sweep').mockResolvedValue(undefined as never)
+    try {
+      await sleep(100) // a sweep that was already running is done
+      await database.db.execute(sql`update presence set seen = ${Date.now() - TTL_MS - 1_000}`)
+      expect(await list(a, CAROL)).toEqual([])
+      expect(await count('presence')).toBe(1) // hidden, not yet swept
+      await sweepA()
+      expect(await count('presence')).toBe(0)
+    } finally {
+      quiet.mockRestore()
+      quietB.mockRestore()
+    }
     await clean()
   })
 

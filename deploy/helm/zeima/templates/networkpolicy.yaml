@@ -77,6 +77,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: {{ .Release.Name }}-keycloak
+        # The migration Job (templates/migrate-job.yaml).
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Release.Name }}-migrate
       ports:
         - { port: 5432, protocol: TCP }
 {{- end }}

@@ -20,6 +20,11 @@ metadata:
   labels: {{- include "zeima.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.api.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.api.strategy.maxUnavailable }}
+      maxSurge: {{ .Values.api.strategy.maxSurge }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ .Release.Name }}-api
@@ -32,8 +37,38 @@ spec:
         # A changed list of profiles restarts the API.
         checksum/jurisdictions: {{ .Values.jurisdictions.files | toYaml | sha256sum }}
     spec:
+      # Longer than the preStop sleep + SHUTDOWN_DRAIN_MS + the HTTP drain + the reconcile wait (values.yaml).
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
       # Nothing in the pod talks to the Kubernetes API.
       automountServiceAccountToken: false
+      {{- if .Values.api.topologySpreadConstraints.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Release.Name }}-api
+      {{- end }}
+      {{- if .Values.api.podAntiAffinity }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.api.podAntiAffinity "required" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ .Release.Name }}-api
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: {{ .Release.Name }}-api
+          {{- end }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -51,6 +86,17 @@ spec:
             - { name: NODE_ENV, value: production }
             - { name: DEPLOYMENT_MODE, value: self_hosted }
             - { name: INTERNAL_PORT, value: "3001" }
+            - { name: RUN_MIGRATIONS_ON_START, value: {{ include "zeima.migrateInApi" . | quote }} }
+            - { name: SHUTDOWN_DRAIN_MS, value: {{ .Values.api.shutdownDrainMs | quote }} }
+            - { name: RATE_LIMIT_REPLICA_DIVISOR, value: {{ include "zeima.divisor" . | quote }} }
+            - { name: DB_OWNER_POOL_MAX, value: {{ .Values.api.dbOwnerPoolMax | quote }} }
+            - { name: DB_TENANT_POOL_MAX, value: {{ .Values.api.dbTenantPoolMax | quote }} }
+            {{- if .Values.api.busDatabaseUrlSecretKey }}
+            - name: BUS_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: {{ .Values.api.busDatabaseUrlSecretKey }} } }
+            {{- else if .Values.api.busDatabaseUrl }}
+            - { name: BUS_DATABASE_URL, value: {{ .Values.api.busDatabaseUrl | quote }} }
+            {{- end }}
             - { name: TRUST_PROXY, value: {{ .Values.api.trustProxy | quote }} }
             - { name: PUBLIC_URL, value: {{ $public | quote }} }
             - name: POSTGRES_PASSWORD
@@ -81,9 +127,18 @@ spec:
           ports:
             - { name: http, containerPort: 3000 }
             - { name: internal, containerPort: 3001 }
+          # The load balancer must stop sending work before the process closes its connections: sleep through the
+          # endpoint removal, then SIGTERM starts the API's own drain (/readyz answers 503 for SHUTDOWN_DRAIN_MS).
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", {{ .Values.api.preStopSleepSeconds | quote }}] }
+          # Ready = the database answers and the pod is not draining (Keycloak is not required).
           readinessProbe:
             httpGet: { path: /readyz, port: http }
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          # Liveness never depends on the database or Keycloak: restarting the API would not fix either.
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             periodSeconds: 30
@@ -121,3 +176,16 @@ spec:
       {{- with .Values.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- if and .Values.api.podDisruptionBudget.enabled (gt (int .Values.api.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {{- include "zeima.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.api.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Release.Name }}-api
+{{- end }}

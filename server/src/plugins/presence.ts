@@ -20,6 +20,7 @@ import fp from 'fastify-plugin'
 import type { Db } from '../db/index.ts'
 import { schema } from '../db/index.ts'
 import { CoalescedWarn } from './bus.ts'
+import { sweepQuotaCounters } from './quota.ts'
 
 export const PRESENCE_STATES = ['online', 'in_meeting', 'traveling', 'away'] as const
 export type PresenceState = (typeof PRESENCE_STATES)[number]
@@ -389,6 +390,8 @@ export class PresenceBoard {
     await db.execute(sql`delete from replica where heartbeat_at < ${this.ago(this.timing.deadMs)}`)
     take(await db.execute(sql`delete from presence p where not ${this.live(sql`p.user_id`, this.timing.deadMs)} returning p.org_id`))
     this.announce(orgs)
+    // The shared budgets' old windows (quota.ts): same cadence, same safety (a delete that does nothing the second time).
+    await sweepQuotaCounters(db)
   }
 
   /** Graceful shutdown: this replica's sockets are gone, so are its rows, and the people with no socket elsewhere. */

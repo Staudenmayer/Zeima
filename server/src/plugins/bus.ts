@@ -184,6 +184,8 @@ export class PgBus extends BaseBus implements Bus {
   private loud = false
   private pingSeq = 0
   private pingInFlight = false
+  /** An own ping came back since the last one was sent (it can come back before the notify call itself reports success). */
+  private echoed = false
   private replaced = 0
   private everListened = false
   private closed = false
@@ -346,6 +348,7 @@ export class PgBus extends BaseBus implements Bus {
    */
   private ping() {
     if (this.closed || this.pongTimer || this.pingInFlight) return
+    this.echoed = false
     const done = this.send({ k: 'ping' })
     if (!done) return // not sent (too many waiting): nothing to expect
     const seq = ++this.pingSeq
@@ -364,6 +367,7 @@ export class PgBus extends BaseBus implements Bus {
         clearTimeout(guard)
         if (this.pingSeq !== seq || !this.pingInFlight || this.closed) return
         this.pingInFlight = false
+        if (this.echoed) return // the echo beat the notify's own answer: nothing left to wait for
         this.pongTimer = setTimeout(() => {
           this.pongTimer = null
           void this.pongMissed()
@@ -422,6 +426,7 @@ export class PgBus extends BaseBus implements Bus {
     if (decoded.message.k === 'ping') {
       // Only our own pings count, and they do nothing but prove the connection listens.
       if (decoded.src === this.src) {
+        this.echoed = true
         if (this.pongTimer) clearTimeout(this.pongTimer)
         this.pongTimer = null
         if (this.pingMissed) this.o.log.info('bus: ping came back, the listening connection works')

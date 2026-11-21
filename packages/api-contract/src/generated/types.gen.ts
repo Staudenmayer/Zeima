@@ -65,6 +65,9 @@ export type GetReadyzErrors = {
         info?: {
             [key: string]: 'ok' | 'error';
         };
+        reasons?: {
+            [key: string]: string;
+        };
         draining?: boolean;
     };
 };
@@ -82,6 +85,9 @@ export type GetReadyzResponses = {
         };
         info?: {
             [key: string]: 'ok' | 'error';
+        };
+        reasons?: {
+            [key: string]: string;
         };
         draining?: boolean;
     };

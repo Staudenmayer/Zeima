@@ -12,6 +12,8 @@ import { acceptInvitations } from '../modules/orgs/service.ts'
 import { announce } from './invalidation.ts'
 
 const REFRESH_MS = 5 * 60_000
+/** After an invitation was skipped because its organization was busy, the next request of that person tries again after this long (not at once: no hot loop). */
+export const inviteRetry = { ms: 10_000 }
 /** How long an account's "disabled" state is remembered: a disabled account is shut out within this time. */
 const ACTIVE_MS = 15_000
 
@@ -77,7 +79,12 @@ export const identityPlugin = fp(async (app: FastifyInstance) => {
     seen.set(user.id, now)
     // Invitations the person has accepted give them their role.
     if (app.keycloakAdmin) {
-      await acceptInvitations(app.db, app.keycloakAdmin, user).catch((err: unknown) => app.log.warn({ err }, 'could not apply an invitation'))
+      // Never waits for a busy organization (that would hold a pooled connection): such an invitation is tried again soon.
+      const { busy } = await acceptInvitations(app.db, app.keycloakAdmin, user, { noWait: true }).catch((err: unknown) => {
+        app.log.warn({ err }, 'could not apply an invitation')
+        return { busy: 0 }
+      })
+      if (busy > 0) seen.set(user.id, now - REFRESH_MS + inviteRetry.ms)
     }
   })
 })

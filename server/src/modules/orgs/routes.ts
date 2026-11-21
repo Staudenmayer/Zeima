@@ -12,10 +12,9 @@ import { SECURITY } from '../../plugins/auth.ts'
 import { CATALOG, cleanPermissions, covers, isBuiltinRole, ORG_ROLES, type Permissions, SCOPES } from '../../plugins/permissions.ts'
 import { type Actor, authorize, can, scopeOf } from '../../plugins/authz.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { Quota } from '../../plugins/quota.ts'
+import { perReplica, Quota } from '../../plugins/quota.ts'
 import { PRESENCE_STATES, type PresenceState } from '../../plugins/presence.ts'
 import { departmentsOf, effective, loadPolicies, orgWorkspaceId } from '../sync/policy.ts'
-import { reconcileOrganization } from './reconcile.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership, forgetMemberships, forgetOrganizationMemberships, forgetRoles, loadRoles, roleOf } from './roles.ts'
 import { lockPushOrder } from '../../db/locks.ts'
@@ -103,13 +102,13 @@ const Seats = Type.Object({
 
 const OrgInfo = Type.Object({ id: Type.String(), name: Type.String(), role: Role, seats: Seats })
 
-export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
+export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = async (app, { rateDivisor = 1 } = {}) => {
   /** A device reports about once a minute and on each change; far more than that is somebody making the others' sockets busy. */
-  const presenceReports = new Quota(90)
+  const presenceReports = new Quota(perReplica(90, rateDivisor))
   /** Free/busy and room lookups read a whole workspace's meetings: a person asks a few times a minute. */
-  const planningLookups = new Quota(30)
+  const planningLookups = new Quota(perReplica(30, rateDivisor))
   /** Calls that make the API talk to Keycloak at length (a whole-organization check, a provider's metadata). */
-  const heavyAdminCalls = new Quota(6)
+  const heavyAdminCalls = new Quota(perReplica(6, rateDivisor))
   const keycloak = (): KeycloakAdmin => {
     if (!app.keycloakAdmin) {
       throw new HttpProblem(503, 'org_admin_unavailable', 'organization management is not set up: the API has no Keycloak admin credentials')
@@ -294,15 +293,21 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
         if (!(await outranks(db, actor, orgId, target.role))) {
           throw new HttpProblem(403, 'forbidden', 'this person has the same or more permissions than you; only an owner deactivates them')
         }
-        const [others] = await db
-          .select({ n: sql<number>`count(*)::int` })
-          .from(schema.kcOrgMember)
-          .where(and(eq(schema.kcOrgMember.userId, userId), ne(schema.kcOrgMember.orgId, orgId)))
-        if (!active && others!.n > 0) {
-          throw new HttpProblem(409, 'member_in_other_orgs', 'this person is in other organizations too; remove them from this one instead')
-        }
-        await kc.setEnabled(userId, active)
-        await db.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, userId))
+        // Keycloak and the mirror change together under the organization lock, like every writer of the member copy: a
+        // check against Keycloak that read its list earlier must not write the old state over this one. Looked at again inside.
+        await withOwnerLock(db, orgId, async (tx) => {
+          const [others] = await tx
+            .select({ n: sql<number>`count(*)::int` })
+            .from(schema.kcOrgMember)
+            .where(and(eq(schema.kcOrgMember.userId, userId), ne(schema.kcOrgMember.orgId, orgId)))
+          if (!active && others!.n > 0) {
+            throw new HttpProblem(409, 'member_in_other_orgs', 'this person is in other organizations too; remove them from this one instead')
+          }
+          await kc.setEnabled(userId, active)
+          await tx.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, userId))
+          // Switched on again: a sign-out that was still being retried is no longer wanted.
+          if (active) await tx.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+        })
         forgetAccount(userId)
         await audit(db, { orgId, actorId: actor.user.id, action: active ? 'member.reactivate' : 'member.deactivate', target: userId })
       }
@@ -595,8 +600,15 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const path = `${parentPath}${name}`
       const [clash] = await db.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${path}`))
       if (clash) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
-      const id = await kc.createGroup(orgId, path.split('/'))
-      await db.insert(schema.kcGroup).values({ id, orgId, path: `${prefix(orgId)}${path}` })
+      // Keycloak and the mirror change together under the organization lock: a check against Keycloak that read its
+      // list earlier rewrites the department tables inside it and must not undo this.
+      const id = await withOwnerLock(db, orgId, async (tx) => {
+        const [again] = await tx.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${path}`))
+        if (again) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
+        const created = await kc.createGroup(orgId, path.split('/'))
+        await tx.insert(schema.kcGroup).values({ id: created, orgId, path: `${prefix(orgId)}${path}` })
+        return created
+      })
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.create', target: path })
       return reply.code(201).send({ id, name, path, parentId: request.body.parentId ?? null, memberIds: [] })
     },
@@ -641,13 +653,20 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
         })
         if (named) throw new HttpProblem(409, 'department_has_rules', 'rules are set for this department; remove them before renaming it')
       }
-      await keycloak().renameGroup(groupId, name)
-      // The ones below follow in Keycloak; the mirror's paths follow too.
-      const like = `${group.path.replace(/[\\%_]/g, '\\$&')}/%`
-      await db
-        .update(schema.kcGroup)
-        .set({ path: sql`${`${prefix(orgId)}${newPath}`} || substr(${schema.kcGroup.path}, ${group.path.length + 1})` })
-        .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${like})`))
+      // Under the organization lock (see the create route). Looked at again inside: the department may have changed while waiting.
+      await withOwnerLock(db, orgId, async (tx) => {
+        const [now] = await tx.select().from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
+        if (!now || now.path !== group.path) throw new HttpProblem(409, 'conflict', 'the department was changed meanwhile; reload and try again')
+        const [taken] = await tx.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${newPath}`))
+        if (taken) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
+        await keycloak().renameGroup(groupId, name)
+        // The ones below follow in Keycloak; the mirror's paths follow too.
+        const like = `${group.path.replace(/[\\%_]/g, '\\$&')}/%`
+        await tx
+          .update(schema.kcGroup)
+          .set({ path: sql`${`${prefix(orgId)}${newPath}`} || substr(${schema.kcGroup.path}, ${group.path.length + 1})` })
+          .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${like})`))
+      })
       forgetOrganizationMemberships(orgId)
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.rename', target: newPath, detail: { from: oldPath } })
       return (await loadGroups(orgId)).find((g) => g.id === groupId)!
@@ -672,11 +691,14 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const db = database()
       const [group] = await db.select().from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
       if (!group) throw new HttpProblem(404, 'not_found', 'department not found')
-      await keycloak().deleteGroup(groupId)
-      // Keycloak removes the subgroups too; the mirror follows (members cascade).
-      await db
-        .delete(schema.kcGroup)
-        .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${`${group.path.replace(/[\\%_]/g, '\\$&')}/%`})`))
+      // Under the organization lock (see the create route).
+      await withOwnerLock(db, orgId, async (tx) => {
+        await keycloak().deleteGroup(groupId)
+        // Keycloak removes the subgroups too; the mirror follows (members cascade).
+        await tx
+          .delete(schema.kcGroup)
+          .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${`${group.path.replace(/[\\%_]/g, '\\$&')}/%`})`))
+      })
       forgetOrganizationMemberships(orgId)
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.delete', target: group.path.slice(prefix(orgId).length) })
       return reply.code(204).send(null)
@@ -711,13 +733,20 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
           throw new HttpProblem(403, 'forbidden', 'only an owner changes their own departments; ask another administrator')
         }
         const kc = keycloak()
-        if (method === 'PUT') {
-          await kc.addToGroup(userId, groupId)
-          await db.insert(schema.kcGroupMember).values({ groupId, userId }).onConflictDoNothing()
-        } else {
-          await kc.removeFromGroup(userId, groupId)
-          await db.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, groupId), eq(schema.kcGroupMember.userId, userId)))
-        }
+        // Under the organization lock (see the create route): a check that read Keycloak before this change would
+        // otherwise rewrite the department's members and give the person the department back (or take it away).
+        await withOwnerLock(db, orgId, async (tx) => {
+          const [still] = await tx.select({ id: schema.kcGroup.id }).from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
+          if (!still) throw new HttpProblem(404, 'not_found', 'department not found')
+          if (method === 'PUT') {
+            if (!(await memberOf(tx, orgId, userId))) throw new HttpProblem(404, 'not_found', 'not a member of this organization')
+            await kc.addToGroup(userId, groupId)
+            await tx.insert(schema.kcGroupMember).values({ groupId, userId }).onConflictDoNothing()
+          } else {
+            await kc.removeFromGroup(userId, groupId)
+            await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, groupId), eq(schema.kcGroupMember.userId, userId)))
+          }
+        })
         forgetMembership(userId)
         await audit(db, {
           orgId,
@@ -1148,7 +1177,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       let held: string[] = []
       // The database first, in one transaction, then Keycloak: a failure at Keycloak rolls the database back and leaves the role.
       try {
-        await db.transaction(async (tx) => {
+        await withOwnerLock(db, orgId, async (tx) => {
           const holders = await tx
             .update(schema.kcOrgMember)
             .set({ role: 'member' })
@@ -1268,8 +1297,10 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const { orgId } = request.params
       authorize(actorIn({ user: request.user! }, orgId), 'member.manage', { orgId })
       heavyAdminCalls.spend(request.user!.id, 1, 'organization checks')
-      const db = database()
-      return reconcileOrganization(db, keycloak(), orgId, { seatLimit: async (id) => (await app.licensing.ofOrg(db, id))?.seats ?? null })
+      database()
+      keycloak()
+      // Through the shared queue's claim: it cannot run at the same time as a worker's check of the same organization.
+      return app.reconciler!.runNow(orgId)
     },
   )
 

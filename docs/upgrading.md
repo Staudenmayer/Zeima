@@ -5,7 +5,7 @@ What to do, in order, whichever way you run Zeima. Read the release notes of the
 
 ## Rules that make it safe
 
-- **The API migrates its database when it starts** (`server/drizzle`). Migrations only add; a new version
+- **The database is migrated by a one-shot step before the API starts** (compose: the `migrate` service; Helm: a hook Job; a hand-made single container: the API itself, `RUN_MIGRATIONS_ON_START` defaults to true) (`server/drizzle`). Migrations only add; a new version
   never removes what an older app uses, so a 2.x app keeps syncing with a newer 2.y server. **Going back is a
   restore from backup**, not a downgrade: take the backup first.
 - **Keycloak imports its realm only once** (on its first start). Changes to `deploy/keycloak/realm-zeima.json`

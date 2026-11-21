@@ -12,8 +12,7 @@ You need this repository, Docker or Podman, and (for the Helm chart) `helm`.
 deploy/airgap-bundle.sh --version 2.0.0       # dist/zeima-airgap-2.0.0.tar.gz and .sha256
 ```
 
-It builds the API and Keycloak images (Keycloak with the Zeima listener, theme and realm), pulls PostgreSQL and
-Caddy, saves them in one `images/zeima.tar`, and packs them with the compose files, an air-gapped Caddy
+It builds the API, Keycloak (with the Zeima listener, theme and realm) and Caddy (with the rate limiting module, `deploy/caddy/Dockerfile`) images, pulls PostgreSQL, saves them in one `images/zeima.tar`, and packs them with the compose files, an air-gapped Caddy
 configuration, the packaged Helm chart, `tools/addons.mjs` and these docs. Check the file after you carry it over:
 
 ```sh

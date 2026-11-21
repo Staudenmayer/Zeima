@@ -416,6 +416,30 @@ describe.skipIf(!(await reachable()))('bus hardening', () => {
       await bus.close()
     })
 
+    it('an echo that arrives before the notify call reports success is not counted as missed (no replacement)', { timeout: 20_000 }, async () => {
+      const db = database.db
+      const bus = new PgBus({
+        url: database.url,
+        log: silent,
+        pingIntervalMs: 100,
+        pingTimeoutMs: 500,
+        // The notification is delivered to the listener at once, but the caller hears about it much later (a slow reply on the notifying connection).
+        notify: async (channel, payload) => {
+          await db.execute(sql`select pg_notify(${channel}, ${payload})`)
+          await sleep(200)
+        },
+      })
+      let resyncs = 0
+      bus.onResync(() => void resyncs++)
+      await bus.start()
+      expect(await until(() => bus.status() === 'ok', 10_000)).toBe(true)
+      await sleep(2_500) // several ping cycles, each with the echo ahead of the notify's answer
+      expect(bus.status()).toBe('ok')
+      expect(bus.listenerReplacements).toBe(0)
+      expect(resyncs).toBe(0)
+      await bus.close()
+    })
+
     it('after repeated missed echoes it backs off, says once that BUS_DATABASE_URL must be a session connection, and recovers', { timeout: 20_000 }, async () => {
       let blackhole = true
       const db = database.db

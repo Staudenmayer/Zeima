@@ -68,8 +68,26 @@ export const EnvSchema = Type.Object({
   SSO_VERIFY_DOMAINS: Type.Boolean({ default: true }),
   /** Secret the domain-proof value is derived from. Default: KEYCLOAK_ADMIN_CLIENT_SECRET (a value only the API has). */
   SSO_CHALLENGE_SECRET: Type.Optional(Type.String({ minLength: 16 })),
-  /** Hours between checks of the member and department mirror against Keycloak; 0 turns the check off. */
-  RECONCILE_INTERVAL_HOURS: Type.Integer({ minimum: 0, maximum: 720, default: 24 }),
+  /** Hours between checks of the member and department mirror against Keycloak; 0 turns the check off. At most 596: a longer wait does not fit a Node timer (2^31-1 ms) and would fire at once. */
+  RECONCILE_INTERVAL_HOURS: Type.Integer({ minimum: 0, maximum: 596, default: 24 }),
+  /** How long the replica that runs the periodic check keeps its lease without renewing it (it renews every third of this); another replica takes over after. */
+  RECONCILE_LEASE_TTL_MS: Type.Integer({ minimum: 100, maximum: 86_400_000, default: 600_000 }),
+  /** About how often each replica looks for organizations waiting to be checked (jittered). */
+  RECONCILE_POLL_MS: Type.Integer({ minimum: 20, maximum: 600_000, default: 3_000 }),
+  /** Organizations one replica checks at the same time. */
+  RECONCILE_CONCURRENCY: Type.Integer({ minimum: 1, maximum: 64, default: 2 }),
+  /** A claimed organization goes back to the queue when its worker has not renewed the claim for this long (a crashed worker). */
+  RECONCILE_CLAIM_TTL_MS: Type.Integer({ minimum: 100, maximum: 86_400_000, default: 300_000 }),
+  /** Longest wait for another change of the organization's owners (or for a push, when somebody leaves) before the check is put back and retried. */
+  RECONCILE_LOCK_TIMEOUT_MS: Type.Integer({ minimum: 10, maximum: 600_000, default: 5_000 }),
+  /** Delay before a check that found the organization busy is tried again. */
+  RECONCILE_BUSY_RETRY_MS: Type.Integer({ minimum: 10, maximum: 600_000, default: 2_000 }),
+  /** First delay after a failed check (Keycloak or the database failing); it doubles with every failure in a row, with jitter, up to RECONCILE_RETRY_CAP_MS. Also the first delay of a failed sign-out. */
+  RECONCILE_RETRY_BASE_MS: Type.Integer({ minimum: 10, maximum: 3_600_000, default: 5_000 }),
+  /** Longest delay between retries of a failing check. */
+  RECONCILE_RETRY_CAP_MS: Type.Integer({ minimum: 10, maximum: 86_400_000, default: 900_000 }),
+  /** Failures in a row after which the queue gives up on an organization (it is logged as an error; the next periodic check queues it again). */
+  RECONCILE_MAX_ATTEMPTS: Type.Integer({ minimum: 1, maximum: 100, default: 8 }),
   /** Milliseconds between a shutdown signal and closing connections: /readyz answers 503 meanwhile, and WebSockets are closed (1012) spread over it. */
   SHUTDOWN_DRAIN_MS: Type.Integer({ minimum: 0, maximum: 300_000, default: 10_000 }),
   /**
@@ -87,6 +105,12 @@ export const EnvSchema = Type.Object({
   BUS_RESYNC_SPREAD_MS: Type.Integer({ minimum: 0, maximum: 600_000, default: 10_000 }),
   /** At most one such resync per this many ms. */
   BUS_RESYNC_MIN_INTERVAL_MS: Type.Integer({ minimum: 0, maximum: 3_600_000, default: 30_000 }),
+  /**
+   * Whether the API migrates the database (and sets up the restricted login) when it starts. Default true: a single
+   * container needs no separate step. With several replicas set false and run `node src/migrate.ts` once before the
+   * replicas start (compose service `migrate`, Helm hook Job); a database lock keeps concurrent migrators apart either way.
+   */
+  RUN_MIGRATIONS_ON_START: Type.Boolean({ default: true }),
   /** Most connections of the pool that connects as the database owner. */
   DB_OWNER_POOL_MAX: Type.Integer({ minimum: 2, maximum: 500, default: 10 }),
   /** Most connections of the pool of the restricted login (used when APP_DATABASE_PASSWORD is set). */
@@ -104,7 +128,21 @@ export const EnvSchema = Type.Object({
   METRICS_ENABLED: Type.Boolean({ default: false }),
   /** Browser origins allowed by CORS, comma-separated (the desktop app needs none). */
   CORS_ORIGINS: Type.String({ default: '' }),
+  /** Requests per minute and address the in-app limit lets through (across the cluster when RATE_LIMIT_REPLICA_DIVISOR matches the replicas). */
   RATE_LIMIT_PER_MINUTE: Type.Integer({ minimum: 1, default: 300 }),
+  /**
+   * Number of API replicas that share the per-minute anti-flood limits. Those counters are per process, so N replicas
+   * allow N times the limit; set this to N and each replica allows 1/N (rounded up) of RATE_LIMIT_PER_MINUTE and of the
+   * per-account minute budgets. The 24 h push budget and the single sign-on changes are in the database and unaffected.
+   */
+  RATE_LIMIT_REPLICA_DIVISOR: Type.Integer({ minimum: 1, maximum: 1000, default: 1 }),
+  /**
+   * Longest (ms) a request waits for an organization's owner lock before it answers 503 `busy`. A waiting request holds a
+   * connection of the owner pool, so keep it short; the reconcile worker has its own (RECONCILE_LOCK_TIMEOUT_MS).
+   */
+  OWNER_LOCK_TIMEOUT_MS: Type.Integer({ minimum: 100, maximum: 60_000, default: 5_000 }),
+  /** Event loop delay (ms) past which the API answers 503 `overloaded`. The default suits production; tests on a busy machine raise it. */
+  MAX_EVENT_LOOP_DELAY_MS: Type.Integer({ minimum: 100, maximum: 60_000, default: 1000 }),
 
   /** Ed25519 private key (PKCS#8 DER, base64url) that signs entitlement tokens. Cloud only; development uses a built-in key. */
   ENTITLEMENT_SIGNING_KEY: Type.Optional(Type.String()),
@@ -156,6 +194,8 @@ export interface Config {
   keycloakWebhookSecret: string | null
   sso: { allowPrivateUrls: boolean; verifyDomains: boolean; challengeSecret: string | null }
   reconcileIntervalHours: number
+  reconcile: { leaseTtlMs: number; pollMs: number; concurrency: number; claimTtlMs: number; lockTimeoutMs: number; busyRetryMs: number; retryBaseMs: number; retryCapMs: number; maxAttempts: number }
+  runMigrationsOnStart: boolean
   shutdownDrainMs: number
   dbOwnerPoolMax: number
   dbTenantPoolMax: number
@@ -167,6 +207,9 @@ export interface Config {
   metricsEnabled: boolean
   corsOrigins: string[]
   rateLimitPerMinute: number
+  rateLimitReplicaDivisor: number
+  maxEventLoopDelayMs: number
+  ownerLockTimeoutMs: number
   minClientVersion: string
   billing: {
     webhookSecret: string | null
@@ -295,6 +338,18 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     keycloakWebhookSecret: env.KEYCLOAK_WEBHOOK_SECRET ?? null,
     sso: { allowPrivateUrls: env.SSO_ALLOW_PRIVATE_URLS, verifyDomains: env.SSO_VERIFY_DOMAINS, challengeSecret: env.SSO_CHALLENGE_SECRET ?? null },
     reconcileIntervalHours: env.RECONCILE_INTERVAL_HOURS,
+    reconcile: {
+      leaseTtlMs: env.RECONCILE_LEASE_TTL_MS,
+      pollMs: env.RECONCILE_POLL_MS,
+      concurrency: env.RECONCILE_CONCURRENCY,
+      claimTtlMs: env.RECONCILE_CLAIM_TTL_MS,
+      lockTimeoutMs: env.RECONCILE_LOCK_TIMEOUT_MS,
+      busyRetryMs: env.RECONCILE_BUSY_RETRY_MS,
+      retryBaseMs: env.RECONCILE_RETRY_BASE_MS,
+      retryCapMs: env.RECONCILE_RETRY_CAP_MS,
+      maxAttempts: env.RECONCILE_MAX_ATTEMPTS,
+    },
+    runMigrationsOnStart: env.RUN_MIGRATIONS_ON_START,
     shutdownDrainMs: env.SHUTDOWN_DRAIN_MS,
     dbOwnerPoolMax: env.DB_OWNER_POOL_MAX,
     dbTenantPoolMax: env.DB_TENANT_POOL_MAX,
@@ -307,6 +362,9 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     metricsEnabled: env.METRICS_ENABLED,
     corsOrigins: list(env.CORS_ORIGINS),
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
+    rateLimitReplicaDivisor: env.RATE_LIMIT_REPLICA_DIVISOR,
+    maxEventLoopDelayMs: env.MAX_EVENT_LOOP_DELAY_MS,
+    ownerLockTimeoutMs: env.OWNER_LOCK_TIMEOUT_MS,
     minClientVersion: env.MIN_CLIENT_VERSION,
     billing: {
       webhookSecret: env.BILLING_WEBHOOK_SECRET ?? null,

@@ -4,6 +4,7 @@
 // Anything that uses `db` directly runs as the owner and sees everything:
 // migrations, the Keycloak mirror, background jobs.
 
+import { readFileSync } from 'node:fs'
 import { sql } from 'drizzle-orm'
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { migrate } from 'drizzle-orm/postgres-js/migrator'
@@ -92,4 +93,48 @@ export function withUser<T>(db: Db, caller: Caller, fn: (tx: Db) => Promise<T>):
     if (!tenant) await tx.execute(sql`set local role zeima_app`)
     return fn(tx as unknown as Db)
   })
+}
+
+/** A readiness check that failed for a reason that is safe to show to anyone who can reach `/readyz`. */
+export class ReadinessError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ReadinessError'
+  }
+}
+
+/** The time stamp (`when`) of the newest migration in the journal that ships with this build. */
+export function latestMigrationWhen(folder: string = MIGRATIONS): number {
+  const journal = JSON.parse(readFileSync(`${folder}/meta/_journal.json`, 'utf8')) as { entries: { when: number; tag: string }[] }
+  const last = journal.entries.at(-1)
+  if (!last) throw new Error('the migration journal is empty')
+  return last.when
+}
+
+/**
+ * Readiness of a replica that does not migrate itself (RUN_MIGRATIONS_ON_START=false: the migration step runs before the
+ * replicas start or roll out): not ready while the newest migration of this build has not been applied, so a rollout that
+ * started before (or without) the migration step never serves requests against an old schema. drizzle records each applied
+ * migration with its journal time stamp (`created_at`), so the newest applied one is compared with the journal's last
+ * entry. A positive answer is kept: the schema only moves forward.
+ */
+export function schemaUpToDate(db: Db, folder: string = MIGRATIONS): () => Promise<void> {
+  const wanted = latestMigrationWhen(folder)
+  let ok = false
+  return async () => {
+    if (ok) return
+    let applied: number | null = null
+    try {
+      const rows = (await db.execute(sql`select max(created_at)::text as at from drizzle.__drizzle_migrations`)) as unknown as { at: string | null }[]
+      applied = rows[0]?.at == null ? null : Number(rows[0].at)
+    } catch (err) {
+      // The table does not exist (the migration step has not run at all): same as nothing applied. Any other error
+      // (a refused connection, a timeout) is a database failure, not an old schema: it is rethrown as itself, so
+      // readiness reports it as an error without the schema reason.
+      const code = (err as { code?: string; cause?: { code?: string } })?.code ?? (err as { cause?: { code?: string } })?.cause?.code
+      if (code !== '42P01' && code !== '3F000') throw err // undefined_table, invalid_schema_name (no drizzle schema yet)
+    }
+    if (applied === null || applied < wanted) throw new ReadinessError('the database schema is older than this version: the migration step has not run yet')
+    ok = true
+  }
 }

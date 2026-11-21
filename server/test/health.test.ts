@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { gracefulShutdown } from '../src/shutdown.ts'
 import { testApp } from './helpers.ts'
 
@@ -64,5 +64,24 @@ describe('health', () => {
     await done // the run never finishes: the bound lets shutdown go on
     expect(order).toEqual(['timers', 'pools'])
     finish()
+  })
+
+  it('tells keep-alive clients to move on while draining: Connection: close on every answer, and not before', async () => {
+    const app = await testApp({ readiness: { keycloak: async () => {} } })
+    expect((await app.inject({ method: 'GET', url: '/healthz' })).headers.connection).not.toBe('close')
+    const done = gracefulShutdown(app, { drainMs: 300 })
+    await new Promise((r) => setTimeout(r, 50))
+    for (const url of ['/healthz', '/readyz', '/v1/nothing-here']) expect((await app.inject({ method: 'GET', url })).headers.connection, url).toBe('close')
+    await done
+  })
+
+  it('gives up on app.close() after its limit instead of hanging', async () => {
+    const app = await testApp()
+    const slow = vi.spyOn(app, 'close').mockImplementation((() => new Promise(() => {})) as never)
+    const order: string[] = []
+    await expect(gracefulShutdown(app, { drainMs: 0, closeLimitMs: 100, endPools: async () => void order.push('pools') })).rejects.toThrow(/did not finish within 100 ms/)
+    expect(order).toEqual([]) // the caller logs and exits
+    slow.mockRestore()
+    await app.close()
   })
 })
