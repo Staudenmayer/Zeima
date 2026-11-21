@@ -1,4 +1,4 @@
-// Every writer of the member copy takes the organization lock, so a check against Keycloak that is under way (it reads
+// (An invitation accepted at sign-in only tries the lock, see reconcile-hardening.test.ts.) Every other writer of the member copy takes the organization lock, so a check against Keycloak that is under way (it reads
 // Keycloak inside that lock) cannot undo what the writer did, and the writer cannot be purged by it. Each test holds
 // a check at its Keycloak read (so the lock is held), sends the write, shows the write waits, lets the check go on and
 // then looks at what is left. Also: revocation reaches the other replica at once.
@@ -8,6 +8,7 @@ import { eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { schema } from '../src/db/index.ts'
 import { sign } from '../src/modules/internal/routes.ts'
+import { inviteRetry } from '../src/plugins/identity.ts'
 import { reconcileOrganization } from '../src/modules/orgs/reconcile.ts'
 import { hashToken } from '../src/modules/orgs/scim.ts'
 import { FakeKeycloak } from './fake-keycloak.ts'
@@ -126,21 +127,27 @@ describe.skipIf(!(await reachable()))('writers of the member copy and a check ag
     expect(row!.active).toBe(false) // the older list said enabled; the deactivation came after it
   })
 
-  it('an invitation accepted at sign-in waits for the check and the new member is not purged by it', async () => {
+  it('an invitation at sign-in does not wait for the check; it is accepted by a later request and the new member is not purged by the check', async () => {
     const w = await world([])
     const invitee = randomUUID()
     const email = 'invitee@w.example'
     await database.db.insert(schema.kcUser).values({ id: invitee, email })
     await database.db.insert(schema.orgInvitation).values({ orgId: w.orgId, email, role: 'member', invitedBy: w.owner, createdAt: Date.now() })
     keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: w.admin, role: 'admin' }]) // the older list: the invitee is not in yet
-    // Keycloak lists first, the mirror is read after: an accept that was not serialised would land in between and look like a leaver.
+    inviteRetry.ms = 20 // the next request after 20 ms may try again (10 s in production)
     const held = checkHeldAtRead(w.orgId)
     await held.reached
-    const request = a.inject({ method: 'GET', url: '/v1/me', headers: await as(invitee, null, null, { email, email_verified: true }) })
-    expect(await stillWaiting(request)).toBe(PENDING)
+    // The sign-in answers at once (it never waits for the organization lock); the invitation stays pending.
+    const first = await stillWaiting(a.inject({ method: 'GET', url: '/v1/me', headers: await as(invitee, null, null, { email, email_verified: true }) }), 2_000)
+    expect(first).not.toBe(PENDING)
+    expect((first as { statusCode: number }).statusCode).toBe(200)
+    expect((await snapshotOf(w.orgId)).map((m) => m.userId)).not.toContain(invitee)
     held.release()
-    expect((await request).statusCode).toBe(200)
     await held.run
+    await sleep(40)
+    const second = await a.inject({ method: 'GET', url: '/v1/me', headers: await as(invitee, null, null, { email, email_verified: true }) })
+    inviteRetry.ms = 10_000
+    expect(second.statusCode).toBe(200)
     expect((await snapshotOf(w.orgId)).map((m) => m.userId)).toContain(invitee)
     expect(kc.calls).toContain(`addMember ${w.orgId} ${invitee}`)
   })

@@ -600,8 +600,15 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const path = `${parentPath}${name}`
       const [clash] = await db.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${path}`))
       if (clash) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
-      const id = await kc.createGroup(orgId, path.split('/'))
-      await db.insert(schema.kcGroup).values({ id, orgId, path: `${prefix(orgId)}${path}` })
+      // Keycloak and the mirror change together under the organization lock: a check against Keycloak that read its
+      // list earlier rewrites the department tables inside it and must not undo this.
+      const id = await withOwnerLock(db, orgId, async (tx) => {
+        const [again] = await tx.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${path}`))
+        if (again) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
+        const created = await kc.createGroup(orgId, path.split('/'))
+        await tx.insert(schema.kcGroup).values({ id: created, orgId, path: `${prefix(orgId)}${path}` })
+        return created
+      })
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.create', target: path })
       return reply.code(201).send({ id, name, path, parentId: request.body.parentId ?? null, memberIds: [] })
     },
@@ -646,13 +653,20 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
         })
         if (named) throw new HttpProblem(409, 'department_has_rules', 'rules are set for this department; remove them before renaming it')
       }
-      await keycloak().renameGroup(groupId, name)
-      // The ones below follow in Keycloak; the mirror's paths follow too.
-      const like = `${group.path.replace(/[\\%_]/g, '\\$&')}/%`
-      await db
-        .update(schema.kcGroup)
-        .set({ path: sql`${`${prefix(orgId)}${newPath}`} || substr(${schema.kcGroup.path}, ${group.path.length + 1})` })
-        .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${like})`))
+      // Under the organization lock (see the create route). Looked at again inside: the department may have changed while waiting.
+      await withOwnerLock(db, orgId, async (tx) => {
+        const [now] = await tx.select().from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
+        if (!now || now.path !== group.path) throw new HttpProblem(409, 'conflict', 'the department was changed meanwhile; reload and try again')
+        const [taken] = await tx.select().from(schema.kcGroup).where(eq(schema.kcGroup.path, `${prefix(orgId)}${newPath}`))
+        if (taken) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
+        await keycloak().renameGroup(groupId, name)
+        // The ones below follow in Keycloak; the mirror's paths follow too.
+        const like = `${group.path.replace(/[\\%_]/g, '\\$&')}/%`
+        await tx
+          .update(schema.kcGroup)
+          .set({ path: sql`${`${prefix(orgId)}${newPath}`} || substr(${schema.kcGroup.path}, ${group.path.length + 1})` })
+          .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${like})`))
+      })
       forgetOrganizationMemberships(orgId)
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.rename', target: newPath, detail: { from: oldPath } })
       return (await loadGroups(orgId)).find((g) => g.id === groupId)!
@@ -677,11 +691,14 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const db = database()
       const [group] = await db.select().from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
       if (!group) throw new HttpProblem(404, 'not_found', 'department not found')
-      await keycloak().deleteGroup(groupId)
-      // Keycloak removes the subgroups too; the mirror follows (members cascade).
-      await db
-        .delete(schema.kcGroup)
-        .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${`${group.path.replace(/[\\%_]/g, '\\$&')}/%`})`))
+      // Under the organization lock (see the create route).
+      await withOwnerLock(db, orgId, async (tx) => {
+        await keycloak().deleteGroup(groupId)
+        // Keycloak removes the subgroups too; the mirror follows (members cascade).
+        await tx
+          .delete(schema.kcGroup)
+          .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${`${group.path.replace(/[\\%_]/g, '\\$&')}/%`})`))
+      })
       forgetOrganizationMemberships(orgId)
       await audit(db, { orgId, actorId: actor.user.id, action: 'group.delete', target: group.path.slice(prefix(orgId).length) })
       return reply.code(204).send(null)
@@ -716,13 +733,20 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
           throw new HttpProblem(403, 'forbidden', 'only an owner changes their own departments; ask another administrator')
         }
         const kc = keycloak()
-        if (method === 'PUT') {
-          await kc.addToGroup(userId, groupId)
-          await db.insert(schema.kcGroupMember).values({ groupId, userId }).onConflictDoNothing()
-        } else {
-          await kc.removeFromGroup(userId, groupId)
-          await db.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, groupId), eq(schema.kcGroupMember.userId, userId)))
-        }
+        // Under the organization lock (see the create route): a check that read Keycloak before this change would
+        // otherwise rewrite the department's members and give the person the department back (or take it away).
+        await withOwnerLock(db, orgId, async (tx) => {
+          const [still] = await tx.select({ id: schema.kcGroup.id }).from(schema.kcGroup).where(and(eq(schema.kcGroup.id, groupId), eq(schema.kcGroup.orgId, orgId)))
+          if (!still) throw new HttpProblem(404, 'not_found', 'department not found')
+          if (method === 'PUT') {
+            if (!(await memberOf(tx, orgId, userId))) throw new HttpProblem(404, 'not_found', 'not a member of this organization')
+            await kc.addToGroup(userId, groupId)
+            await tx.insert(schema.kcGroupMember).values({ groupId, userId }).onConflictDoNothing()
+          } else {
+            await kc.removeFromGroup(userId, groupId)
+            await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, groupId), eq(schema.kcGroupMember.userId, userId)))
+          }
+        })
         forgetMembership(userId)
         await audit(db, {
           orgId,

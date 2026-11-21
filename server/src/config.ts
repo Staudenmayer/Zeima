@@ -68,8 +68,8 @@ export const EnvSchema = Type.Object({
   SSO_VERIFY_DOMAINS: Type.Boolean({ default: true }),
   /** Secret the domain-proof value is derived from. Default: KEYCLOAK_ADMIN_CLIENT_SECRET (a value only the API has). */
   SSO_CHALLENGE_SECRET: Type.Optional(Type.String({ minLength: 16 })),
-  /** Hours between checks of the member and department mirror against Keycloak; 0 turns the check off. */
-  RECONCILE_INTERVAL_HOURS: Type.Integer({ minimum: 0, maximum: 720, default: 24 }),
+  /** Hours between checks of the member and department mirror against Keycloak; 0 turns the check off. At most 596: a longer wait does not fit a Node timer (2^31-1 ms) and would fire at once. */
+  RECONCILE_INTERVAL_HOURS: Type.Integer({ minimum: 0, maximum: 596, default: 24 }),
   /** How long the replica that runs the periodic check keeps its lease without renewing it (it renews every third of this); another replica takes over after. */
   RECONCILE_LEASE_TTL_MS: Type.Integer({ minimum: 100, maximum: 86_400_000, default: 600_000 }),
   /** About how often each replica looks for organizations waiting to be checked (jittered). */

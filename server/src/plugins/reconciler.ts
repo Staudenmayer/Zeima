@@ -62,6 +62,8 @@ export interface ReconcileTiming {
 }
 
 const LEASE = 'reconcile'
+/** The longest delay a Node timer takes. */
+export const MAX_TIMER_MS = 2 ** 31 - 1
 const jitter = (ms: number) => Math.max(1, Math.round(ms * (0.5 + Math.random())))
 const rowsOf = <T>(result: unknown) => result as unknown as T[]
 const ms = (n: number) => sql`(${Math.max(0, Math.floor(n))}::double precision * interval '1 millisecond')`
@@ -280,10 +282,14 @@ export const reconcilerPlugin = fp(
     /** A timer that is cleared at shutdown, does not keep the process alive and cannot fire after it. */
     const later = (fn: () => void, delay: number) => {
       if (stopped) return
+      // A Node timer longer than 2^31-1 ms fires after 1 ms: a long wait is made of several timers.
+      const step = Math.min(delay, MAX_TIMER_MS)
       const timer = setTimeout(() => {
         timers.delete(timer)
-        if (!stopped) fn()
-      }, delay)
+        if (stopped) return
+        if (delay > step) later(fn, delay - step)
+        else fn()
+      }, step)
       timer.unref()
       timers.add(timer)
     }
@@ -443,7 +449,8 @@ export const reconcilerPlugin = fp(
           clearTimeout(timer)
         }
         await Promise.allSettled([...background]) // a lease renewal or tick under way must not land after the release below
-        // Runs still going after the wait: their claims lapse by themselves; the others are due again at once.
+        // Claims are released for runs still going as well as finished ones: safe, because the owner lock keeps a run that is still going and the next one
+        // apart (the next waits for it, then reads Keycloak afresh). The unclaimed rows are due again at once.
         await queue.releaseClaims().catch((err: unknown) => log('could not release the reconcile claims', err))
         await queue.releaseLease().catch((err: unknown) => log('could not release the reconcile lease', err))
       })())

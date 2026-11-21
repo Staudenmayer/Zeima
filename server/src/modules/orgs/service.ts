@@ -173,9 +173,14 @@ export function requireSeat(limit: number | null, usage: { members: number; pend
  * and leave none. Changes to who owns an organization take this lock (released at the end of the transaction), so
  * the second one sees the first one's result.
  */
-export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>, options: { timeoutMs?: number } = {}): Promise<T> {
+export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>, options: { timeoutMs?: number; /** Do not wait at all: a lock that is not free right now is `OwnerLockBusy` (no pooled connection is held waiting). */ noWait?: boolean } = {}): Promise<T> {
   const timeoutMs = options.timeoutMs ?? OWNER_LOCK_TIMEOUT_MS
   return db.transaction(async (tx) => {
+    if (options.noWait) {
+      const rows = (await tx.execute(sql`select pg_try_advisory_xact_lock(hashtext(${`owners:${orgId}`})) as ok`)) as unknown as { ok: boolean }[]
+      if (!rows[0]?.ok) throw new OwnerLockBusy()
+      return work(tx as unknown as Db)
+    }
     try {
       await lockXact(tx, sql`hashtext(${`owners:${orgId}`})`, timeoutMs)
     } catch (err) {
@@ -232,8 +237,14 @@ export async function auditEntries(db: Db, orgId: string, opts: { before?: numbe
 /** An invitation not answered within this time is void. */
 export const INVITATION_TTL_MS = 14 * 86_400_000
 
-export async function acceptInvitations(db: Db, kc: KeycloakAdmin, user: { id: string; email: string | null; emailVerified: boolean }) {
-  if (!user.email || !user.emailVerified) return
+export async function acceptInvitations(
+  db: Db,
+  kc: KeycloakAdmin,
+  user: { id: string; email: string | null; emailVerified: boolean },
+  options: { noWait?: boolean } = {},
+): Promise<{ busy: number }> {
+  const result = { busy: 0 }
+  if (!user.email || !user.emailVerified) return result
   const email = user.email.toLowerCase()
   const pending = await db
     .select()
@@ -245,7 +256,9 @@ export async function acceptInvitations(db: Db, kc: KeycloakAdmin, user: { id: s
     // Under the organization lock, like every other writer of the member copy: a check against Keycloak that read its list
     // before this person joined cannot purge them (it would see them in its snapshot only if they were there before).
     // What the inviter may give is looked at inside it too, so a demotion that just happened counts.
-    const joined = await withOwnerLock(db, invitation.orgId, async (tx) => {
+    let joined: string | null
+    try {
+      joined = await withOwnerLock(db, invitation.orgId, async (tx) => {
       // Someone who is already in keeps the role they have; an invitation never changes it. Newest first, one per organization.
       const [existing] = handled.has(invitation.orgId)
         ? [true]
@@ -293,9 +306,19 @@ export async function acceptInvitations(db: Db, kc: KeycloakAdmin, user: { id: s
       await tx.update(schema.orgInvitation).set({ acceptedAt: Date.now() }).where(eq(schema.orgInvitation.id, invitation.id))
       return role
       // A sign-in does not wait long for a busy organization: the failure is logged by the caller and the invitation stays pending.
-    }, { timeoutMs: 5_000 })
+    }, options.noWait ? { noWait: true } : { timeoutMs: 5_000 })
+    } catch (err) {
+      // A sign-in never waits for a busy organization: this invitation stays pending (not marked done) for a later request
+      // and the invitations to other organizations go on. Callers that wait (no `noWait`) keep the old behaviour.
+      if (options.noWait && err instanceof OwnerLockBusy) {
+        result.busy++
+        continue
+      }
+      throw err
+    }
     if (joined === null) continue
     forgetMembership(user.id)
     await audit(db, { orgId: invitation.orgId, actorId: user.id, action: 'member.join', target: user.id, detail: { role: joined } })
   }
+  return result
 }

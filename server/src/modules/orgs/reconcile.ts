@@ -102,6 +102,16 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     const snapshot = await readMirror(tx, orgId)
     const memberCount = snapshot.before.length
     const knownBefore = new Set(snapshot.before.map((b) => b.userId))
+    // `kc_user.active` belongs to the person, not to the organization: another organization's check or writer (which hold
+    // their own owner lock, not this one) may change it any time. What is stored now is what this check saw; its write
+    // below only replaces exactly that value, so a newer change is never undone by this older list.
+    const stored = new Map<string, boolean>()
+    const listedIds = listed.map((u) => u.id)
+    for (let i = 0; i < listedIds.length; i += 5_000) {
+      for (const r of await tx.select({ id: schema.kcUser.id, active: schema.kcUser.active }).from(schema.kcUser).where(inArray(schema.kcUser.id, listedIds.slice(i, i + 5_000)))) stored.set(r.id, r.active)
+    }
+    /** The `active` each listed person has after the write (the list's value, or the newer stored one when the compare failed). */
+    const effective = new Map<string, boolean>()
 
     // People who joined without an invitation (single sign-on, SCIM) may only take seats that are free.
     const rejected = await turnAwayBeyondSeats(tx, kc, orgId, listed.filter((u) => !knownBefore.has(u.id)), memberCount, limit, opts)
@@ -117,22 +127,30 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
       // Pushes finish first or see the memberships gone (only taken when somebody leaves).
       if (gone.length > 0) await lockPushOrder(tx, { timeoutMs: lockTimeoutMs })
       for (const { user, role } of rows) {
-        await tx
+        const seenActive = stored.get(user.id) ?? null
+        const [written] = await tx
           .insert(schema.kcUser)
           .values({ id: user.id, email: user.email, displayName: user.name, active: user.enabled })
           .onConflictDoUpdate({
             target: schema.kcUser.id,
-            // A name from a token is better than none; do not blank it.
-            set: { email: user.email, active: user.enabled, ...(user.name ? { displayName: user.name } : {}) },
+            // A name from a token is better than none; do not blank it. `active` is a compare-and-set against what was read above.
+            set: {
+              email: user.email,
+              active: sql`case when ${schema.kcUser.active} is not distinct from ${seenActive}::boolean then ${user.enabled}::boolean else ${schema.kcUser.active} end`,
+              ...(user.name ? { displayName: user.name } : {}),
+            },
           })
+          .returning({ active: schema.kcUser.active })
+        effective.set(user.id, written!.active)
         await tx
           .insert(schema.kcOrgMember)
           .values({ orgId, userId: user.id, role })
           .onConflictDoUpdate({ target: [schema.kcOrgMember.orgId, schema.kcOrgMember.userId], set: { role } })
       }
       // Only the leavers of the snapshot (which the push lock above was taken for) are removed, purged and announced.
-      // Someone who joined after the Keycloak read (an invitation accepted, a SCIM create: neither takes the owner lock)
-      // is not in the snapshot and is left for the next check, which their own Keycloak event triggers.
+      // Someone who joined after the Keycloak read cannot be in the snapshot of this check: the writers that add members
+      // (invitations, SCIM create, role and department changes) take the owner lock, so they come before or after this
+      // whole run. The few writes that remain outside the lock are listed in the README; none of them adds or removes members.
       if (gone.length > 0) await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), inArray(schema.kcOrgMember.userId, gone)))
       for (const userId of leaving) await purgeMemberOrgData(tx, orgId, userId)
 
@@ -149,10 +167,12 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
         if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId })))
       }
     })
-    return { users, rejected, idSet, leaving, snapshot, departments, rows }
+    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective }
   }, { timeoutMs: lockTimeoutMs })
   // Announced after the commit, and only what changed: new, removed, another role, other departments.
-  const { users, rejected, idSet, leaving, snapshot, departments, rows } = done
+  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective } = done
+  // The account state as stored after the write (a newer change made elsewhere wins over this check's older list).
+  const users = listedUsers.map((u) => ({ ...u, enabled: effective.get(u.id) ?? u.enabled }))
   const knownNow = new Set(snapshot.before.map((b) => b.userId))
   const wasActive = new Set(snapshot.before.filter((b) => b.active).map((b) => b.userId))
   const roleBefore = new Map(snapshot.before.map((b) => [b.userId, b.role]))
@@ -259,6 +279,17 @@ async function signOutAccounts(
   let signedOut = 0
   let nextRetry = 0
   for (const userId of due) {
+    // Looked at again right before the call: the account may have been switched on after the list this run read
+    // (a reactivation committed in between must not end the person's sessions).
+    try {
+      const [now] = await db.select({ active: schema.kcUser.active }).from(schema.kcUser).where(eq(schema.kcUser.id, userId))
+      if (now?.active) {
+        await db.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+        continue
+      }
+    } catch (err) {
+      log(`could not check the account of ${userId} before signing it out`, err)
+    }
     const ok = await kc.logoutUser(userId).then(
       () => true,
       (err: unknown) => {
