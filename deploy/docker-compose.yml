@@ -135,9 +135,10 @@ services:
     tmpfs: [/tmp]
     mem_limit: 512m
     restart: unless-stopped
-    # A stopping copy first answers /readyz with 503 for SHUTDOWN_DRAIN_MS (10 s) so Caddy stops sending it new work, then
-    # closes connections and lets the reconcile runs finish: the grace period must exceed all of it (docs/admin-guide.md).
-    stop_grace_period: 45s
+    # A stopping copy first answers /readyz with 503 and `Connection: close` for SHUTDOWN_DRAIN_MS (10 s), so Caddy's
+    # connections to it move to the other copies, then closes connections (up to 30 s, the API cuts it off there) and lets
+    # the reconcile runs finish (5 s): 10 + 10 + 30 + 5 = 55 worst case, so 60 (docs/admin-guide.md).
+    stop_grace_period: 60s
     environment:
       NODE_ENV: production
       DEPLOYMENT_MODE: self_hosted

@@ -30,7 +30,7 @@ describe('the compose file with several API copies', () => {
   it('can be scaled: no container name, no published ports, time to drain', () => {
     expect(api.container_name).toBeUndefined()
     expect(api.ports).toBeUndefined()
-    expect(api.stop_grace_period).toBe('45s')
+    expect(api.stop_grace_period).toBe('60s') // drain 10 + close up to 30 + reconcile wait 5 = 55
     const env = api.environment as Record<string, string>
     expect(env.RATE_LIMIT_REPLICA_DIVISOR).toContain('RATE_LIMIT_REPLICA_DIVISOR:-1')
     expect(env.SHUTDOWN_DRAIN_MS).toBe('10000')
@@ -38,11 +38,17 @@ describe('the compose file with several API copies', () => {
     expect(compose.services.caddy!.ports).toBeDefined()
   })
 
-  it('has Caddy find every API container and drop one that answers 503', () => {
+  it('has Caddy find every API container and drop one only when connecting to it fails, never because of a 503 (the API answers 503 for busy)', () => {
     for (const file of ['Caddyfile', 'Caddyfile.airgap']) {
       const caddy = readFileSync(join(root, 'deploy', file), 'utf8')
+      const directives = caddy.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n')
       expect(caddy, file).toMatch(/dynamic a api 3000/)
-      expect(caddy, file).toContain('unhealthy_status 503')
+      expect(directives, file).not.toMatch(/unhealthy_status/)
+      expect(directives, file).toMatch(/max_fails 1/)
+      expect(directives, file).toMatch(/fail_duration \d+s/)
+      expect(directives, file).toMatch(/dial_timeout 1s/)
+      expect(directives, file).toMatch(/lb_try_duration \d+s/)
+      expect(directives, file).toMatch(/lb_try_interval \d+ms/)
       expect(caddy, file).not.toMatch(/reverse_proxy api:3000/)
     }
   })
@@ -67,16 +73,17 @@ describe.skipIf(!haveHelm)('the Helm chart with several API copies', () => {
     expect(dep.spec.replicas).toBe(2)
     expect(dep.spec.strategy.rollingUpdate).toEqual({ maxUnavailable: 0, maxSurge: 1 })
     const pod = dep.spec.template.spec
-    expect(pod.terminationGracePeriodSeconds).toBe(45)
+    expect(pod.terminationGracePeriodSeconds).toBe(60)
     expect(pod.topologySpreadConstraints[0]).toMatchObject({ topologyKey: 'kubernetes.io/hostname', whenUnsatisfiable: 'ScheduleAnyway' })
     const c = pod.containers[0]
     expect(c.lifecycle.preStop.exec.command).toEqual(['sleep', '10'])
     expect(c.readinessProbe.httpGet.path).toBe('/readyz')
     expect(c.livenessProbe.httpGet.path).toBe('/healthz')
     const env = envOf(c)
-    expect(env).toMatchObject({ SHUTDOWN_DRAIN_MS: '10000', RATE_LIMIT_REPLICA_DIVISOR: '2', DB_OWNER_POOL_MAX: '4', DB_TENANT_POOL_MAX: '10', RUN_MIGRATIONS_ON_START: 'true' }) // helm template acts like a first install
+    expect(env).toMatchObject({ SHUTDOWN_DRAIN_MS: '10000', RATE_LIMIT_REPLICA_DIVISOR: '2', DB_OWNER_POOL_MAX: '8', DB_TENANT_POOL_MAX: '10', RUN_MIGRATIONS_ON_START: 'true' }) // helm template acts like a first install
     // The grace period exceeds the preStop sleep, the drain and a few seconds more.
-    expect(pod.terminationGracePeriodSeconds).toBeGreaterThan(10 + Number(env.SHUTDOWN_DRAIN_MS) / 1000 + 5)
+    // preStop 10 + drain 10 + app.close() bound 30 + reconcile wait 5
+    expect(pod.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(10 + Number(env.SHUTDOWN_DRAIN_MS) / 1000 + 30 + 5)
     const pdb = find(docs, 'PodDisruptionBudget', 'zeima-api')!
     expect(pdb.spec.minAvailable).toBe(1)
     const known = new Set(Object.keys(EnvSchema.properties))

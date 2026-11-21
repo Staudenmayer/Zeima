@@ -2,7 +2,10 @@
 //   1. draining: /readyz answers 503 so the load balancer stops sending new work, and the reconcile workers and timers
 //      stop claiming (what runs goes on);
 //   2. over the drain window, WebSockets are closed with 1012 at random moments (devices reconnect elsewhere, spread out);
-//   3. HTTP is closed (app.close drains in-flight requests, then its onClose hooks run: the bus connection is unlistened and closed);
+//   3. HTTP is closed (app.close drains in-flight requests, then its onClose hooks run: the bus connection is unlistened and closed).
+//      A request on the organization lock waits up to 5 s and one on Keycloak up to 10 s, so this is bounded in practice;
+//      `closeLimitMs` (30 s) makes it a rule: past it the shutdown fails (the caller logs it and exits) rather than hang
+//      until the orchestrator kills the process;
 //   4. a reconcile still running is waited for (bounded), then this replica's claims and the leader lease are released
 //      (the reconciler's onClose hook already did this when app.close ran; the call is idempotent);
 //   5. the database pools are ended.
@@ -18,6 +21,8 @@ export interface ShutdownOptions {
   inFlight?: () => Promise<unknown> | null
   /** Longest wait for that run. */
   inFlightLimitMs?: number
+  /** Longest wait for `app.close()`; past it the shutdown rejects (the process then exits with an error). Default 30 s. */
+  closeLimitMs?: number
   /** Ends the database pools. */
   endPools?: () => Promise<unknown>
 }
@@ -33,7 +38,18 @@ export async function gracefulShutdown(app: FastifyInstance, options: ShutdownOp
     void app.closeSocketsSpread(drainMs * 0.8).catch(() => {})
     await sleep(drainMs)
   }
-  await app.close()
+  const limit = options.closeLimitMs ?? 30_000
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      app.close(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`app.close() did not finish within ${limit} ms`)), limit)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
   const running = options.inFlight?.()
   if (running) {
     await Promise.race([running.catch(() => {}), sleep(options.inFlightLimitMs ?? 5_000)])

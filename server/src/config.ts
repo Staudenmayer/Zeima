@@ -136,6 +136,11 @@ export const EnvSchema = Type.Object({
    * per-account minute budgets. The 24 h push budget and the single sign-on changes are in the database and unaffected.
    */
   RATE_LIMIT_REPLICA_DIVISOR: Type.Integer({ minimum: 1, maximum: 1000, default: 1 }),
+  /**
+   * Longest (ms) a request waits for an organization's owner lock before it answers 503 `busy`. A waiting request holds a
+   * connection of the owner pool, so keep it short; the reconcile worker has its own (RECONCILE_LOCK_TIMEOUT_MS).
+   */
+  OWNER_LOCK_TIMEOUT_MS: Type.Integer({ minimum: 100, maximum: 60_000, default: 5_000 }),
   /** Event loop delay (ms) past which the API answers 503 `overloaded`. The default suits production; tests on a busy machine raise it. */
   MAX_EVENT_LOOP_DELAY_MS: Type.Integer({ minimum: 100, default: 1000 }),
 
@@ -204,6 +209,7 @@ export interface Config {
   rateLimitPerMinute: number
   rateLimitReplicaDivisor: number
   maxEventLoopDelayMs: number
+  ownerLockTimeoutMs: number
   minClientVersion: string
   billing: {
     webhookSecret: string | null
@@ -358,6 +364,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
     rateLimitReplicaDivisor: env.RATE_LIMIT_REPLICA_DIVISOR,
     maxEventLoopDelayMs: env.MAX_EVENT_LOOP_DELAY_MS,
+    ownerLockTimeoutMs: env.OWNER_LOCK_TIMEOUT_MS,
     minClientVersion: env.MIN_CLIENT_VERSION,
     billing: {
       webhookSecret: env.BILLING_WEBHOOK_SECRET ?? null,

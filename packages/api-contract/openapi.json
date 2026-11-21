@@ -176,6 +176,12 @@
                         ]
                       }
                     },
+                    "reasons": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
                     "draining": {
                       "type": "boolean"
                     }
@@ -247,6 +253,12 @@
                             ]
                           }
                         ]
+                      }
+                    },
+                    "reasons": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
                       }
                     },
                     "draining": {

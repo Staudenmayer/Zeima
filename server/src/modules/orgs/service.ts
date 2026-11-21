@@ -174,7 +174,7 @@ export function requireSeat(limit: number | null, usage: { members: number; pend
  * the second one sees the first one's result.
  */
 export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>, options: { timeoutMs?: number; /** Do not wait at all: a lock that is not free right now is `OwnerLockBusy` (no pooled connection is held waiting). */ noWait?: boolean } = {}): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? OWNER_LOCK_TIMEOUT_MS
+  const timeoutMs = options.timeoutMs ?? requestLockTimeoutMs
   return db.transaction(async (tx) => {
     if (options.noWait) {
       const rows = (await tx.execute(sql`select pg_try_advisory_xact_lock(hashtext(${`owners:${orgId}`})) as ok`)) as unknown as { ok: boolean }[]
@@ -192,8 +192,17 @@ export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => 
   })
 }
 
-/** Longest a request waits for the organization lock before it answers 503 (nothing has been changed then). */
-export const OWNER_LOCK_TIMEOUT_MS = 20_000
+/**
+ * Longest a request waits for the organization lock before it answers 503 (nothing has been changed then). A waiting
+ * request holds a connection of the owner pool (and the Keycloak call that follows the wait is inside the lock), so the
+ * wait is short: a few queued requests must not use up the pool. The reconcile worker has its own wait (RECONCILE_LOCK_TIMEOUT_MS).
+ */
+export const OWNER_LOCK_TIMEOUT_MS = 5_000
+let requestLockTimeoutMs = OWNER_LOCK_TIMEOUT_MS
+/** Sets the request-path wait (the OWNER_LOCK_TIMEOUT_MS setting); the app does this once at start. */
+export function setOwnerLockTimeoutMs(ms: number): void {
+  requestLockTimeoutMs = ms
+}
 
 /** The organization lock was not free in time. A request answers 503 with `Retry-After`; a background check puts the organization back in the queue. */
 export class OwnerLockBusy extends HttpProblem {

@@ -7,7 +7,8 @@ import { sql } from 'drizzle-orm'
 import Fastify, { type FastifyServerOptions } from 'fastify'
 import type { JWTVerifyGetKey } from 'jose'
 import type { Config } from './config.ts'
-import type { Db } from './db/index.ts'
+import { setOwnerLockTimeoutMs } from './modules/orgs/service.ts'
+import { schemaUpToDate, type Db } from './db/index.ts'
 import { Licensing } from './licensing/service.ts'
 import { discoveryRoutes } from './modules/discovery/routes.ts'
 import { healthRoutes, keycloakCheck, type ReadinessCheck } from './modules/health/routes.ts'
@@ -49,6 +50,8 @@ export interface AppOptions {
   readiness?: Record<string, ReadinessCheck>
   /** The check that gates /readyz when there is a database (tests make it fail); default: `select 1`. */
   databaseCheck?: ReadinessCheck
+  /** Replaces the check that the schema is up to date (only made when the app does not migrate itself); for tests. */
+  schemaCheck?: ReadinessCheck
   /** TXT lookups for the proof of an email domain (tests pass their own); default: the DNS. */
   dnsTxt?: (name: string) => Promise<string[][]>
   /** Host name lookups for the safety check of a provider's address (tests pass their own). */
@@ -93,7 +96,13 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   // Before the routes: it collects them through onRoute.
   await app.register(docsPlugin, { config })
   await app.register(authPlugin, { config, keys: options.keys })
+  setOwnerLockTimeoutMs(config.ownerLockTimeoutMs)
   app.decorate('lifecycle', { draining: false })
+  // While shutting down the replica still answers, but tells keep-alive clients (the reverse proxy) to move on: their
+  // next request opens a new connection, which the proxy may give to another replica. (WebSockets are closed by `closeSocketsSpread`.)
+  app.addHook('onSend', async (_request, reply) => {
+    if (app.lifecycle.draining) void reply.header('connection', 'close')
+  })
   await app.register(identityPlugin)
   await app.register(realtimePlugin)
   if (config.metricsEnabled) await app.register(metricsPlugin)
@@ -127,7 +136,13 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
         },
       }),
     },
-    checks: db ? { database: options.databaseCheck ?? (async () => void (await db.execute(sql`select 1`))) } : {},
+    checks: db
+      ? {
+          database: options.databaseCheck ?? (async () => void (await db.execute(sql`select 1`))),
+          // A replica that leaves the migrations to the step before the rollout must not serve against an older schema.
+          ...(!config.runMigrationsOnStart && { schema: options.schemaCheck ?? schemaUpToDate(db) }),
+        }
+      : {},
   })
   await app.register(discoveryRoutes, { config })
   await app.register(

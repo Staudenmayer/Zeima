@@ -45,6 +45,7 @@ touches:
 | `RECONCILE_INTERVAL_HOURS` | How often the API checks its copy of members against Keycloak (24). With several replicas one queue is shared, see `server/README.md`. |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REPLICA_DIVISOR` | Requests per minute and address the API lets through (300), and the number of API replicas (1). The per-minute limits are counted in each replica's memory, so N replicas allow N times as much; set the divisor to N and each takes 1/N. The daily push budget and the single sign-on changes budget are kept in the database and hold across all replicas whatever the divisor is. |
 | `RUN_MIGRATIONS_ON_START` | Whether the API migrates the database when it starts (default `true`; compose and Helm set `false` and migrate in a one-shot step, see "Running more than one API replica"). |
+| `OWNER_LOCK_TIMEOUT_MS`, `MAX_EVENT_LOOP_DELAY_MS` | How long a request waits for an organization's lock before 503 `busy` (5000 ms; a waiting request holds an owner-pool connection), and the event-loop delay past which the API answers 503 `overloaded` (1000 ms). |
 | `SHUTDOWN_DRAIN_MS`, `DB_OWNER_POOL_MAX`, `DB_TENANT_POOL_MAX`, `BUS_DATABASE_URL` | Drain time at shutdown (10 000 ms), the sizes of the two database pools (10 and 10), and the direct connection of the replica bus when `DATABASE_URL` is behind a pooler. Same section. |
 | `ENTITLEMENT_PUBLIC_KEYS` | Vendor keys whose licenses are accepted. |
 | `SSO_ALLOW_PRIVATE_URLS` | Allow single sign-on providers on a private network (set it on an internal installation). |
@@ -135,8 +136,9 @@ own pool (`KC_DB_POOL_MAX_SIZE`; the chart sets 20). The sum must stay below Pos
 
     replicas x (DB_OWNER_POOL_MAX + DB_TENANT_POOL_MAX + 2) + KC_DB_POOL_MAX_SIZE  <=  0.9 x max_connections
 
-With the defaults (10 and 10) one copy needs 22. With two or more copies 4 and 10 is enough (the Helm chart sets that): 2 x 16 +
-20 = 52 of PostgreSQL's default 100.
+With the defaults (10 and 10) one copy needs 22. With two or more copies the Helm chart uses 8 and 10 (a request that changes
+members or roles holds an owner-pool connection while it waits up to 5 s for the organization lock, `OWNER_LOCK_TIMEOUT_MS`): 2 x 20 +
+20 = 60 of PostgreSQL's default 100.
 
 **Migrations.** The schema is brought up to date once, by a one-shot step, not by every copy: the compose service `migrate`
 (the API depends on it finishing successfully) and, on Kubernetes, a Helm hook Job. The copies then run with
@@ -155,21 +157,22 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ```
 
 Caddy finds every `api` container through the service name (DNS, refreshed every 3 seconds) and balances over them; only
-Caddy publishes ports. A stopping copy answers `/readyz` with 503 for `SHUTDOWN_DRAIN_MS`, so Caddy moves new requests to the
-other copy; the compose file sets `stop_grace_period: 45s`, which must exceed the drain (10 s) + closing connections + the wait
-for running checks (5 s). Use the same `--scale` on every later `up`, or Compose goes back to one copy. Tried with two copies behind this Caddy: both
+Caddy publishes ports. A stopping copy keeps answering during `SHUTDOWN_DRAIN_MS` but adds `Connection: close` to every response, so Caddy's
+keep-alive connections to it move to the other copy; then it closes its port and Caddy retries a request that could not connect on the other copy. The compose file sets `stop_grace_period: 60s`: drain 10 s + closing
+connections (up to 30 s, then the API gives up and exits with an error) + the wait for running checks (5 s) + the preStop-like margin. Use the same `--scale` on every later `up`, or Compose goes back to one copy. Tried with two copies behind this Caddy: both
 answered, a graceful stop of one cost at most one request a 503 (the one that reached it while draining; the apps retry), and
-killing one outright lost no request but a few waited about 3 seconds for the other copy. Caddy checks a copy by what its requests
-return, not by polling `/readyz` (that is not possible with DNS-discovered upstreams). Restarting the copies one at a time
+killing one outright lost no request but a few waited about 3 seconds for the other copy. Caddy marks a copy unhealthy only when connecting to it fails (never because of an HTTP status: the API answers 503 `busy` or
+`overloaded` for healthy reasons, and counting those would take every copy out at once), and it does not poll `/readyz` (Caddy 2.11 cannot do
+active checks with DNS-discovered upstreams). Restarting the copies one at a time
 (`docker compose restart api` restarts them all at once) is a manual `docker restart <container>` per copy; the compose file
 does not automate a rolling restart.
 
 **On Kubernetes (Helm).** `api.replicas` defaults to 2. The chart adds a PodDisruptionBudget (`minAvailable: 1`, only with more
 than one replica), a soft spread over nodes (`api.podAntiAffinity: required` forces one copy per node), a rolling update that
-never removes a copy before its replacement is ready (`maxUnavailable: 0`, `maxSurge: 1`), a 10-second `preStop` sleep, a 45-second
+never removes a copy before its replacement is ready (`maxUnavailable: 0`, `maxSurge: 1`), a 10-second `preStop` sleep, a 60-second
 `terminationGracePeriodSeconds`, readiness on `/readyz` (database only; 503 while draining) and liveness on `/healthz` (never
-touches the database or Keycloak). Grace period > preStop sleep + `SHUTDOWN_DRAIN_MS` + HTTP drain + reconcile wait; raise them
-together. Details: [helm.md](helm.md#running-more-than-one-api-replica).
+touches the database or Keycloak). Grace period > preStop sleep (10) + `SHUTDOWN_DRAIN_MS` (10) + `app.close()` (waits for requests under way: an owner-lock wait up to 5 s, a Keycloak call up to 10 s; cut off at 30 s) + reconcile wait (5): 55 worst case; raise them
+together. A copy that does not migrate itself (`RUN_MIGRATIONS_ON_START=false`) is not ready until the newest migration of its image is applied. Details: [helm.md](helm.md#running-more-than-one-api-replica).
 
 **Backups.** `pg_dump` (or your platform's snapshots) of the `zeima` and `keycloak` databases is the whole backup. The tables that
 only hold live state, **presence** (`presence`, `ws_conn`, `replica`), are `UNLOGGED` on purpose: they are not written to the
@@ -188,7 +191,7 @@ replicated and part of a normal backup.
 | **Upgrades** | [upgrading.md](upgrading.md). Update the server before the apps. |
 | **One API process** | Do not run two copies: presence and live notifications are in memory. |
 | **Keycloak's way out** | With Helm the egress policies do this (public addresses only; `networkPolicy.egressAllowCidrs` for internal mail, directory or database servers). With Docker Compose the database is on a network without a way out, but Keycloak and the API can reach anything the host can: block private ranges and `169.254.169.254` for their containers in your host firewall (for example in the `DOCKER-USER` chain). The API also refuses provider addresses on private networks. |
-| **Rate limits** | Cluster-wide, in the database: 100 MiB of pushed data per person and day (UTC day) and 30 single sign-on changes per person and minute. Per API replica, in memory: the per-minute budgets and `RATE_LIMIT_PER_MINUTE` (divide with `RATE_LIMIT_REPLICA_DIVISOR`). At the edge, Caddy limits each client address (`RATE_LIMIT_EDGE_EVENTS` per `RATE_LIMIT_EDGE_WINDOW`, default 600 per minute for the API; `RATE_LIMIT_EDGE_ID_EVENTS`, default 300, for the sign-in service; probes, the live connection and the sign-in service's static files are not counted). It needs the module `caddy-ratelimit`, so the compose file **builds its own Caddy image** from `deploy/caddy/Dockerfile` (`up -d --build`; needs internet once, air-gapped bundles contain the built image). Behind another proxy or load balancer every client would share its address: see the notes at the top of `deploy/Caddyfile` (trusted proxies, key on `{client_ip}`). Many people behind one office address: raise the limits. |
+| **Rate limits** | Cluster-wide, in the database: 100 MiB of pushed data per person and day (UTC day) and 30 single sign-on changes per person and minute. Per API replica, in memory: the per-minute budgets and `RATE_LIMIT_PER_MINUTE` (divide with `RATE_LIMIT_REPLICA_DIVISOR`). At the edge, Caddy limits each client address (`RATE_LIMIT_EDGE_EVENTS` per `RATE_LIMIT_EDGE_WINDOW`, default 600 per minute for the API; `RATE_LIMIT_EDGE_ID_EVENTS`, default 300, for the sign-in service; probes, a WebSocket upgrade of `/v1/sync/events` and the sign-in service's static files are not counted; other requests to `/v1/sync/events` are counted in a zone of their own, 3000 per window). It needs the module `caddy-ratelimit`, so the compose file **builds its own Caddy image** from `deploy/caddy/Dockerfile` (`up -d --build`; needs internet once, air-gapped bundles contain the built image). Behind another proxy or load balancer every client would share its address: see the notes at the top of `deploy/Caddyfile` (trusted proxies, key on `{client_ip}`). Many people behind one office address: raise the limits. Not the edge's job: the in-app limit runs after authentication on protected routes, so it does not count requests whose token fails verification (guessing tokens costs the attacker nothing in-app); the edge limit does. Behind Helm there is no Caddy: set limits on the Ingress (see [helm.md](helm.md)). |
 | **Certificates** | Caddy renews its own. With your own certificates ([airgap.md](airgap.md)) renew the files and `docker compose restart caddy`. |
 
 ## When something is wrong

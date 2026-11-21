@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config.ts'
 import { schema } from '../src/db/index.ts'
 import { reconcileOrganization } from '../src/modules/orgs/reconcile.ts'
-import { withOwnerLock } from '../src/modules/orgs/service.ts'
+import { OWNER_LOCK_TIMEOUT_MS, OwnerLockBusy, setOwnerLockTimeoutMs, withOwnerLock } from '../src/modules/orgs/service.ts'
 import { inviteRetry } from '../src/plugins/identity.ts'
 import { MAX_TIMER_MS } from '../src/plugins/reconciler.ts'
 import { FakeKeycloak } from './fake-keycloak.ts'
@@ -38,6 +38,13 @@ describe('config', () => {
     expect(loadConfig({ RECONCILE_INTERVAL_HOURS: '596' }).reconcileIntervalHours).toBe(596)
     expect(() => loadConfig({ RECONCILE_INTERVAL_HOURS: '597' })).toThrow()
     expect(596 * 3_600_000).toBeLessThanOrEqual(MAX_TIMER_MS)
+  })
+
+  it('a request waits at most 5 s for an organization lock by default (it holds an owner-pool connection meanwhile), and the setting changes it', () => {
+    expect(OWNER_LOCK_TIMEOUT_MS).toBe(5_000)
+    expect(loadConfig({}).ownerLockTimeoutMs).toBe(5_000)
+    expect(loadConfig({ OWNER_LOCK_TIMEOUT_MS: '2000' }).ownerLockTimeoutMs).toBe(2_000)
+    expect(() => loadConfig({ OWNER_LOCK_TIMEOUT_MS: '60001' })).toThrow()
   })
 })
 
@@ -242,6 +249,27 @@ describe.skipIf(!(await reachable()))('reconcile hardening', () => {
   })
 
   describe('F3 and F4: the account state', () => {
+    it('a request path wait for a held organization lock ends in the configured time with OwnerLockBusy', async () => {
+      const w = await world(1)
+      setOwnerLockTimeoutMs(250)
+      try {
+        const held = gate()
+        const taken = gate()
+        const holder = withOwnerLock(database.db, w.orgId, async () => {
+          taken.open()
+          await held.promise
+        })
+        await taken.promise
+        const began = Date.now()
+        await expect(withOwnerLock(database.db, w.orgId, async () => {})).rejects.toBeInstanceOf(OwnerLockBusy)
+        expect(Date.now() - began).toBeLessThan(4_000)
+        held.open()
+        await holder
+      } finally {
+        setOwnerLockTimeoutMs(OWNER_LOCK_TIMEOUT_MS)
+      }
+    })
+
     it('F3: a reactivation committed between the snapshot and the write of another organization is not overwritten', async () => {
       const w = await world(1)
       const [u] = w.members

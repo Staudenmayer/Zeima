@@ -36,8 +36,8 @@ export async function token(claims: JWTPayload = {}, options: { expiresIn?: stri
     .sign(options.key ?? privateKey)
 }
 
-export async function testApp(options: AppOptions = {}) {
-  return buildApp(config, { logger: false, keys, readiness: {}, ...options })
+export async function testApp(options: AppOptions = {}, overrides: Partial<typeof config> = {}) {
+  return buildApp({ ...config, ...overrides }, { logger: false, keys, readiness: {}, ...options })
 }
 
 /**

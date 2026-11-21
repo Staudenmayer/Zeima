@@ -14,18 +14,24 @@ const example = read('.env.example')
 describe('the Caddyfile', () => {
   it('limits requests per client address on the API site and on the sign-in site', () => {
     expect(caddyfile).toMatch(/order rate_limit before reverse_proxy/)
-    const zones = [...caddyfile.matchAll(/zone (\w+) \{\s*key \{http\.request\.remote\.host\}\s*events \{\$(\w+):(\d+)\}\s*window \{\$(\w+):(\w+)\}/g)]
-    expect(zones.map((z) => [z[1], z[2], z[3], z[4], z[5]])).toEqual([
+    const zones = [...caddyfile.matchAll(/zone (\w+) \{\s*key \{http\.request\.remote\.host\}\s*events (?:\{\$(\w+):(\d+)\}|(\d+))\s*window \{\$(\w+):(\w+)\}/g)]
+    expect(zones.map((z) => [z[1], z[2] ?? z[4], z[3] ?? z[4], z[5], z[6]])).toEqual([
+      ['events_per_address', '3000', '3000', 'RATE_LIMIT_EDGE_WINDOW', '1m'],
       ['api_per_address', 'RATE_LIMIT_EDGE_EVENTS', '600', 'RATE_LIMIT_EDGE_WINDOW', '1m'],
       ['id_per_address', 'RATE_LIMIT_EDGE_ID_EVENTS', '300', 'RATE_LIMIT_EDGE_WINDOW', '1m'],
     ])
   })
 
-  it('does not count the probes and the real-time connection, nor the sign-in service\'s static files', () => {
-    expect(caddyfile).toMatch(/@uncounted path \/healthz \/readyz \/v1\/sync\/events\n\thandle @uncounted \{\n\t\timport api_upstream/)
+  it('does not count the probes, nor the sign-in service static files, and exempts /v1/sync/events only for a WebSocket upgrade', () => {
+    expect(caddyfile).toMatch(/@uncounted path \/healthz \/readyz\n\thandle @uncounted \{\n\t\timport api_upstream/)
     expect(caddyfile).toMatch(/@static path \/resources\/\* \/robots\.txt\n\thandle @static \{[\s\S]*?reverse_proxy keycloak:8080/)
-    // The counted handle comes after the uncounted one, so the exempt paths never reach the limiter.
-    expect(caddyfile.indexOf('handle @uncounted')).toBeLessThan(caddyfile.indexOf('zone api_per_address'))
+    // The exemption of the live connection needs the upgrade headers; any other request to that path is counted, in a zone of its own.
+    expect(caddyfile).toMatch(/@socket \{\n\t\tpath \/v1\/sync\/events\n\t\theader Connection \*Upgrade\*\n\t\theader Upgrade websocket\n\t\}\n\thandle @socket \{\n\t\timport api_upstream/)
+    expect(caddyfile).not.toMatch(/@uncounted path[^\n]*sync\/events/)
+    expect(caddyfile).toMatch(/handle \/v1\/sync\/events \{\s*rate_limit \{\s*zone events_per_address/)
+    // The counted handles come after the uncounted ones, so the exempt requests never reach the limiter.
+    for (const exempt of ['handle @uncounted', 'handle @socket']) expect(caddyfile.indexOf(exempt)).toBeLessThan(caddyfile.indexOf('zone events_per_address'))
+    expect(caddyfile.indexOf('zone events_per_address')).toBeLessThan(caddyfile.indexOf('zone api_per_address'))
   })
 
   it('has its variables passed by the compose file with the same defaults, and described in .env.example', () => {
