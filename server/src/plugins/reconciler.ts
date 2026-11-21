@@ -445,7 +445,10 @@ export const reconcilerPlugin = fp(
         stop()
         if (running.size) {
           let timer: ReturnType<typeof setTimeout> | undefined
-          await Promise.race([Promise.allSettled([...running]), new Promise<void>((r) => (timer = setTimeout(r, limitMs)))])
+          await Promise.race([Promise.allSettled([...running]), new Promise<void>((r) => {
+              timer = setTimeout(r, limitMs)
+              timer.unref() // the wait for runs never keeps the process alive
+            })])
           clearTimeout(timer)
         }
         await Promise.allSettled([...background]) // a lease renewal or tick under way must not land after the release below

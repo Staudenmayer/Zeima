@@ -447,8 +447,10 @@ describe.skipIf(!(await reachable()))('reconcile queue and lease, several replic
         a = await make(kc, { everyMs: 200 })
         expect(await until(() => a.reconciler!.isLeader(), 3_000)).toBe(true)
         expect((await lease())!.lapsed).toBe(false)
-        // A claim this replica holds (as if mid-run) when it is told to stop.
-        await database.db.execute(sql`insert into reconcile_request (org_id, claimed_by, claimed_until, not_before) values (${orgId}, ${a.reconciler!.queue.id}, now() + interval '1 hour', now() + interval '1 hour')`)
+        // A claim this replica holds (as if mid-run) when it is told to stop. The nightly tick (every 200 ms here) may have queued the
+        // organization already, so this is an upsert (an insert raced with the tick and failed on the primary key).
+        await database.db.execute(sql`insert into reconcile_request (org_id, claimed_by, claimed_until, not_before) values (${orgId}, ${a.reconciler!.queue.id}, now() + interval '1 hour', now() + interval '1 hour')
+          on conflict (org_id) do update set claimed_by = excluded.claimed_by, claimed_until = excluded.claimed_until, not_before = excluded.not_before`)
         await a.close()
         apps.splice(apps.indexOf(a), 1)
       } finally {
@@ -458,7 +460,7 @@ describe.skipIf(!(await reachable()))('reconcile queue and lease, several replic
       expect((await lease())!.lapsed).toBe(true) // released at once, not after the TTL
       const row = await rowOf(orgId)
       expect(row!.claimed_by).toBeNull()
-      expect(made.length).toBeGreaterThan(3)
+      expect(made.length).toBeGreaterThanOrEqual(3) // at least the poll, the lease renewal and the first nightly tick; more when they fired before the stop (timing-dependent)
       expect(made.every((t) => t.hasRef() === false)).toBe(true) // none keeps the process alive
       expect(made.every((t) => t._destroyed === true)).toBe(true) // none pending after close
       // Nothing is claimed or ticked afterwards.
