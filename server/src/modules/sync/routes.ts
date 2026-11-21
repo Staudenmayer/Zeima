@@ -20,7 +20,7 @@ const PUSH_LOCK_TIMEOUT_MS = 3_000
 import type { AuthUser } from '../../plugins/auth.ts'
 import { SECURITY } from '../../plugins/auth.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { Quota } from '../../plugins/quota.ts'
+import { perReplica, Quota, SHARED_QUOTAS, SharedQuota } from '../../plugins/quota.ts'
 import { typesAcceptable } from '../../sync/schema.ts'
 import { ensureOrgWorkspace } from '../orgs/service.ts'
 import { publishChanges } from '../../plugins/bus.ts'
@@ -162,12 +162,16 @@ async function saveRow(tx: Tx, workspaceId: string, table: string, rowId: string
   }
 }
 
-export const syncRoutes: FastifyPluginAsyncTypebox = async (app) => {
-  const pushRequests = new Quota(PUSH_REQUESTS_PER_MINUTE)
-  const pushChanges = new Quota(PUSH_CHANGES_PER_MINUTE)
-  const pushBytes = new Quota(PUSH_BYTES_PER_MINUTE)
-  const pushBytesDay = new Quota(PUSH_BYTES_PER_DAY, 24 * 60 * 60_000)
-  const pullRequests = new Quota(PULL_REQUESTS_PER_MINUTE)
+export const syncRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = async (app, { rateDivisor = 1 } = {}) => {
+  // Per-minute budgets live in this process (see RATE_LIMIT_REPLICA_DIVISOR); a budget is never below what one
+  // largest legitimate request costs, or that request could never be made.
+  const pushRequests = new Quota(perReplica(PUSH_REQUESTS_PER_MINUTE, rateDivisor))
+  const pushChanges = new Quota(perReplica(PUSH_CHANGES_PER_MINUTE, rateDivisor, MAX_CHANGES))
+  const pushBytes = new Quota(perReplica(PUSH_BYTES_PER_MINUTE, rateDivisor, MAX_PUSH_BODY))
+  const pullRequests = new Quota(perReplica(PULL_REQUESTS_PER_MINUTE, rateDivisor))
+  // The day's budget is in the database, so it holds across all replicas (fixed UTC-day window). Failure: a push
+  // needs the database anyway, so an error of the counter fails the request like any database error; no fail-open.
+  let pushBytesDay: SharedQuota | null = null
   const db = () => {
     if (!app.db) throw new HttpProblem(503, 'unavailable', 'the database is not configured')
     return app.db
@@ -276,7 +280,8 @@ export const syncRoutes: FastifyPluginAsyncTypebox = async (app) => {
       // The size of what was parsed, not the header (a chunked request has none).
       const size = Math.max(1, JSON.stringify(request.body).length)
       pushBytes.spend(user.id, size, 'bytes')
-      pushBytesDay.spend(user.id, size, 'bytes today')
+      pushBytesDay ??= new SharedQuota(db(), SHARED_QUOTAS.pushDay.name, PUSH_BYTES_PER_DAY, SHARED_QUOTAS.pushDay.windowSec)
+      await pushBytesDay.spend(user.id, size, 'bytes today', 'the day')
       await app.licensing.require(db(), user, 'sync')
       return withUser(db(), callerOf(user), async (tx) => {
         const [ws] = await tx.select().from(schema.workspace).where(eq(schema.workspace.id, workspaceId))

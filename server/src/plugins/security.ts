@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import type { Config } from '../config.ts'
 import { HttpProblem } from './errors.ts'
+import { perReplica } from './quota.ts'
 
 export const securityPlugin = fp(
   async (app: FastifyInstance, { config }: { config: Config }) => {
@@ -18,7 +19,7 @@ export const securityPlugin = fp(
       credentials: false,
     })
     await app.register(rateLimit, {
-      max: config.rateLimitPerMinute,
+      max: perReplica(config.rateLimitPerMinute, config.rateLimitReplicaDivisor),
       timeWindow: '1 minute',
       // Injected test sockets have no address.
       keyGenerator: (request) => request.ip ?? 'unknown',

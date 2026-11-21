@@ -12,7 +12,7 @@ import { SECURITY } from '../../plugins/auth.ts'
 import { CATALOG, cleanPermissions, covers, isBuiltinRole, ORG_ROLES, type Permissions, SCOPES } from '../../plugins/permissions.ts'
 import { type Actor, authorize, can, scopeOf } from '../../plugins/authz.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { Quota } from '../../plugins/quota.ts'
+import { perReplica, Quota } from '../../plugins/quota.ts'
 import { PRESENCE_STATES, type PresenceState } from '../../plugins/presence.ts'
 import { departmentsOf, effective, loadPolicies, orgWorkspaceId } from '../sync/policy.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
@@ -102,13 +102,13 @@ const Seats = Type.Object({
 
 const OrgInfo = Type.Object({ id: Type.String(), name: Type.String(), role: Role, seats: Seats })
 
-export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
+export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = async (app, { rateDivisor = 1 } = {}) => {
   /** A device reports about once a minute and on each change; far more than that is somebody making the others' sockets busy. */
-  const presenceReports = new Quota(90)
+  const presenceReports = new Quota(perReplica(90, rateDivisor))
   /** Free/busy and room lookups read a whole workspace's meetings: a person asks a few times a minute. */
-  const planningLookups = new Quota(30)
+  const planningLookups = new Quota(perReplica(30, rateDivisor))
   /** Calls that make the API talk to Keycloak at length (a whole-organization check, a provider's metadata). */
-  const heavyAdminCalls = new Quota(6)
+  const heavyAdminCalls = new Quota(perReplica(6, rateDivisor))
   const keycloak = (): KeycloakAdmin => {
     if (!app.keycloakAdmin) {
       throw new HttpProblem(503, 'org_admin_unavailable', 'organization management is not set up: the API has no Keycloak admin credentials')

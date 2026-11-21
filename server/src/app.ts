@@ -133,13 +133,13 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   await app.register(
     async (v1) => {
       await v1.register(meRoutes)
-      await v1.register(orgRoutes)
+      await v1.register(orgRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
       await v1.register(ssoRoutes, { config, ...(options.dnsTxt && { txt: options.dnsTxt }), ...(options.dnsResolver && { resolver: options.dnsResolver }), ...(options.ssoFetch && { fetchMetadata: options.ssoFetch }) })
       await v1.register(scimRoutes, { config })
       await v1.register(addonRoutes, { config })
       await v1.register(jurisdictionRoutes, { config })
       await v1.register(internalRoutes, { config })
-      await v1.register(syncRoutes)
+      await v1.register(syncRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
       await v1.register(licensingRoutes)
       // Offline licenses are for self-hosted installs; the cloud has billing.
       if (config.deploymentMode === 'self_hosted' || options.documentAll) await v1.register(licenseRoutes)

@@ -122,7 +122,14 @@ export const EnvSchema = Type.Object({
   METRICS_ENABLED: Type.Boolean({ default: false }),
   /** Browser origins allowed by CORS, comma-separated (the desktop app needs none). */
   CORS_ORIGINS: Type.String({ default: '' }),
+  /** Requests per minute and address the in-app limit lets through (across the cluster when RATE_LIMIT_REPLICA_DIVISOR matches the replicas). */
   RATE_LIMIT_PER_MINUTE: Type.Integer({ minimum: 1, default: 300 }),
+  /**
+   * Number of API replicas that share the per-minute anti-flood limits. Those counters are per process, so N replicas
+   * allow N times the limit; set this to N and each replica allows 1/N (rounded up) of RATE_LIMIT_PER_MINUTE and of the
+   * per-account minute budgets. The 24 h push budget and the single sign-on changes are in the database and unaffected.
+   */
+  RATE_LIMIT_REPLICA_DIVISOR: Type.Integer({ minimum: 1, maximum: 1000, default: 1 }),
 
   /** Ed25519 private key (PKCS#8 DER, base64url) that signs entitlement tokens. Cloud only; development uses a built-in key. */
   ENTITLEMENT_SIGNING_KEY: Type.Optional(Type.String()),
@@ -186,6 +193,7 @@ export interface Config {
   metricsEnabled: boolean
   corsOrigins: string[]
   rateLimitPerMinute: number
+  rateLimitReplicaDivisor: number
   minClientVersion: string
   billing: {
     webhookSecret: string | null
@@ -337,6 +345,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     metricsEnabled: env.METRICS_ENABLED,
     corsOrigins: list(env.CORS_ORIGINS),
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
+    rateLimitReplicaDivisor: env.RATE_LIMIT_REPLICA_DIVISOR,
     minClientVersion: env.MIN_CLIENT_VERSION,
     billing: {
       webhookSecret: env.BILLING_WEBHOOK_SECRET ?? null,

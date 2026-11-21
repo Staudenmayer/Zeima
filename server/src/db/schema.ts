@@ -197,6 +197,21 @@ export const reconcileRequest = pgTable('reconcile_request', {
   lastError: text('last_error'),
 })
 
+/**
+ * Spent budget of the quotas that must hold across all API replicas (owner only, logged: a restart of the database
+ * must not give a day's budget back). One row per key and fixed window; `window_start` is computed on the database
+ * clock, `used` is raised by one atomic upsert that refuses to pass the limit (plugins/quota.ts, `SharedQuota`).
+ */
+export const quotaCounter = pgTable(
+  'quota_counter',
+  {
+    key: text('key').notNull(),
+    windowStart: timestamp('window_start', { withTimezone: true }).notNull(),
+    used: bigint('used', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.key, t.windowStart] })],
+)
+
 /** Accounts that were switched off and whose sessions Keycloak has not yet ended (owner only); retried with a backoff. */
 export const logoutPending = pgTable('logout_pending', {
   userId: uuid('user_id')

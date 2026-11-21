@@ -1,5 +1,20 @@
 # HTTPS in front of the API and Keycloak (deploy/docker-compose.yml).
 # DOMAIN comes from the environment; certificates are automatic.
+#
+# Per-address rate limiting at the edge needs the module github.com/mholt/caddy-ratelimit, which the stock Caddy image
+# does not have: docker-compose.yml builds deploy/caddy/Dockerfile (Caddy with it). The zones count requests per client
+# address, `{http.request.remote.host}`: the address Caddy's TCP peer has. That is the real client when Caddy is the
+# first thing the internet reaches (the docker-compose setup). If another proxy or load balancer sits in front of Caddy
+# every client would share THAT proxy's address and be limited together: then tell Caddy to trust it and key the zones on
+# the client address it reports, by adding to the global block below
+#     servers { trusted_proxies static <the proxy's address range>  client_ip_headers X-Forwarded-For }
+# and changing both `key` lines to `{client_ip}`. (Not done by default: trusting a header nobody sets lets anyone choose
+# their own address.) The API has its own per-address limit behind this one (RATE_LIMIT_PER_MINUTE, TRUST_PROXY).
+# RATE_LIMIT_EDGE_EVENTS / _ID_EVENTS requests per RATE_LIMIT_EDGE_WINDOW per address; over it Caddy answers 429.
+
+{
+	order rate_limit before reverse_proxy
+}
 
 {$DOMAIN} {
 	# Metrics are for the monitoring inside the network (api:3000/metrics), not for the internet.
@@ -8,7 +23,22 @@
 	# Keycloak's events are for the installation's own network, too (the API also refuses them on this port).
 	@internal path /v1/internal /v1/internal/*
 	respond @internal 404
-	reverse_proxy api:3000
+	# Not counted: probes, and the real-time connection (its upgrade is one request; what is sent over it afterwards
+	# is not seen by Caddy as requests at all).
+	@uncounted path /healthz /readyz /v1/sync/events
+	handle @uncounted {
+		reverse_proxy api:3000
+	}
+	handle {
+		rate_limit {
+			zone api_per_address {
+				key {http.request.remote.host}
+				events {$RATE_LIMIT_EDGE_EVENTS:600}
+				window {$RATE_LIMIT_EDGE_WINDOW:1m}
+			}
+		}
+		reverse_proxy api:3000
+	}
 }
 
 id.{$DOMAIN} {
@@ -19,7 +49,26 @@ id.{$DOMAIN} {
 	@noregistration path /realms/zeima/clients-registrations /realms/zeima/clients-registrations/*
 	respond @noregistration 404
 	@signin path /realms/zeima /realms/zeima/* /resources/* /robots.txt
+	# The realm's static files (the login page loads a dozen of them) do not count: only the pages and endpoints do, which
+	# is what guessing passwords and flooding the token endpoint would use. The limit is generous so that a whole office
+	# behind one address can sign in at the same time.
+	@static path /resources/* /robots.txt
+	handle @static {
+		header {
+			Strict-Transport-Security "max-age=31536000"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+		}
+		reverse_proxy keycloak:8080
+	}
 	handle @signin {
+		rate_limit {
+			zone id_per_address {
+				key {http.request.remote.host}
+				events {$RATE_LIMIT_EDGE_ID_EVENTS:300}
+				window {$RATE_LIMIT_EDGE_WINDOW:1m}
+			}
+		}
 		header {
 			Strict-Transport-Security "max-age=31536000"
 			X-Content-Type-Options nosniff

@@ -43,6 +43,7 @@ touches:
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | Lets the API manage organizations. Without it organization routes answer 503. |
 | `KEYCLOAK_WEBHOOK_SECRET` | Lets Keycloak tell the API about changes at once; otherwise the nightly check does it. |
 | `RECONCILE_INTERVAL_HOURS` | How often the API checks its copy of members against Keycloak (24). With several replicas one queue is shared, see `server/README.md`. |
+| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REPLICA_DIVISOR` | Requests per minute and address the API lets through (300), and the number of API replicas (1). The per-minute limits are counted in each replica's memory, so N replicas allow N times as much; set the divisor to N and each takes 1/N. The daily push budget and the single sign-on changes budget are kept in the database and hold across all replicas whatever the divisor is. |
 | `ENTITLEMENT_PUBLIC_KEYS` | Vendor keys whose licenses are accepted. |
 | `SSO_ALLOW_PRIVATE_URLS` | Allow single sign-on providers on a private network (set it on an internal installation). |
 | `ADDON_REGISTRY_DIR`, `JURISDICTIONS_DIR` | Addons and country profiles you offer ([addons.md](addons.md), [country-profiles.md](country-profiles.md)). |
@@ -112,6 +113,7 @@ lost or stolen laptop. Secrets (sign-in tokens, addon accounts) are in the opera
 | **Upgrades** | [upgrading.md](upgrading.md). Update the server before the apps. |
 | **One API process** | Do not run two copies: presence and live notifications are in memory. |
 | **Keycloak's way out** | With Helm the egress policies do this (public addresses only; `networkPolicy.egressAllowCidrs` for internal mail, directory or database servers). With Docker Compose the database is on a network without a way out, but Keycloak and the API can reach anything the host can: block private ranges and `169.254.169.254` for their containers in your host firewall (for example in the `DOCKER-USER` chain). The API also refuses provider addresses on private networks. |
+| **Rate limits** | Cluster-wide, in the database: 100 MiB of pushed data per person and day (UTC day) and 30 single sign-on changes per person and minute. Per API replica, in memory: the per-minute budgets and `RATE_LIMIT_PER_MINUTE` (divide with `RATE_LIMIT_REPLICA_DIVISOR`). At the edge, Caddy limits each client address (`RATE_LIMIT_EDGE_EVENTS` per `RATE_LIMIT_EDGE_WINDOW`, default 600 per minute for the API; `RATE_LIMIT_EDGE_ID_EVENTS`, default 300, for the sign-in service; probes, the live connection and the sign-in service's static files are not counted). It needs the module `caddy-ratelimit`, so the compose file **builds its own Caddy image** from `deploy/caddy/Dockerfile` (`up -d --build`; needs internet once, air-gapped bundles contain the built image). Behind another proxy or load balancer every client would share its address: see the notes at the top of `deploy/Caddyfile` (trusted proxies, key on `{client_ip}`). Many people behind one office address: raise the limits. |
 | **Certificates** | Caddy renews its own. With your own certificates ([airgap.md](airgap.md)) renew the files and `docker compose restart caddy`. |
 
 ## When something is wrong
