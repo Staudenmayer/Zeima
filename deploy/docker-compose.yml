@@ -10,6 +10,10 @@
 # trial on one machine use DOMAIN=localhost (Caddy's own local CA; browsers
 # and the app will not trust it until you install that CA).
 #
+# One machine, more than one API copy: `docker compose ... up -d --scale api=2` (docs/admin-guide.md, "Running more than
+# one API replica"). Caddy finds every copy by the service name and balances over the ones whose /readyz is ready; set
+# RATE_LIMIT_REPLICA_DIVISOR in deploy/.env to the same number. The API has no container_name and publishes no port, so it scales.
+#
 # The desktop app finds everything from PUBLIC_URL (Settings → Account →
 # Server). Syncing needs a license: until an entitlement is added for your
 # users or organization the server runs everything else but offers the Free
@@ -95,6 +99,29 @@ services:
       postgres:
         condition: service_healthy
 
+  # One-shot: applies the database migrations and sets up the restricted login, then exits. The API copies wait for it
+  # (and do not start if it fails: `docker compose logs migrate`). Safe to run again; it runs on every `up`.
+  migrate:
+    networks: [db]
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: zeima-api:${ZEIMA_VERSION:-latest}
+    command: ["node", "server/src/migrate.ts"]
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 256m
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://zeima:${POSTGRES_PASSWORD}@postgres:5432/zeima
+      APP_DATABASE_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in deploy/.env (16+ letters and digits)}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     networks: [default, db]
     build:
@@ -108,6 +135,10 @@ services:
     tmpfs: [/tmp]
     mem_limit: 512m
     restart: unless-stopped
+    # A stopping copy first answers /readyz with 503 and `Connection: close` for SHUTDOWN_DRAIN_MS (10 s), so Caddy's
+    # connections to it move to the other copies, then closes connections (up to 30 s, the API cuts it off there) and lets
+    # the reconcile runs finish (5 s): 10 + 10 + 30 + 5 = 55 worst case, so 60 (docs/admin-guide.md).
+    stop_grace_period: 60s
     environment:
       NODE_ENV: production
       DEPLOYMENT_MODE: self_hosted
@@ -120,6 +151,14 @@ services:
       # Requests run through a restricted login (`zeima_app`: no superuser, row-level security applies and cannot be
       # stepped out of); the API sets the login up with this password. Letters, digits and _ . ~ - only.
       APP_DATABASE_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in deploy/.env (16+ letters and digits)}
+      # The `migrate` service brings the schema up to date (and sets that login up) once per `up`, before any API copy starts.
+      RUN_MIGRATIONS_ON_START: "false"
+      SHUTDOWN_DRAIN_MS: "10000"
+      # How many API copies share the per-minute anti-flood limits: set it to the number you run with `--scale api=N`.
+      RATE_LIMIT_REPLICA_DIVISOR: ${RATE_LIMIT_REPLICA_DIVISOR:-1}
+      # Connections per copy: owner pool + restricted pool + 1 listen + 1 notify (docs/admin-guide.md, "Database connections").
+      DB_OWNER_POOL_MAX: ${DB_OWNER_POOL_MAX:-10}
+      DB_TENANT_POOL_MAX: ${DB_TENANT_POOL_MAX:-10}
       KEYCLOAK_URL: ${ID_URL}
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080
       DOCS_ENABLED: ${DOCS_ENABLED:-false}
@@ -140,11 +179,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       keycloak:
         condition: service_started
 
   caddy:
-    image: docker.io/library/caddy:2@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    # Caddy plus the rate limiting module (caddy/Dockerfile); `up -d --build` makes it.
+    build:
+      context: ./caddy
+    # The name the air-gapped bundle loads the image under (docs/airgap.md).
+    image: zeima-caddy:2.11.9
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
@@ -154,6 +199,9 @@ services:
     mem_limit: 256m
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in deploy/.env}
+      RATE_LIMIT_EDGE_EVENTS: ${RATE_LIMIT_EDGE_EVENTS:-600}
+      RATE_LIMIT_EDGE_ID_EVENTS: ${RATE_LIMIT_EDGE_ID_EVENTS:-300}
+      RATE_LIMIT_EDGE_WINDOW: ${RATE_LIMIT_EDGE_WINDOW:-1m}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"

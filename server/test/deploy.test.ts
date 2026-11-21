@@ -177,11 +177,12 @@ describe('the compose file and the proxy', () => {
     expect(compose).toContain('TRUST_PROXY: "1"')
     expect((compose.match(/no-new-privileges:true/g) ?? []).length).toBeGreaterThanOrEqual(4)
     expect(compose).toMatch(/postgres:17@sha256:[0-9a-f]{64}/)
-    expect(compose).toMatch(/caddy:2@sha256:[0-9a-f]{64}/)
+    // Caddy is built from deploy/caddy/Dockerfile (it needs the rate limiting module): the pins moved there.
+    expect(readFileSync(join(root, 'deploy/caddy/Dockerfile'), 'utf8')).toMatch(/caddy:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}/)
     expect(compose).toContain('APP_DATABASE_PASSWORD')
     // The database has no way out: it is on an internal network, with only the API and Keycloak joined to it.
     expect(compose).toMatch(/networks:\n  db:\n    internal: true/)
-    expect(compose.match(/networks: \[(?:default, )?db\]/g)?.length).toBe(3)
+    expect(compose.match(/networks: \[(?:default, )?db\]/g)?.length).toBe(4) // postgres, keycloak, migrate, api
   })
 })
 

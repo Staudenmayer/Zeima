@@ -75,8 +75,9 @@ if [ "$images" = 1 ]; then
   echo "building the images…"
   "$engine" build -f "$ROOT/server/Dockerfile" -t "zeima-api:$version" "$ROOT"
   "$engine" build -t "zeima-keycloak:26.8.1" "$ROOT/deploy/keycloak"
-  for img in docker.io/library/postgres:17 docker.io/library/caddy:2; do "$engine" pull "$img"; done
-  "$engine" save -o "$dir/images/zeima.tar" "zeima-api:$version" "zeima-keycloak:26.8.1" docker.io/library/postgres:17 docker.io/library/caddy:2
+  "$engine" build -t "zeima-caddy:2.11.9" "$ROOT/deploy/caddy"
+  for img in docker.io/library/postgres:17; do "$engine" pull "$img"; done
+  "$engine" save -o "$dir/images/zeima.tar" "zeima-api:$version" "zeima-keycloak:26.8.1" "zeima-caddy:2.11.9" docker.io/library/postgres:17
 fi
 
 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"

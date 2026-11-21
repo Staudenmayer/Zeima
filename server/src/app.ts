@@ -7,7 +7,8 @@ import { sql } from 'drizzle-orm'
 import Fastify, { type FastifyServerOptions } from 'fastify'
 import type { JWTVerifyGetKey } from 'jose'
 import type { Config } from './config.ts'
-import type { Db } from './db/index.ts'
+import { setOwnerLockTimeoutMs } from './modules/orgs/service.ts'
+import { schemaUpToDate, type Db } from './db/index.ts'
 import { Licensing } from './licensing/service.ts'
 import { discoveryRoutes } from './modules/discovery/routes.ts'
 import { healthRoutes, keycloakCheck, type ReadinessCheck } from './modules/health/routes.ts'
@@ -26,6 +27,9 @@ import { meRoutes } from './modules/me/routes.ts'
 import { authPlugin } from './plugins/auth.ts'
 import { rolesPlugin } from './modules/orgs/roles.ts'
 import { realtimePlugin } from './plugins/realtime.ts'
+import { presencePlugin, type PresenceTiming } from './plugins/presence.ts'
+import { type ReconcileTiming, reconcilerPlugin } from './plugins/reconciler.ts'
+import { type Bus, busPlugin, MemoryBus, PgBus } from './plugins/bus.ts'
 import { identityPlugin } from './plugins/identity.ts'
 import { docsPlugin } from './plugins/docs.ts'
 import { errorsPlugin } from './plugins/errors.ts'
@@ -42,14 +46,24 @@ export interface AppOptions {
   keycloakAdmin?: KeycloakAdmin | null
   /** Register the modules of both deployment modes. For the API document only. */
   documentAll?: boolean
-  /** Readiness checks; default: Keycloak. */
+  /** Reported by /readyz but never failing it; default: Keycloak. */
   readiness?: Record<string, ReadinessCheck>
+  /** The check that gates /readyz when there is a database (tests make it fail); default: `select 1`. */
+  databaseCheck?: ReadinessCheck
+  /** Replaces the check that the schema is up to date (only made when the app does not migrate itself); for tests. */
+  schemaCheck?: ReadinessCheck
   /** TXT lookups for the proof of an email domain (tests pass their own); default: the DNS. */
   dnsTxt?: (name: string) => Promise<string[][]>
   /** Host name lookups for the safety check of a provider's address (tests pass their own). */
   dnsResolver?: (host: string) => Promise<{ address: string }[]>
   /** Reads a single sign-on provider's metadata document; the real network unless a test gives its own. */
   ssoFetch?: (url: URL) => Promise<string>
+  /** The bus between replicas (tests pass their own); default: from `config.bus`, in-process without a database. */
+  bus?: Bus
+  /** Timing of the presence heartbeat and sweep (tests make them short). */
+  presenceTiming?: Partial<PresenceTiming>
+  /** Timing of the reconcile queue and the nightly check (tests make them short); `autostart` starts the poll, the lease and the nightly timer (the server does). */
+  reconcileTiming?: Partial<ReconcileTiming>
 }
 
 export async function buildApp(config: Config, options: AppOptions = {}) {
@@ -82,6 +96,13 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   // Before the routes: it collects them through onRoute.
   await app.register(docsPlugin, { config })
   await app.register(authPlugin, { config, keys: options.keys })
+  setOwnerLockTimeoutMs(config.ownerLockTimeoutMs)
+  app.decorate('lifecycle', { draining: false })
+  // While shutting down the replica still answers, but tells keep-alive clients (the reverse proxy) to move on: their
+  // next request opens a new connection, which the proxy may give to another replica. (WebSockets are closed by `closeSocketsSpread`.)
+  app.addHook('onSend', async (_request, reply) => {
+    if (app.lifecycle.draining) void reply.header('connection', 'close')
+  })
   await app.register(identityPlugin)
   await app.register(realtimePlugin)
   if (config.metricsEnabled) await app.register(metricsPlugin)
@@ -90,25 +111,50 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   app.decorate('licensing', new Licensing(config))
   app.decorate('keycloakAdmin', options.keycloakAdmin !== undefined ? options.keycloakAdmin : config.keycloak.admin ? new HttpKeycloakAdmin(config.keycloak.admin, fetch, app.log) : null)
   if (db) app.decorate('db', db)
+  const bus = options.bus ?? (config.bus === 'pg' && db ? new PgBus({ url: config.busDatabaseUrl, log: app.log, pingIntervalMs: config.busPingIntervalMs, pingTimeoutMs: config.busPingTimeoutMs }) : new MemoryBus())
+  await app.register(busPlugin, { bus, resyncSpreadMs: config.busResyncSpreadMs, resyncMinIntervalMs: config.busResyncMinIntervalMs })
+  await app.register(presencePlugin, { timing: { resyncSpreadMs: config.busResyncSpreadMs, ...options.presenceTiming } })
+  await app.register(reconcilerPlugin, {
+    timing: {
+      ...config.reconcile,
+      firstMs: 60_000,
+      bootGapMs: 600_000,
+      everyMs: config.reconcileIntervalHours * 3_600_000,
+      autostart: false,
+      ...options.reconcileTiming,
+    },
+  })
   await app.register(rolesPlugin, { membershipTtlMs: config.env === 'test' ? 0 : undefined })
+  // Only the database gates readiness: Keycloak down must not take every replica out of the load balancer.
   await app.register(healthRoutes, {
     cacheMs: config.env === 'test' ? 0 : undefined,
-    checks: {
+    // Reported only: a replica without the bus still serves its own devices, and the cache timers bound the staleness.
+    info: {
       ...(options.readiness ?? { keycloak: keycloakCheck(config.keycloak.jwksUrl) }),
-      ...(db && { database: async () => void (await db.execute(sql`select 1`)) }),
+      ...(bus.kind === 'pg' && { bus: async () => {
+          if (bus.status() !== 'ok') throw new Error('the bus is not listening')
+        },
+      }),
     },
+    checks: db
+      ? {
+          database: options.databaseCheck ?? (async () => void (await db.execute(sql`select 1`))),
+          // A replica that leaves the migrations to the step before the rollout must not serve against an older schema.
+          ...(!config.runMigrationsOnStart && { schema: options.schemaCheck ?? schemaUpToDate(db) }),
+        }
+      : {},
   })
   await app.register(discoveryRoutes, { config })
   await app.register(
     async (v1) => {
       await v1.register(meRoutes)
-      await v1.register(orgRoutes)
+      await v1.register(orgRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
       await v1.register(ssoRoutes, { config, ...(options.dnsTxt && { txt: options.dnsTxt }), ...(options.dnsResolver && { resolver: options.dnsResolver }), ...(options.ssoFetch && { fetchMetadata: options.ssoFetch }) })
       await v1.register(scimRoutes, { config })
       await v1.register(addonRoutes, { config })
       await v1.register(jurisdictionRoutes, { config })
       await v1.register(internalRoutes, { config })
-      await v1.register(syncRoutes)
+      await v1.register(syncRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
       await v1.register(licensingRoutes)
       // Offline licenses are for self-hosted installs; the cloud has billing.
       if (config.deploymentMode === 'self_hosted' || options.documentAll) await v1.register(licenseRoutes)
@@ -123,6 +169,10 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
 }
 
 declare module 'fastify' {
+  interface FastifyInstance {
+    /** Set when shutdown begins; /readyz answers 503 from then on. */
+    lifecycle: { draining: boolean }
+  }
   interface FastifyContextConfig {
     /** Marks a route that is open on purpose, and says why (see the `onRoute` check in `buildApp`). */
     public?: string

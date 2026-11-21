@@ -17,7 +17,7 @@ import { SSO_ADDRESS_KEYS, ssoAlias, type KeycloakAdmin, type SsoInput } from '.
 import { SECURITY } from '../../plugins/auth.ts'
 import { authorize } from '../../plugins/authz.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { Quota } from '../../plugins/quota.ts'
+import { perReplica, SHARED_QUOTAS, SharedQuota } from '../../plugins/quota.ts'
 import { audit } from './service.ts'
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) })
@@ -257,8 +257,19 @@ export const ssoRoutes: FastifyPluginAsyncTypebox<SsoRouteOptions> = async (app,
     return { user: request.user, orgId }
   }
 
-  /** Each change reads a provider's metadata and talks to Keycloak: a few a minute is plenty. */
-  const changes = new Quota(30)
+  /**
+   * Each change reads a provider's metadata and talks to Keycloak: a few a minute is plenty. Kept in the database, so
+   * 30 a minute holds across all replicas (fixed clock-minute windows). Fails OPEN: if the counter cannot be read or
+   * written, a coalesced warning is logged and this replica counts on its own (same limit, divided by
+   * RATE_LIMIT_REPLICA_DIVISOR), because the change itself does not need the counter table.
+   */
+  let changes: SharedQuota | null = null
+  const changeQuota = () =>
+    (changes ??= new SharedQuota(database(), SHARED_QUOTAS.ssoChanges.name, 30, SHARED_QUOTAS.ssoChanges.windowSec, {
+      failOpen: true,
+      log: app.log,
+      localMax: perReplica(30, config.rateLimitReplicaDivisor),
+    }))
 
   // Single sign-on is an enterprise feature on the cloud.
   app.addHook('preHandler', async (request) => {
@@ -330,7 +341,7 @@ export const ssoRoutes: FastifyPluginAsyncTypebox<SsoRouteOptions> = async (app,
       const { orgId } = request.params
       const actor = actorIn({ user: request.user! }, orgId)
       authorize(actor, 'org.settings', { orgId })
-      changes.spend(request.user!.id, 1, 'single sign-on changes')
+      await changeQuota().spend(request.user!.id, 1, 'single sign-on changes', 'the minute')
       const body = request.body
       const source = await checkSourceUrl(body.sourceUrl, config.sso.allowPrivateUrls, resolver)
       const domains = normalizeDomains(body.domains)

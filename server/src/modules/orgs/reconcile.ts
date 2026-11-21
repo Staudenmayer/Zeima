@@ -3,14 +3,15 @@
 // (SPEC §7.2). Runs at night, and when Keycloak says something changed
 // (`POST /v1/internal/keycloak-events`), for one organization at a time.
 
-import { and, eq, isNull, notInArray } from 'drizzle-orm'
+import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm'
 import type { Db } from '../../db/index.ts'
 import { schema } from '../../db/index.ts'
 import type { KeycloakAdmin } from '../../keycloak/admin.ts'
 import { ORG_ROLES, type RoleKey } from '../../plugins/permissions.ts'
-import { lockPushOrder } from '../../db/locks.ts'
-import { forgetMembership } from './roles.ts'
-import { purgeMemberOrgData, withOwnerLock } from './service.ts'
+import { isLockTimeout, lockPushOrder } from '../../db/locks.ts'
+import { forgetAccounts } from '../../plugins/identity.ts'
+import { forgetMemberships } from './roles.ts'
+import { OwnerLockBusy, purgeMemberOrgData, withOwnerLock } from './service.ts'
 
 export interface ReconcileResult {
   members: number
@@ -26,6 +27,30 @@ export interface ReconcileResult {
 export interface ReconcileOptions {
   /** The seats the organization has; null is unlimited. Without it nobody is turned away. */
   seatLimit?: (orgId: string) => Promise<number | null>
+  /** Longest wait for the organization lock and the push lock; past it the run ends with `ReconcileBusy` (nothing was changed). Without it: the request-path limit of `withOwnerLock`. */
+  lockTimeoutMs?: number
+  /** Asks for another check of this organization after `delayMs` (a failed sign-out is retried that way). */
+  requeue?: (delayMs: number) => void
+  /** Delay of the first retry of a failed sign-out, and the longest delay (doubling, jittered). */
+  retryBaseMs?: number
+  retryCapMs?: number
+  /** Counters of what went wrong, for the replica's stats. */
+  stats?: { logoutFailures: number; removeFailures: number }
+  log?: (msg: string, err?: unknown) => void
+}
+
+/** The organization (or the push lock) was busy for longer than `lockTimeoutMs`: nothing was changed, the check should be tried again soon. */
+export class ReconcileBusy extends Error {
+  constructor() {
+    super('the organization is busy')
+    this.name = 'ReconcileBusy'
+  }
+}
+
+/** Delay before retry number `attempts` (1 is the first): base, doubled each time, capped, with jitter (0.5x to 1x so a herd spreads out). */
+export function backoffMs(attempts: number, baseMs: number, capMs: number): number {
+  const raw = Math.min(capMs, baseMs * 2 ** Math.max(0, attempts - 1))
+  return Math.max(1, Math.round(raw * (0.5 + Math.random() / 2)))
 }
 
 /** The role a person has, if any: the highest built-in one (owner > admin > manager > member), else one of the organization's own. */
@@ -35,9 +60,9 @@ function roleOf(userId: string, roles: Record<RoleKey, string[]>): RoleKey | nul
   return Object.entries(roles).find(([, ids]) => ids.includes(userId))?.[0] ?? null
 }
 
-// One check per organization at a time: events arrive faster than a check finishes, and every check holds a pooled
-// connection while it waits for the organization lock. A call made while one is running waits for it and then shares
-// one more run (which reads Keycloak after all of them asked).
+// Checks made in this process while one is running for the same organization wait for it and share one more run (which
+// reads Keycloak after all of them asked). That is only for callers that call this function directly; the API goes
+// through the shared queue (plugins/reconciler.ts), which does the same across replicas and calls `reconcileRun`.
 const flights = new Map<string, { done: Promise<void>; queued?: Promise<ReconcileResult> }>()
 
 export function reconcileOrganization(db: Db, kc: KeycloakAdmin, orgId: string, opts: ReconcileOptions = {}): Promise<ReconcileResult> {
@@ -46,9 +71,19 @@ export function reconcileOrganization(db: Db, kc: KeycloakAdmin, orgId: string, 
     flight.queued ??= flight.done.then(() => reconcileOrganization(db, kc, orgId, opts))
     return flight.queued
   }
-  const result = reconcileOnce(db, kc, orgId, opts)
+  const result = reconcileRun(db, kc, orgId, opts)
   flights.set(orgId, { done: result.then(() => {}, () => {}).then(() => void flights.delete(orgId)) })
   return result
+}
+
+/** One check of one organization, now. Throws `ReconcileBusy` when the locks were not free in `lockTimeoutMs`. */
+export async function reconcileRun(db: Db, kc: KeycloakAdmin, orgId: string, opts: ReconcileOptions = {}): Promise<ReconcileResult> {
+  try {
+    return await reconcileOnce(db, kc, orgId, opts)
+  } catch (err) {
+    if (err instanceof OwnerLockBusy || isLockTimeout(err)) throw new ReconcileBusy()
+    throw err
+  }
 }
 
 async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: ReconcileOptions): Promise<ReconcileResult> {
@@ -60,46 +95,68 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
   const limit = opts.seatLimit ? await opts.seatLimit(orgId) : null
   // Keycloak is read and the mirror written under the organization lock that the routes changing members and roles
   // take, so a change made in between is not undone by a list read before it. The lock is held for those two steps only.
+  const lockTimeoutMs = opts.lockTimeoutMs
   const done = await withOwnerLock(db, orgId, async (tx) => {
+    // The mirror is read BEFORE Keycloak: `kc_user.active` belongs to the person, not to the organization, so another
+    // organization's check or writer (which hold their own owner lock, not this one) may change it any time. What is stored
+    // now is the baseline of this check; its write below only replaces exactly that value. A change committed after this
+    // read, whatever it is, makes the write lose (the newer value stays); a change committed before it is already in
+    // Keycloak when the list is read. Reading it after the list would let a disable that committed in between become the
+    // baseline, and the older list (person still enabled) would win over it.
+    const snapshot = await readMirror(tx, orgId)
+    const memberCount = snapshot.before.length
+    const knownBefore = new Set(snapshot.before.map((b) => b.userId))
+    // People who are not in the organization yet have no baseline (null): if the person exists already (another
+    // organization) the value stored stays, and a follow-up check settles it.
+    const stored = new Map<string, string>(snapshot.before.map((b) => [b.userId, b.version]))
     const [listed, roles, departments] = await Promise.all([kc.listMembers(orgId), kc.listRoleMembers(orgId), kc.listDepartments(orgId)])
-    const before = await tx
-      .select({ userId: schema.kcOrgMember.userId, active: schema.kcUser.active })
-      .from(schema.kcOrgMember)
-      .innerJoin(schema.kcUser, eq(schema.kcUser.id, schema.kcOrgMember.userId))
-      .where(eq(schema.kcOrgMember.orgId, orgId))
-    const memberCount = await tx.$count(schema.kcOrgMember, eq(schema.kcOrgMember.orgId, orgId))
-    const knownBefore = new Set(before.map((b) => b.userId))
-    const wasActive = new Set(before.filter((b) => b.active).map((b) => b.userId))
+    /** The `active` each listed person has after the write (the list's value, or the newer stored one when the compare failed). */
+    const effective = new Map<string, boolean>()
+    let staleList = false
 
     // People who joined without an invitation (single sign-on, SCIM) may only take seats that are free.
-    const rejected = await turnAwayBeyondSeats(tx, kc, orgId, listed.filter((u) => !knownBefore.has(u.id)), memberCount, limit)
+    const rejected = await turnAwayBeyondSeats(tx, kc, orgId, listed.filter((u) => !knownBefore.has(u.id)), memberCount, limit, opts)
     const users = listed.filter((u) => !rejected.has(u.id))
     // Members Keycloak does not know of a role for are plain members.
     const rows = users.map((u) => ({ user: u, role: roleOf(u.id, roles) ?? 'member' }))
 
     const ids = users.map((u) => u.id)
-    const gone = [...knownBefore].filter((id) => !ids.includes(id))
+    const idSet = new Set(ids)
+    const gone = [...knownBefore].filter((id) => !idSet.has(id))
+    const leaving = gone
     await tx.transaction(async (tx) => {
       // Pushes finish first or see the memberships gone (only taken when somebody leaves).
-      if (gone.length > 0) await lockPushOrder(tx)
+      if (gone.length > 0) await lockPushOrder(tx, { timeoutMs: lockTimeoutMs })
       for (const { user, role } of rows) {
-        await tx
+        const seenVersion = stored.get(user.id) ?? null
+        const [written] = await tx
           .insert(schema.kcUser)
           .values({ id: user.id, email: user.email, displayName: user.name, active: user.enabled })
           .onConflictDoUpdate({
             target: schema.kcUser.id,
-            // A name from a token is better than none; do not blank it.
-            set: { email: user.email, active: user.enabled, ...(user.name ? { displayName: user.name } : {}) },
+            // A name from a token is better than none; do not blank it. `active` is a compare-and-set against the row VERSION
+            // (xmin) read above, not the value: a re-enable and a disable that both committed since would leave the value
+            // equal to the baseline (false -> true -> false) and the stale list would win. Any update of the row loses.
+            set: {
+              email: user.email,
+              active: sql`case when ${schema.kcUser}.xmin::text = ${seenVersion}::text then ${user.enabled}::boolean else ${schema.kcUser.active} end`,
+              ...(user.name ? { displayName: user.name } : {}),
+            },
           })
+          .returning({ active: schema.kcUser.active })
+        effective.set(user.id, written!.active)
+        if (written!.active !== user.enabled) staleList = true // a newer change won over this list
         await tx
           .insert(schema.kcOrgMember)
           .values({ orgId, userId: user.id, role })
           .onConflictDoUpdate({ target: [schema.kcOrgMember.orgId, schema.kcOrgMember.userId], set: { role } })
       }
-      await tx
-        .delete(schema.kcOrgMember)
-        .where(and(eq(schema.kcOrgMember.orgId, orgId), ids.length ? notInArray(schema.kcOrgMember.userId, ids) : undefined))
-      for (const userId of gone) await purgeMemberOrgData(tx, orgId, userId)
+      // Only the leavers of the snapshot (which the push lock above was taken for) are removed, purged and announced.
+      // Someone who joined after the Keycloak read cannot be in the snapshot of this check: the writers that add members
+      // (invitations, SCIM create, role and department changes) take the owner lock, so they come before or after this
+      // whole run. The few writes that remain outside the lock are listed in the README; none of them adds or removes members.
+      if (gone.length > 0) await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), inArray(schema.kcOrgMember.userId, gone)))
+      for (const userId of leaving) await purgeMemberOrgData(tx, orgId, userId)
 
       // Departments: the same ids and paths as Keycloak, with their members.
       const groupIds = departments.map((d) => d.id)
@@ -110,33 +167,181 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           .values({ id: d.id, orgId, path: d.path })
           .onConflictDoUpdate({ target: schema.kcGroup.id, set: { path: d.path } })
         await tx.delete(schema.kcGroupMember).where(eq(schema.kcGroupMember.groupId, d.id))
-        const members = d.memberIds.filter((m) => users.some((u) => u.id === m))
+        const members = d.memberIds.filter((m) => idSet.has(m))
         if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId })))
       }
     })
-    return { users, rejected, ids, gone, knownBefore, wasActive, departments }
-  })
-  const { users, rejected, ids, gone, knownBefore, wasActive, departments } = done
-  for (const id of new Set([...ids, ...gone])) forgetMembership(id)
-  // A disabled account stops working now, not when its token runs out.
-  let signedOut = 0
-  for (const u of users) {
-    if (!u.enabled && wasActive.has(u.id)) {
-      await kc.logoutUser(u.id).then(
-        () => void signedOut++,
-        () => {}, // the person has no session; or Keycloak is busy and the next check tries again
-      )
-    }
+    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList }
+  }, { timeoutMs: lockTimeoutMs })
+  // Announced after the commit, and only what changed: new, removed, another role, other departments.
+  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList } = done
+  // The account state as stored after the write (a newer change made elsewhere wins over this check's older list).
+  const users = listedUsers.map((u) => ({ ...u, enabled: effective.get(u.id) ?? u.enabled }))
+  const knownNow = new Set(snapshot.before.map((b) => b.userId))
+  const wasActive = new Set(snapshot.before.filter((b) => b.active).map((b) => b.userId))
+  const roleBefore = new Map(snapshot.before.map((b) => [b.userId, b.role]))
+  const groupsBefore = snapshot.groups
+  const groupsAfter = new Map<string, string[]>()
+  for (const d of departments) for (const m of d.memberIds) if (idSet.has(m)) groupsAfter.set(m, [...(groupsAfter.get(m) ?? []), JSON.stringify(d.path)])
+  const sameGroups = (a: string[] = [], b: string[] = []) => a.length === b.length && [...a].sort().every((p, i) => p === [...b].sort()[i])
+  const changed = new Set(leaving)
+  for (const { user, role } of rows) {
+    if (!knownNow.has(user.id) || roleBefore.get(user.id) !== role || !sameGroups(groupsBefore.get(user.id), groupsAfter.get(user.id))) changed.add(user.id)
   }
+  forgetMemberships(orgId, changed)
+  let signedOut = 0
+  const accountsChanged: string[] = []
+  const toSignOut = new Set<string>()
+  for (const u of users) {
+    // Switched off or on since the mirror was last current: the replicas look at the account again.
+    if (knownNow.has(u.id) ? u.enabled !== wasActive.has(u.id) : !u.enabled) accountsChanged.push(u.id)
+    // A disabled account stops working now, not when its token runs out.
+    if (!u.enabled && wasActive.has(u.id)) toSignOut.add(u.id)
+  }
+  forgetAccounts(accountsChanged) // a mass switch-off is one message, not one per person
+  // The write lost against a newer change: what Keycloak says now is read by one more check (logout_pending stays).
+  if (staleList) opts.requeue?.(1_000)
+  signedOut = await signOutAccounts(db, kc, orgId, users, leaving, toSignOut, opts)
   const now = new Set(users.map((u) => u.id))
   return {
     rejectedMembers: rejected.size,
     signedOut,
     members: users.length,
-    addedMembers: [...now].filter((id) => !knownBefore.has(id)).length,
-    removedMembers: [...knownBefore].filter((id) => !now.has(id)).length,
+    addedMembers: [...now].filter((id) => !knownNow.has(id)).length,
+    removedMembers: [...knownNow].filter((id) => !now.has(id)).length,
     groups: departments.length,
   }
+}
+
+/** Remembers that this account's sessions could not be ended (attempts + 1, due after a growing delay); returns the delay. */
+async function rememberFailedLogout(db: Db, userId: string, baseMs: number, capMs: number): Promise<number> {
+  const [row] = (await db.execute(sql`select attempts from logout_pending where user_id = ${userId}`)) as unknown as { attempts: number }[]
+  const attempts = (row?.attempts ?? 0) + 1
+  const delay = backoffMs(attempts, baseMs, capMs)
+  const due = sql`now() + ${delay}::double precision * interval '1 millisecond'`
+  await db
+    .insert(schema.logoutPending)
+    .values({ userId, attempts, notBefore: due })
+    .onConflictDoUpdate({ target: schema.logoutPending.userId, set: { attempts, notBefore: due } })
+  return delay
+}
+
+/**
+ * Ends the sessions of an account that was just switched off (SCIM, outside a check). A failure is remembered like the
+ * ones in a check (retried by the next check of an organization the person is in); returns the delay after which that
+ * retry is due, or null when it worked.
+ */
+export async function signOutNow(db: Db, kc: KeycloakAdmin, userId: string, opts: Pick<ReconcileOptions, 'retryBaseMs' | 'retryCapMs' | 'log'> = {}): Promise<number | null> {
+  try {
+    await kc.logoutUser(userId)
+    return null
+  } catch (err) {
+    opts.log?.(`could not sign out ${userId}; will retry`, err)
+  }
+  try {
+    return await rememberFailedLogout(db, userId, opts.retryBaseMs ?? 5_000, opts.retryCapMs ?? 900_000)
+  } catch (err) {
+    opts.log?.(`could not record the sign-out of ${userId}`, err)
+    return null
+  }
+}
+
+/**
+ * Ends the sessions of the accounts that were switched off: the ones that just changed (`fresh`) and the ones an
+ * earlier run could not sign out (`logout_pending`, when their retry is due). A failure is remembered with a backoff and
+ * the organization is queued again for then; a success, a reactivated account or one that left every organization
+ * clears the memory. Returns how many were signed out.
+ */
+async function signOutAccounts(
+  db: Db,
+  kc: KeycloakAdmin,
+  orgId: string,
+  users: { id: string; enabled: boolean }[],
+  leaving: string[],
+  fresh: Set<string>,
+  opts: ReconcileOptions,
+): Promise<number> {
+  const log = opts.log ?? (() => {})
+  const base = opts.retryBaseMs ?? 5_000
+  const cap = opts.retryCapMs ?? 900_000
+  const enabled = users.filter((u) => u.enabled).map((u) => u.id)
+  const disabled = users.filter((u) => !u.enabled).map((u) => u.id)
+  let due: string[] = [...fresh]
+  try {
+    // Switched on again (nothing to end) or gone from every organization (the removal ended their access): forget them.
+    if (enabled.length > 0) await db.delete(schema.logoutPending).where(inArray(schema.logoutPending.userId, enabled))
+    if (leaving.length > 0) {
+      await db.execute(sql`delete from logout_pending where user_id in (${sql.join(leaving.map((l) => sql`${l}`), sql`, `)}) and not exists (select 1 from kc_org_member m where m.user_id = logout_pending.user_id)`)
+    }
+    if (disabled.length > 0) {
+      const rows = (await db.execute(
+        sql`select user_id from logout_pending where user_id in (${sql.join(disabled.map((d) => sql`${d}`), sql`, `)}) and not_before <= now()`,
+      )) as unknown as { user_id: string }[]
+      due = [...new Set([...due, ...rows.map((r) => r.user_id)])]
+    }
+  } catch (err) {
+    log(`could not read the pending sign-outs of ${orgId}`, err)
+  }
+  let signedOut = 0
+  let nextRetry = 0
+  for (const userId of due) {
+    // Looked at again right before the call: the account may have been switched on after the list this run read
+    // (a reactivation committed in between must not end the person's sessions).
+    try {
+      const [now] = await db.select({ active: schema.kcUser.active }).from(schema.kcUser).where(eq(schema.kcUser.id, userId))
+      if (now?.active) {
+        await db.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+        continue
+      }
+    } catch (err) {
+      log(`could not check the account of ${userId} before signing it out`, err)
+    }
+    const ok = await kc.logoutUser(userId).then(
+      () => true,
+      (err: unknown) => {
+        log(`could not sign out ${userId} (organization ${orgId}); will retry`, err)
+        return false
+      },
+    )
+    try {
+      if (ok) {
+        signedOut++
+        await db.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+        continue
+      }
+      if (opts.stats) opts.stats.logoutFailures++
+      const delay = await rememberFailedLogout(db, userId, base, cap)
+      nextRetry = nextRetry === 0 ? delay : Math.min(nextRetry, delay)
+    } catch (err) {
+      log(`could not record the sign-out of ${userId}`, err)
+    }
+  }
+  if (nextRetry > 0) opts.requeue?.(nextRetry)
+  return signedOut
+}
+
+interface Mirror {
+  before: { userId: string; active: boolean; role: RoleKey; /** `kc_user.xmin` as read: the row version the compare-and-set of `active` is made against. */ version: string }[]
+  /** Departments (their paths as JSON) of each person of the organization. */
+  groups: Map<string, string[]>
+}
+
+/** What the mirror holds for an organization now: its members with account state and role, and their departments. */
+async function readMirror(db: Db, orgId: string): Promise<Mirror> {
+  const before = await db
+    .select({ userId: schema.kcOrgMember.userId, active: schema.kcUser.active, role: schema.kcOrgMember.role, version: sql<string>`${schema.kcUser}.xmin::text` })
+    .from(schema.kcOrgMember)
+    .innerJoin(schema.kcUser, eq(schema.kcUser.id, schema.kcOrgMember.userId))
+    .where(eq(schema.kcOrgMember.orgId, orgId))
+  const groups = new Map<string, string[]>()
+  for (const g of await db
+    .select({ userId: schema.kcGroupMember.userId, path: schema.kcGroup.path })
+    .from(schema.kcGroupMember)
+    .innerJoin(schema.kcGroup, eq(schema.kcGroup.id, schema.kcGroupMember.groupId))
+    .where(eq(schema.kcGroup.orgId, orgId))) {
+    groups.set(g.userId, [...(groups.get(g.userId) ?? []), JSON.stringify(g.path)])
+  }
+  return { before, groups }
 }
 
 /**
@@ -150,6 +355,7 @@ async function turnAwayBeyondSeats(
   newcomers: { id: string; email: string | null }[],
   members: number,
   limit: number | null,
+  opts: ReconcileOptions = {},
 ): Promise<Set<string>> {
   const out = new Set<string>()
   if (limit === null || newcomers.length === 0) return out
@@ -171,22 +377,10 @@ async function turnAwayBeyondSeats(
       await db.insert(schema.auditLog).values({ orgId, actorId: null, action: 'member.rejected', target: u.id, detail: { reason: 'seat_limit', limit }, at: Date.now() })
     } catch {
       // Keycloak is busy: the person stays for now and the next check tries again.
+      if (opts.stats) opts.stats.removeFailures++
     }
   }
   return out
-}
-
-/** Reconciles every organization; one that fails does not stop the others. */
-export async function reconcileAll(db: Db, kc: KeycloakAdmin, log: (msg: string, err?: unknown) => void, opts: ReconcileOptions = {}): Promise<void> {
-  const orgs = await db.select({ id: schema.organization.id }).from(schema.organization)
-  for (const { id } of orgs) {
-    try {
-      const r = await reconcileOrganization(db, kc, id, opts)
-      if (r.addedMembers || r.removedMembers || r.rejectedMembers) log(`reconciled ${id}: +${r.addedMembers} -${r.removedMembers} members, ${r.rejectedMembers} turned away`)
-    } catch (err) {
-      log(`could not reconcile ${id}`, err)
-    }
-  }
 }
 
 /** Organizations the user belongs to (mirror), for an event about one person. */

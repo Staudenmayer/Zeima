@@ -120,6 +120,27 @@
       "when": 1795202013301,
       "tag": "0016_member_user_index",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795250360806,
+      "tag": "0017_presence",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795258015680,
+      "tag": "0018_reconcile_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795260192132,
+      "tag": "0019_quota_counter",
+      "breakpoints": true
     }
   ]
 }

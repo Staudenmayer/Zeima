@@ -41,12 +41,75 @@ Server).
 
 | Object | Notes |
 |---|---|
-| `<release>-api` | Deployment (one replica: live connections are in memory), Service, probes on `/healthz` and `/readyz`; runs as non-root with a read-only file system. Migrations run when it starts. |
+| `<release>-api` | Deployment (`api.replicas`, default 2; see below), Service, PodDisruptionBudget (more than one replica), probes on `/healthz` and `/readyz`; runs as non-root with a read-only file system. |
+| `<release>-migrate` | Job, a Helm hook that runs the database migrations before the API rolls out (see "Migrations"). |
 | `<release>-keycloak` | Deployment (one replica, `start --import-realm`), Service, probes on port 9000. |
 | `<release>-postgres` | StatefulSet with a volume, and a second database for Keycloak. Switch off with `postgres.enabled=false` and fill `externalDatabase`. |
 | `<release>` | Ingress for both host names. |
 | `<release>-secrets` | The six secrets, generated on the first install and **kept when you upgrade**. Use `secrets.existingSecret` for your own (below). |
 | NetworkPolicies | Default deny, then: the ingress controller reaches the API (3000) and Keycloak (8080), only Keycloak reaches the API's internal port (3001), only the API and Keycloak reach PostgreSQL. Needs a network plugin that enforces them. `networkPolicy.enabled=false` switches them off; `networkPolicy.ingressFrom` narrows where the ingress controller runs. |
+
+## Running more than one API replica
+
+`api.replicas` is 2 by default (1 is fine for a trial). The copies share through PostgreSQL: the replica bus (live pushes between
+copies), presence, the reconcile queue and its lease, and the daily quotas. They need no session affinity and no leader
+election of their own. **Keycloak stays a single node** (`<release>-keycloak`, one replica): while it restarts, new sign-ins
+wait, but signed-in devices should keep syncing while their token is valid (not tested here).
+
+| Value | What it does |
+|---|---|
+| `api.replicas`, `api.rateLimitReplicaDivisor` | The divisor (per-minute anti-flood limits are counted per copy and divided by it) follows the replicas unless you set it. |
+| `api.strategy` | Rolling update, `maxUnavailable: 0`, `maxSurge: 1`. |
+| `api.podDisruptionBudget` | `minAvailable: 1`, made when replicas > 1. |
+| `api.topologySpreadConstraints`, `api.podAntiAffinity` | Soft spread by node name; `preferred` or `required` anti-affinity on top. |
+| `api.terminationGracePeriodSeconds`, `api.preStopSleepSeconds`, `api.shutdownDrainMs` | 60, 10, 10000. On a stop the pod sleeps (the endpoint is removed from the Service), then the API answers `/readyz` 503 (and `Connection: close` on every response) for `SHUTDOWN_DRAIN_MS`, closes connections (waits for requests under way, at most 30 s, then exits with an error) and waits up to 5 s for running checks. Worst case: preStop 10 + drain 10 + close 30 + reconcile wait 5 = 55 s, so the grace period is 60. Raise them together. |
+| `api.dbOwnerPoolMax`, `api.dbTenantPoolMax`, `keycloak.dbPoolMax` | 8, 10 and 20: the connection budget. The owner pool also holds the connection of a request that waits for the organization lock (up to 5 s, `OWNER_LOCK_TIMEOUT_MS`) and makes its Keycloak call. |
+| `api.busDatabaseUrl`, `api.busDatabaseUrlSecretKey` | Only when the database is reached through a pooler: a **direct session connection** for the replica bus (never a transaction-mode pooler: `LISTEN` does not work there). Use the Secret form (`busDatabaseUrlSecretKey`, a key of your `secrets.existingSecret`). The plain `busDatabaseUrl` value is **discouraged**: it is stored in the Helm release and shown by `helm get values`. |
+
+**Connection budget.** One copy holds `dbOwnerPoolMax + dbTenantPoolMax + 1 (listen) + 1 (notify)` connections; Keycloak holds up to
+`keycloak.dbPoolMax`. Keep `replicas x (owner + tenant + 2) + keycloak pool` below PostgreSQL's `max_connections` minus about 10 %.
+The defaults (2 x 20 + 20 = 60) fit PostgreSQL's default of 100. A cloud database with a small `max_connections` or many replicas
+needs smaller pools, or more connections. The code defaults of the pools (10 and 10) suit one copy; the chart's smaller owner pool
+is for two or more.
+
+**Rate limits at the Ingress.** The chart has no Caddy, so the per-address edge limit of the compose setup does not exist there. The in-app
+limit (`RATE_LIMIT_PER_MINUTE`) runs after the authentication hook on protected routes, so requests whose token fails verification
+are not counted by it: a flood of bad tokens is only stopped at the Ingress. Set limits there, for example with ingress-nginx in
+`ingress.annotations`: `nginx.ingress.kubernetes.io/limit-rpm: "600"` (requests per minute and client address),
+`nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"` and `nginx.ingress.kubernetes.io/limit-connections: "50"`. A WebSocket upgrade
+counts as one request, so these do not hurt the live connection. (Moving the authentication hook behind the limit is a possible follow-up.)
+
+**Ingress.** No sticky sessions. The real-time connection `/v1/sync/events` is a WebSocket held open for hours: raise your
+controller's proxy timeouts (ingress-nginx: annotations `nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and
+`proxy-send-timeout: "3600"` in `ingress.annotations`), and make sure it passes `Upgrade` (ingress-nginx does).
+
+**Migrations.** The schema is migrated once, by the hook Job `<release>-migrate` (`api.migrationJob.enabled`), before the new copies
+roll out; the copies run with `RUN_MIGRATIONS_ON_START=false`. On **upgrades** it is a `pre-upgrade` hook. On the **first install** a
+`pre-install` hook would run before the bundled PostgreSQL and the generated Secret exist, so there it is only a pre-install hook
+when you use `postgres.enabled=false` and `secrets.existingSecret`; with the bundled database the copies migrate at their first start
+(a database lock serializes them) and every later upgrade uses the Job. A failed Job fails `helm upgrade` and leaves the old copies
+running (read it with `kubectl logs job/<release>-migrate`; it is kept when it fails, deleted when it succeeds). **During a rollout the old
+copies still serve against the new schema**, so write migrations expand-first: add columns nullable or with a default, add tables and
+indexes; remove, rename or tighten only in a later release.
+
+The copies refuse readiness (`/readyz` answers 503 with `checks.schema: error` and a `reasons.schema` text) while the newest migration of
+their image is not applied, whenever they do not migrate themselves (`RUN_MIGRATIONS_ON_START=false`): a rollout that started
+before the Job finished, or without it, never serves against an old schema. `/healthz` does not depend on it, so the pods are not
+restarted for it.
+
+Notes on the migration Job:
+
+- A `pre-upgrade` Job reads the Secret that exists BEFORE the upgrade. Changing the application's database password
+  (`APP_DATABASE_PASSWORD`, `secrets.*`) in the same upgrade therefore stalls the rollout: the Job sets up the login with the old
+  value and the new copies then fail to sign in. Rotate the password in a release step of its own (upgrade with the new Secret,
+  let the Job run, then roll out), not together with other changes.
+- Argo CD does not run Helm hooks as Helm does: it maps `pre-install`/`pre-upgrade` to its own PreSync phase and treats every sync
+  as install-like (no `--is-upgrade`, so the chart renders the first-install variant). Run the Job as a PreSync hook
+  (`argocd.argoproj.io/hook: PreSync`, with sync waves ordering it before the Deployment), or run `node server/src/migrate.ts`
+  yourself before syncing; the schema guard above keeps the copies out of service until it has run either way.
+
+**Backups.** The presence tables are `UNLOGGED` on purpose: they are neither backed up nor replicated and are empty after a crash. Everything
+else in the `zeima` and `keycloak` databases is, and the dump or snapshot of those two is the whole backup.
 
 ### Secrets
 

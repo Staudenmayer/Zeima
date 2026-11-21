@@ -49,6 +49,14 @@ describe('loadConfig', () => {
   })
 })
 
+describe('MAX_EVENT_LOOP_DELAY_MS', () => {
+  it('is an integer from 100 to 60000 (default 1000)', () => {
+    expect(loadConfig({}).maxEventLoopDelayMs).toBe(1000)
+    expect(loadConfig({ MAX_EVENT_LOOP_DELAY_MS: '60000' }).maxEventLoopDelayMs).toBe(60_000)
+    for (const bad of ['abc', '99', '60001']) expect(() => loadConfig({ MAX_EVENT_LOOP_DELAY_MS: bad })).toThrow()
+  })
+})
+
 describe('MIN_CLIENT_VERSION', () => {
   it('defaults to every version and must look like major.minor.patch', () => {
     expect(loadConfig({}).minClientVersion).toBe('0.0.0')
