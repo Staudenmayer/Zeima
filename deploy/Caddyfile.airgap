@@ -3,13 +3,34 @@
 # wildcard). Put certs/zeima.crt (with the chain) and certs/zeima.key next to docker-compose.yml.
 # Used by deploy/docker-compose.airgap.yml.
 
+# The API, one container or several (`--scale api=2`, docs/admin-guide.md): same as in Caddyfile.
+(api_upstream) {
+	reverse_proxy {
+		dynamic a api 3000 {
+			refresh 3s
+		}
+		lb_policy least_conn
+		lb_try_duration 5s
+		lb_try_interval 250ms
+		fail_duration 10s
+		max_fails 1
+		unhealthy_status 503
+		# Real-time connections live as long as the app is open: no read/write timeout on the proxied connection.
+		flush_interval -1
+		# A copy that vanished (killed, node lost) does not answer the connection: give up on it quickly and try another.
+		transport http {
+			dial_timeout 1s
+		}
+	}
+}
+
 {$DOMAIN} {
 	tls /certs/zeima.crt /certs/zeima.key
 	@metrics path /metrics
 	respond @metrics 404
 	@internal path /v1/internal /v1/internal/*
 	respond @internal 404
-	reverse_proxy api:3000
+	import api_upstream
 }
 
 id.{$DOMAIN} {

@@ -21,10 +21,13 @@ const { client, db, tenantClient } = connect(
   config.appDatabasePassword ? tenantUrlFor(config.databaseUrl, config.appDatabasePassword) : undefined,
   { ownerMax: config.dbOwnerPoolMax, tenantMax: config.dbTenantPoolMax },
 )
-// Self-hosted installs have no separate migration step: the API brings its
-// schema up to date before it listens.
-await migrateDb(db)
-if (config.appDatabasePassword) await enableTenantLogin(db, config.appDatabasePassword)
+// By default the API brings its schema up to date before it listens (a single container needs no separate step).
+// With several replicas the schema is migrated once, before they start (`node src/migrate.ts`: the compose `migrate`
+// service, the Helm hook Job), and RUN_MIGRATIONS_ON_START=false skips it here (that step also sets up the restricted login).
+if (config.runMigrationsOnStart) {
+  await migrateDb(db)
+  if (config.appDatabasePassword) await enableTenantLogin(db, config.appDatabasePassword)
+}
 
 // The member and department mirror is checked against Keycloak now and then, in case an event was missed: every
 // replica works through the shared queue, one of them (the lease holder) queues the organizations each interval.

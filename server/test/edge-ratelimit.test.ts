@@ -22,7 +22,7 @@ describe('the Caddyfile', () => {
   })
 
   it('does not count the probes and the real-time connection, nor the sign-in service\'s static files', () => {
-    expect(caddyfile).toMatch(/@uncounted path \/healthz \/readyz \/v1\/sync\/events\n\thandle @uncounted \{\n\t\treverse_proxy api:3000/)
+    expect(caddyfile).toMatch(/@uncounted path \/healthz \/readyz \/v1\/sync\/events\n\thandle @uncounted \{\n\t\timport api_upstream/)
     expect(caddyfile).toMatch(/@static path \/resources\/\* \/robots\.txt\n\thandle @static \{[\s\S]*?reverse_proxy keycloak:8080/)
     // The counted handle comes after the uncounted one, so the exempt paths never reach the limiter.
     expect(caddyfile.indexOf('handle @uncounted')).toBeLessThan(caddyfile.indexOf('zone api_per_address'))

@@ -105,6 +105,12 @@ export const EnvSchema = Type.Object({
   BUS_RESYNC_SPREAD_MS: Type.Integer({ minimum: 0, maximum: 600_000, default: 10_000 }),
   /** At most one such resync per this many ms. */
   BUS_RESYNC_MIN_INTERVAL_MS: Type.Integer({ minimum: 0, maximum: 3_600_000, default: 30_000 }),
+  /**
+   * Whether the API migrates the database (and sets up the restricted login) when it starts. Default true: a single
+   * container needs no separate step. With several replicas set false and run `node src/migrate.ts` once before the
+   * replicas start (compose service `migrate`, Helm hook Job); a database lock keeps concurrent migrators apart either way.
+   */
+  RUN_MIGRATIONS_ON_START: Type.Boolean({ default: true }),
   /** Most connections of the pool that connects as the database owner. */
   DB_OWNER_POOL_MAX: Type.Integer({ minimum: 2, maximum: 500, default: 10 }),
   /** Most connections of the pool of the restricted login (used when APP_DATABASE_PASSWORD is set). */
@@ -182,6 +188,7 @@ export interface Config {
   sso: { allowPrivateUrls: boolean; verifyDomains: boolean; challengeSecret: string | null }
   reconcileIntervalHours: number
   reconcile: { leaseTtlMs: number; pollMs: number; concurrency: number; claimTtlMs: number; lockTimeoutMs: number; busyRetryMs: number; retryBaseMs: number; retryCapMs: number; maxAttempts: number }
+  runMigrationsOnStart: boolean
   shutdownDrainMs: number
   dbOwnerPoolMax: number
   dbTenantPoolMax: number
@@ -333,6 +340,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
       retryCapMs: env.RECONCILE_RETRY_CAP_MS,
       maxAttempts: env.RECONCILE_MAX_ATTEMPTS,
     },
+    runMigrationsOnStart: env.RUN_MIGRATIONS_ON_START,
     shutdownDrainMs: env.SHUTDOWN_DRAIN_MS,
     dbOwnerPoolMax: env.DB_OWNER_POOL_MAX,
     dbTenantPoolMax: env.DB_TENANT_POOL_MAX,

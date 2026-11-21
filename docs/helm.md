@@ -41,12 +41,52 @@ Server).
 
 | Object | Notes |
 |---|---|
-| `<release>-api` | Deployment (one replica: live connections are in memory), Service, probes on `/healthz` and `/readyz`; runs as non-root with a read-only file system. Migrations run when it starts. |
+| `<release>-api` | Deployment (`api.replicas`, default 2; see below), Service, PodDisruptionBudget (more than one replica), probes on `/healthz` and `/readyz`; runs as non-root with a read-only file system. |
+| `<release>-migrate` | Job, a Helm hook that runs the database migrations before the API rolls out (see "Migrations"). |
 | `<release>-keycloak` | Deployment (one replica, `start --import-realm`), Service, probes on port 9000. |
 | `<release>-postgres` | StatefulSet with a volume, and a second database for Keycloak. Switch off with `postgres.enabled=false` and fill `externalDatabase`. |
 | `<release>` | Ingress for both host names. |
 | `<release>-secrets` | The six secrets, generated on the first install and **kept when you upgrade**. Use `secrets.existingSecret` for your own (below). |
 | NetworkPolicies | Default deny, then: the ingress controller reaches the API (3000) and Keycloak (8080), only Keycloak reaches the API's internal port (3001), only the API and Keycloak reach PostgreSQL. Needs a network plugin that enforces them. `networkPolicy.enabled=false` switches them off; `networkPolicy.ingressFrom` narrows where the ingress controller runs. |
+
+## Running more than one API replica
+
+`api.replicas` is 2 by default (1 is fine for a trial). The copies share through PostgreSQL: the replica bus (live pushes between
+copies), presence, the reconcile queue and its lease, and the daily quotas. They need no session affinity and no leader
+election of their own. **Keycloak stays a single node** (`<release>-keycloak`, one replica): while it restarts, new sign-ins
+wait, but signed-in devices should keep syncing while their token is valid (not tested here).
+
+| Value | What it does |
+|---|---|
+| `api.replicas`, `api.rateLimitReplicaDivisor` | The divisor (per-minute anti-flood limits are counted per copy and divided by it) follows the replicas unless you set it. |
+| `api.strategy` | Rolling update, `maxUnavailable: 0`, `maxSurge: 1`. |
+| `api.podDisruptionBudget` | `minAvailable: 1`, made when replicas > 1. |
+| `api.topologySpreadConstraints`, `api.podAntiAffinity` | Soft spread by node name; `preferred` or `required` anti-affinity on top. |
+| `api.terminationGracePeriodSeconds`, `api.preStopSleepSeconds`, `api.shutdownDrainMs` | 45, 10, 10000. On a stop the pod sleeps (the endpoint is removed from the Service), then the API answers `/readyz` 503 for `SHUTDOWN_DRAIN_MS`, closes connections and waits up to 5 s for running checks. The grace period must exceed all of it: preStop + drain + HTTP drain + reconcile wait. Raise them together. |
+| `api.dbOwnerPoolMax`, `api.dbTenantPoolMax`, `keycloak.dbPoolMax` | 4, 10 and 20: the connection budget. |
+| `api.busDatabaseUrl`, `api.busDatabaseUrlSecretKey` | Only when the database is reached through a pooler: a **direct session connection** for the replica bus (never a transaction-mode pooler: `LISTEN` does not work there). The Secret form names a key of your `secrets.existingSecret`. |
+
+**Connection budget.** One copy holds `dbOwnerPoolMax + dbTenantPoolMax + 1 (listen) + 1 (notify)` connections; Keycloak holds up to
+`keycloak.dbPoolMax`. Keep `replicas x (owner + tenant + 2) + keycloak pool` below PostgreSQL's `max_connections` minus about 10 %.
+The defaults (2 x 16 + 20 = 52) fit PostgreSQL's default of 100. A cloud database with a small `max_connections` or many replicas
+needs smaller pools, or more connections. The code defaults of the pools (10 and 10) suit one copy; the chart's smaller owner pool
+is for two or more.
+
+**Ingress.** No sticky sessions. The real-time connection `/v1/sync/events` is a WebSocket held open for hours: raise your
+controller's proxy timeouts (ingress-nginx: annotations `nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and
+`proxy-send-timeout: "3600"` in `ingress.annotations`), and make sure it passes `Upgrade` (ingress-nginx does).
+
+**Migrations.** The schema is migrated once, by the hook Job `<release>-migrate` (`api.migrationJob.enabled`), before the new copies
+roll out; the copies run with `RUN_MIGRATIONS_ON_START=false`. On **upgrades** it is a `pre-upgrade` hook. On the **first install** a
+`pre-install` hook would run before the bundled PostgreSQL and the generated Secret exist, so there it is only a pre-install hook
+when you use `postgres.enabled=false` and `secrets.existingSecret`; with the bundled database the copies migrate at their first start
+(a database lock serializes them) and every later upgrade uses the Job. A failed Job fails `helm upgrade` and leaves the old copies
+running (read it with `kubectl logs job/<release>-migrate`; it is kept when it fails, deleted when it succeeds). **During a rollout the old
+copies still serve against the new schema**, so write migrations expand-first: add columns nullable or with a default, add tables and
+indexes; remove, rename or tighten only in a later release.
+
+**Backups.** The presence tables are `UNLOGGED` on purpose: they are neither backed up nor replicated and are empty after a crash. Everything
+else in the `zeima` and `keycloak` databases is, and the dump or snapshot of those two is the whole backup.
 
 ### Secrets
 

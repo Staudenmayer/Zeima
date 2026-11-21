@@ -10,8 +10,48 @@ api:
     repository: zeima-api
     tag: ""            # defaults to the chart's appVersion
     pullPolicy: IfNotPresent
-  # Presence and the replica bus are shared through PostgreSQL (M0-M2), but the chart still runs one copy until M5 (reconcile leader, shared quotas, rollout): do not raise this yet.
-  replicas: 1
+  # Copies of the API. Everything they share lives in PostgreSQL (the replica bus, presence, the reconcile queue and its
+  # lease, the daily quotas), so any number works; 2 keeps the service up through a rollout, a node drain or a crash.
+  # What stays single: Keycloak (docs/helm.md, "Running more than one API replica"). 1 is fine for a trial.
+  replicas: 2
+  # Rolling updates never take a copy away before its replacement is ready.
+  strategy:
+    maxUnavailable: 0
+    maxSurge: 1
+  # A pod that is told to stop answers /readyz with 503 for SHUTDOWN_DRAIN_MS, then closes connections and lets running
+  # checks finish. terminationGracePeriodSeconds must exceed: preStopSleepSeconds + shutdownDrainMs + the HTTP drain + the
+  # reconcile wait (5 s) -- 10 + 10 + ~10 + 5 fits in 45. Raise all of them together.
+  terminationGracePeriodSeconds: 45
+  preStopSleepSeconds: 10
+  shutdownDrainMs: 10000
+  # PodDisruptionBudget (node drains keep one copy): made when replicas > 1 and enabled is true.
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  # Spread the copies over nodes: a soft preference (they still schedule on one node if that is all there is).
+  topologySpreadConstraints:
+    enabled: true
+  # Stronger: refuse to put two copies on one node ("preferred" or "required"; "" = off). Needs as many nodes as replicas when required.
+  podAntiAffinity: ""
+  # The per-minute anti-flood limits are counted in each copy: each allows 1/N of the limit. Empty = replicas.
+  rateLimitReplicaDivisor: ""
+  # Database connections. One copy holds: owner pool + restricted pool + 1 (LISTEN) + 1 (NOTIFY). Keycloak adds its own pool
+  # (KC_DB_POOL_MAX_SIZE, default 100 in the image; see keycloak.dbPoolMax). The total must stay under PostgreSQL's
+  # max_connections minus about 10 %:  replicas x (owner + tenant + 2)  +  keycloak pool  <=  0.9 x max_connections.
+  # The code defaults are 10 and 10 (fine for one copy). With 2 or more copies 4 and 10 is enough: the owner pool
+  # serves background work and the mirror, the restricted pool serves requests.
+  dbOwnerPoolMax: 4
+  dbTenantPoolMax: 10
+  # Connection string for the replica bus's LISTEN connection, only when `postgres` is reached through a pooler.
+  # It MUST be a DIRECT session connection to PostgreSQL (not PgBouncer in transaction mode: LISTEN does not work there).
+  # Either a value or a key of the Secret (existingSecret) -- the Secret form keeps the password out of the release.
+  busDatabaseUrl: ""
+  busDatabaseUrlSecretKey: ""
+  # Migrations run as a Job before the new copies roll out (a pre-upgrade hook, and a pre-install hook when it can: see
+  # docs/helm.md). The copies themselves then do not migrate. Off: every copy migrates at start (safe, serialized by a
+  # database lock, but old copies are then still running against the new schema in both cases: write migrations that way).
+  migrationJob:
+    enabled: true
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { memory: 512Mi }
@@ -30,6 +70,8 @@ api:
   extraEnv: {}
 
 keycloak:
+  # Keycloak runs as ONE node (the chart does not cluster it). Its connection pool counts against max_connections.
+  dbPoolMax: 20
   image:
     repository: zeima-keycloak
     tag: "26.8.1"
@@ -88,6 +130,11 @@ secrets:
 ingress:
   enabled: true
   className: ""
+  # The real-time connection (/v1/sync/events, a WebSocket) must stay open for hours: raise the proxy timeouts of your
+  # controller, e.g. for ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  # No sticky sessions / session affinity are needed: any copy serves any request.
   annotations: {}
   # TLS: name of a Secret with the certificate for both host names, or leave empty for no TLS block
   # (cert-manager and the like add it through annotations).

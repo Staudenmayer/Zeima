@@ -16,6 +16,33 @@
 	order rate_limit before reverse_proxy
 }
 
+# The API: one container, or several (`docker compose up -d --scale api=2`, docs/admin-guide.md). Caddy looks the service
+# name up in DNS every few seconds and balances over every address it gets, so copies that come and go are found without
+# a restart. A copy that is shutting down answers /readyz with 503 for its drain time (10 s) and new
+# work goes to the others: a 503 (or a refused connection) marks the copy unhealthy for `fail_duration` and a request
+# that could not connect is tried on another copy for up to `lb_try_duration`. No sticky sessions: any copy can serve any
+# request, a WebSocket (/v1/sync/events) is one request that stays on the copy that accepted it, and the copies tell each
+# other about changes through PostgreSQL.
+(api_upstream) {
+	reverse_proxy {
+		dynamic a api 3000 {
+			refresh 3s
+		}
+		lb_policy least_conn
+		lb_try_duration 5s
+		lb_try_interval 250ms
+		fail_duration 10s
+		max_fails 1
+		unhealthy_status 503
+		# Real-time connections live as long as the app is open: no read/write timeout on the proxied connection.
+		flush_interval -1
+		# A copy that vanished (killed, node lost) does not answer the connection: give up on it quickly and try another.
+		transport http {
+			dial_timeout 1s
+		}
+	}
+}
+
 {$DOMAIN} {
 	# Metrics are for the monitoring inside the network (api:3000/metrics), not for the internet.
 	@metrics path /metrics
@@ -27,7 +54,7 @@
 	# is not seen by Caddy as requests at all).
 	@uncounted path /healthz /readyz /v1/sync/events
 	handle @uncounted {
-		reverse_proxy api:3000
+		import api_upstream
 	}
 	handle {
 		rate_limit {
@@ -37,7 +64,7 @@
 				window {$RATE_LIMIT_EDGE_WINDOW:1m}
 			}
 		}
-		reverse_proxy api:3000
+		import api_upstream
 	}
 }
 

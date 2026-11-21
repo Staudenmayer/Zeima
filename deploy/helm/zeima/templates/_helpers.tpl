@@ -30,3 +30,17 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- else if and $existing (hasKey $existing.data $key) }}{{ index $existing.data $key | b64dec }}
 {{- else }}{{ randAlphaNum 40 }}{{ end -}}
 {{- end -}}
+
+{{- /* The migration Job can run before the FIRST install only when what it needs exists outside the release: an external database and your own Secret. Otherwise (bundled PostgreSQL, generated secrets) it runs on upgrades only. */ -}}
+{{- define "zeima.migrateOnInstall" -}}
+{{- if and (not .Values.postgres.enabled) .Values.secrets.existingSecret }}true{{ end -}}
+{{- end -}}
+
+{{- /* "true" when the API copies migrate when they start: the Job is switched off, or this is a first install that the Job cannot serve. */ -}}
+{{- define "zeima.migrateInApi" -}}
+{{- if or (not .Values.api.migrationJob.enabled) (and .Release.IsInstall (not (include "zeima.migrateOnInstall" .))) }}true{{ else }}false{{ end -}}
+{{- end -}}
+
+{{- define "zeima.divisor" -}}
+{{- .Values.api.rateLimitReplicaDivisor | default .Values.api.replicas | int -}}
+{{- end -}}

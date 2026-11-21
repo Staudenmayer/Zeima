@@ -182,7 +182,7 @@ describe('the compose file and the proxy', () => {
     expect(compose).toContain('APP_DATABASE_PASSWORD')
     // The database has no way out: it is on an internal network, with only the API and Keycloak joined to it.
     expect(compose).toMatch(/networks:\n  db:\n    internal: true/)
-    expect(compose.match(/networks: \[(?:default, )?db\]/g)?.length).toBe(3)
+    expect(compose.match(/networks: \[(?:default, )?db\]/g)?.length).toBe(4) // postgres, keycloak, migrate, api
   })
 })
 
