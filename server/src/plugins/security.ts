@@ -30,7 +30,7 @@ export const securityPlugin = fp(
         new HttpProblem(429, 'rate_limited', `too many requests; try again in ${context.after}`),
     })
     await app.register(underPressure, {
-      maxEventLoopDelay: 1_000,
+      maxEventLoopDelay: config.maxEventLoopDelayMs,
       maxHeapUsedBytes: 0,
       maxRssBytes: 0,
       exposeStatusRoute: false,

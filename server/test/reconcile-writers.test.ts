@@ -243,7 +243,7 @@ describe.skipIf(!(await reachable()))('writers of the member copy and a check ag
       expect(hook.statusCode).toBe(202)
       expect(await until(async () => (await status(b, leaver!, w.orgId, 'member')) === 403, 3_000)).toBe(true)
       expect(await until(async () => (await status(b, disabled!, w.orgId, 'member')) === 401, 3_000)).toBe(true)
-      expect(kc.calls).toContain(`logoutUser ${disabled}`)
+      expect(await until(() => kc.calls.includes(`logoutUser ${disabled}`), 3_000)).toBe(true) // B may answer 401 a moment before the sign-out call
     })
   })
 })

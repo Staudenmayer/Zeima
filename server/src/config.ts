@@ -136,6 +136,8 @@ export const EnvSchema = Type.Object({
    * per-account minute budgets. The 24 h push budget and the single sign-on changes are in the database and unaffected.
    */
   RATE_LIMIT_REPLICA_DIVISOR: Type.Integer({ minimum: 1, maximum: 1000, default: 1 }),
+  /** Event loop delay (ms) past which the API answers 503 `overloaded`. The default suits production; tests on a busy machine raise it. */
+  MAX_EVENT_LOOP_DELAY_MS: Type.Integer({ minimum: 100, default: 1000 }),
 
   /** Ed25519 private key (PKCS#8 DER, base64url) that signs entitlement tokens. Cloud only; development uses a built-in key. */
   ENTITLEMENT_SIGNING_KEY: Type.Optional(Type.String()),
@@ -201,6 +203,7 @@ export interface Config {
   corsOrigins: string[]
   rateLimitPerMinute: number
   rateLimitReplicaDivisor: number
+  maxEventLoopDelayMs: number
   minClientVersion: string
   billing: {
     webhookSecret: string | null
@@ -354,6 +357,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     corsOrigins: list(env.CORS_ORIGINS),
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
     rateLimitReplicaDivisor: env.RATE_LIMIT_REPLICA_DIVISOR,
+    maxEventLoopDelayMs: env.MAX_EVENT_LOOP_DELAY_MS,
     minClientVersion: env.MIN_CLIENT_VERSION,
     billing: {
       webhookSecret: env.BILLING_WEBHOOK_SECRET ?? null,
