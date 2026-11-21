@@ -1,6 +1,6 @@
 {
   "name": "@zeima/core-wasm",
-  "version": "1.0.0-alpha.5",
+  "version": "1.0.0-alpha.6",
   "private": true,
   "description": "zeima-core's pure logic (country profiles, holidays, work time) for Node, built from crates/zeima-core-wasm. Run `bun run --cwd packages/core-wasm build` first.",
   "type": "commonjs",
