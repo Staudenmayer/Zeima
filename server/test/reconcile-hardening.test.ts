@@ -278,6 +278,80 @@ describe.skipIf(!(await reachable()))('reconcile hardening', () => {
       expect((await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!)))[0]!.active).toBe(true)
     })
 
+    /** Runs `fn` right after the check has read Keycloak's list (before its write): a change another organization commits in between. */
+    const afterList = (fn: () => Promise<void>) => {
+      const list = kc.listMembers.bind(kc)
+      kc.listMembers = async (o: string) => {
+        const answer = await list(o)
+        await fn()
+        return answer
+      }
+      return () => {
+        kc.listMembers = list
+      }
+    }
+
+    it('F2: a switch-off committed by another organization after the list was read wins; the person is signed out and a check is queued', async () => {
+      const w = await world(1)
+      const [u] = w.members
+      keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: u!, role: 'member' }]) // the older list: still enabled
+      const restore = afterList(async () => {
+        await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!)) // org B's check or SCIM commits
+      })
+      const requeued: number[] = []
+      kc.calls.length = 0
+      try {
+        await reconcileOrganization(database.db, kc, w.orgId, { requeue: (ms) => requeued.push(ms) })
+      } finally {
+        restore()
+      }
+      const [row] = await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!))
+      expect(row!.active).toBe(false) // the older list did not turn the account back on
+      expect(kc.calls).toContain(`logoutUser ${u}`) // its sessions end
+      expect(requeued.length).toBeGreaterThan(0) // and Keycloak is looked at again
+    })
+
+    it('F2: ...and when the sign-out fails the pending record stays', async () => {
+      const w = await world(1)
+      const [u] = w.members
+      keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: u!, role: 'member' }])
+      const restore = afterList(async () => {
+        await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!))
+      })
+      const logout = kc.logoutUser.bind(kc)
+      kc.logoutUser = async () => {
+        throw new Error('keycloak is down')
+      }
+      try {
+        await reconcileOrganization(database.db, kc, w.orgId, { requeue: () => {} })
+      } finally {
+        restore()
+        kc.logoutUser = logout
+      }
+      expect((await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!)))[0]!.active).toBe(false)
+      expect(await database.db.select().from(schema.logoutPending).where(eq(schema.logoutPending.userId, u!))).toHaveLength(1)
+    })
+
+    it('F2: a switch-on committed after the list was read (the list is older) is kept and not signed out', async () => {
+      const w = await world(1)
+      const [u] = w.members
+      await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!))
+      keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: u!, role: 'member', enabled: false }])
+      const restore = afterList(async () => {
+        await database.db.update(schema.kcUser).set({ active: true }).where(eq(schema.kcUser.id, u!))
+      })
+      const requeued: number[] = []
+      kc.calls.length = 0
+      try {
+        await reconcileOrganization(database.db, kc, w.orgId, { requeue: (ms) => requeued.push(ms) })
+      } finally {
+        restore()
+      }
+      expect((await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!)))[0]!.active).toBe(true)
+      expect(kc.calls).not.toContain(`logoutUser ${u}`)
+      expect(requeued.length).toBeGreaterThan(0)
+    })
+
     it('F4: an account re-enabled after the list was read is not signed out', async () => {
       const w = await world(2)
       const [d1, d2] = w.members

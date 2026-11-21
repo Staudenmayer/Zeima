@@ -97,21 +97,22 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
   // take, so a change made in between is not undone by a list read before it. The lock is held for those two steps only.
   const lockTimeoutMs = opts.lockTimeoutMs
   const done = await withOwnerLock(db, orgId, async (tx) => {
-    const [listed, roles, departments] = await Promise.all([kc.listMembers(orgId), kc.listRoleMembers(orgId), kc.listDepartments(orgId)])
-    // The state this check replaces, read under the lock: this is what the announcements are compared with.
+    // The mirror is read BEFORE Keycloak: `kc_user.active` belongs to the person, not to the organization, so another
+    // organization's check or writer (which hold their own owner lock, not this one) may change it any time. What is stored
+    // now is the baseline of this check; its write below only replaces exactly that value. A change committed after this
+    // read, whatever it is, makes the write lose (the newer value stays); a change committed before it is already in
+    // Keycloak when the list is read. Reading it after the list would let a disable that committed in between become the
+    // baseline, and the older list (person still enabled) would win over it.
     const snapshot = await readMirror(tx, orgId)
     const memberCount = snapshot.before.length
     const knownBefore = new Set(snapshot.before.map((b) => b.userId))
-    // `kc_user.active` belongs to the person, not to the organization: another organization's check or writer (which hold
-    // their own owner lock, not this one) may change it any time. What is stored now is what this check saw; its write
-    // below only replaces exactly that value, so a newer change is never undone by this older list.
-    const stored = new Map<string, boolean>()
-    const listedIds = listed.map((u) => u.id)
-    for (let i = 0; i < listedIds.length; i += 5_000) {
-      for (const r of await tx.select({ id: schema.kcUser.id, active: schema.kcUser.active }).from(schema.kcUser).where(inArray(schema.kcUser.id, listedIds.slice(i, i + 5_000)))) stored.set(r.id, r.active)
-    }
+    // People who are not in the organization yet have no baseline (null): if the person exists already (another
+    // organization) the value stored stays, and a follow-up check settles it.
+    const stored = new Map<string, boolean>(snapshot.before.map((b) => [b.userId, b.active]))
+    const [listed, roles, departments] = await Promise.all([kc.listMembers(orgId), kc.listRoleMembers(orgId), kc.listDepartments(orgId)])
     /** The `active` each listed person has after the write (the list's value, or the newer stored one when the compare failed). */
     const effective = new Map<string, boolean>()
+    let staleList = false
 
     // People who joined without an invitation (single sign-on, SCIM) may only take seats that are free.
     const rejected = await turnAwayBeyondSeats(tx, kc, orgId, listed.filter((u) => !knownBefore.has(u.id)), memberCount, limit, opts)
@@ -142,6 +143,7 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           })
           .returning({ active: schema.kcUser.active })
         effective.set(user.id, written!.active)
+        if (written!.active !== user.enabled) staleList = true // a newer change won over this list
         await tx
           .insert(schema.kcOrgMember)
           .values({ orgId, userId: user.id, role })
@@ -167,10 +169,10 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
         if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId })))
       }
     })
-    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective }
+    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList }
   }, { timeoutMs: lockTimeoutMs })
   // Announced after the commit, and only what changed: new, removed, another role, other departments.
-  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective } = done
+  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList } = done
   // The account state as stored after the write (a newer change made elsewhere wins over this check's older list).
   const users = listedUsers.map((u) => ({ ...u, enabled: effective.get(u.id) ?? u.enabled }))
   const knownNow = new Set(snapshot.before.map((b) => b.userId))
@@ -195,6 +197,8 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     if (!u.enabled && wasActive.has(u.id)) toSignOut.add(u.id)
   }
   forgetAccounts(accountsChanged) // a mass switch-off is one message, not one per person
+  // The write lost against a newer change: what Keycloak says now is read by one more check (logout_pending stays).
+  if (staleList) opts.requeue?.(1_000)
   signedOut = await signOutAccounts(db, kc, orgId, users, leaving, toSignOut, opts)
   const now = new Set(users.map((u) => u.id))
   return {
