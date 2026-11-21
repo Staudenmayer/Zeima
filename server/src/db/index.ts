@@ -127,9 +127,12 @@ export function schemaUpToDate(db: Db, folder: string = MIGRATIONS): () => Promi
     try {
       const rows = (await db.execute(sql`select max(created_at)::text as at from drizzle.__drizzle_migrations`)) as unknown as { at: string | null }[]
       applied = rows[0]?.at == null ? null : Number(rows[0].at)
-    } catch {
-      // The table does not exist (the migration step has not run at all): same as nothing applied. A refused connection
-      // fails the `database` check as well, which is the one that explains it.
+    } catch (err) {
+      // The table does not exist (the migration step has not run at all): same as nothing applied. Any other error
+      // (a refused connection, a timeout) is a database failure, not an old schema: it is rethrown as itself, so
+      // readiness reports it as an error without the schema reason.
+      const code = (err as { code?: string; cause?: { code?: string } })?.code ?? (err as { cause?: { code?: string } })?.cause?.code
+      if (code !== '42P01' && code !== '3F000') throw err // undefined_table, invalid_schema_name (no drizzle schema yet)
     }
     if (applied === null || applied < wanted) throw new ReadinessError('the database schema is older than this version: the migration step has not run yet')
     ok = true

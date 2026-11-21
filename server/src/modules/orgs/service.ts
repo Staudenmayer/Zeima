@@ -199,8 +199,17 @@ export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => 
  */
 export const OWNER_LOCK_TIMEOUT_MS = 5_000
 let requestLockTimeoutMs = OWNER_LOCK_TIMEOUT_MS
-/** Sets the request-path wait (the OWNER_LOCK_TIMEOUT_MS setting); the app does this once at start. */
+let lockTimeoutSet = false
+/**
+ * Sets the request-path wait (the OWNER_LOCK_TIMEOUT_MS setting). It is process-global (withOwnerLock has too many call
+ * sites to thread a per-app value through), so `buildApp` sets it once at startup; a second app in the same process with
+ * a different value would silently change the first one's wait, so outside tests that throws.
+ */
 export function setOwnerLockTimeoutMs(ms: number): void {
+  if (lockTimeoutSet && ms !== requestLockTimeoutMs && process.env.NODE_ENV !== 'test') {
+    throw new Error(`OWNER_LOCK_TIMEOUT_MS is process-wide: already ${requestLockTimeoutMs} ms, cannot be set to ${ms} ms by another app`)
+  }
+  lockTimeoutSet = true
   requestLockTimeoutMs = ms
 }
 

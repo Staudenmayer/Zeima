@@ -339,6 +339,51 @@ describe.skipIf(!(await reachable()))('reconcile hardening', () => {
       expect(requeued.length).toBeGreaterThan(0) // and Keycloak is looked at again
     })
 
+    it('F3: false -> true -> false around the list (re-enable before it, disable before the write) ends inactive, signed out, re-run queued', async () => {
+      const w = await world(1)
+      const [u] = w.members
+      await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!)) // baseline: stored false
+      // The list is read after a re-enable committed (so it says enabled) ...
+      keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: u!, role: 'member' }])
+      const restore = afterList(async () => {
+        // ... and a disable commits before this run's write: the stored value equals the baseline again.
+        await database.db.update(schema.kcUser).set({ active: true }).where(eq(schema.kcUser.id, u!))
+        await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!))
+        await database.db.insert(schema.logoutPending).values({ userId: u!, attempts: 1, notBefore: sql`now() - interval '1 second'` })
+      })
+      const requeued: number[] = []
+      kc.calls.length = 0
+      try {
+        await reconcileOrganization(database.db, kc, w.orgId, { requeue: (ms) => requeued.push(ms) })
+      } finally {
+        restore()
+      }
+      expect((await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!)))[0]!.active).toBe(false)
+      expect(requeued.length).toBeGreaterThan(0)
+      expect(kc.calls).toContain(`logoutUser ${u}`) // the pending sign-out is carried out, not dropped
+    })
+
+    it('F3: an unrelated update of the row after the baseline causes one re-run that converges', async () => {
+      const w = await world(1)
+      const [u] = w.members
+      await database.db.update(schema.kcUser).set({ active: false }).where(eq(schema.kcUser.id, u!))
+      keycloakSays([{ userId: w.owner, role: 'owner' }, { userId: u!, role: 'member' }]) // Keycloak: enabled again
+      const restore = afterList(async () => {
+        await database.db.update(schema.kcUser).set({ displayName: 'Renamed' }).where(eq(schema.kcUser.id, u!)) // identity upsert
+      })
+      const requeued: number[] = []
+      try {
+        await reconcileOrganization(database.db, kc, w.orgId, { requeue: (ms) => requeued.push(ms) })
+      } finally {
+        restore()
+      }
+      expect(requeued.length).toBe(1)
+      const again: number[] = []
+      await reconcileOrganization(database.db, kc, w.orgId, { requeue: (ms) => again.push(ms) })
+      expect(again).toHaveLength(0)
+      expect((await database.db.select().from(schema.kcUser).where(eq(schema.kcUser.id, u!)))[0]!.active).toBe(true)
+    })
+
     it('F2: ...and when the sign-out fails the pending record stays', async () => {
       const w = await world(1)
       const [u] = w.members

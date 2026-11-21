@@ -35,6 +35,20 @@ describe('the schema guard in /readyz', () => {
     await app.close()
   })
 
+  it('reports a database failure as an error without the old-schema reason', async () => {
+    const down = async () => {
+      throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+    }
+    const failing = { execute: down } as never
+    await expect(schemaUpToDate(failing)()).rejects.not.toBeInstanceOf(ReadinessError)
+    const app = await testApp({ db: {} as never, databaseCheck: down, schemaCheck: schemaUpToDate(failing), readiness: {} }, { runMigrationsOnStart: false })
+    const res = await app.inject({ method: 'GET', url: '/readyz' })
+    expect(res.statusCode).toBe(503)
+    expect(res.json().checks).toEqual({ database: 'error', schema: 'error' })
+    expect(res.json().reasons).toBeUndefined()
+    await app.close()
+  })
+
   it('is not made when the app migrates on start', async () => {
     const app = await testApp({ db: {} as never, databaseCheck: async () => {}, schemaCheck: async () => Promise.reject(new Error('must not run')), readiness: {} })
     const res = await app.inject({ method: 'GET', url: '/readyz' })

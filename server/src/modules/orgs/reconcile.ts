@@ -108,7 +108,7 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     const knownBefore = new Set(snapshot.before.map((b) => b.userId))
     // People who are not in the organization yet have no baseline (null): if the person exists already (another
     // organization) the value stored stays, and a follow-up check settles it.
-    const stored = new Map<string, boolean>(snapshot.before.map((b) => [b.userId, b.active]))
+    const stored = new Map<string, string>(snapshot.before.map((b) => [b.userId, b.version]))
     const [listed, roles, departments] = await Promise.all([kc.listMembers(orgId), kc.listRoleMembers(orgId), kc.listDepartments(orgId)])
     /** The `active` each listed person has after the write (the list's value, or the newer stored one when the compare failed). */
     const effective = new Map<string, boolean>()
@@ -128,16 +128,18 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
       // Pushes finish first or see the memberships gone (only taken when somebody leaves).
       if (gone.length > 0) await lockPushOrder(tx, { timeoutMs: lockTimeoutMs })
       for (const { user, role } of rows) {
-        const seenActive = stored.get(user.id) ?? null
+        const seenVersion = stored.get(user.id) ?? null
         const [written] = await tx
           .insert(schema.kcUser)
           .values({ id: user.id, email: user.email, displayName: user.name, active: user.enabled })
           .onConflictDoUpdate({
             target: schema.kcUser.id,
-            // A name from a token is better than none; do not blank it. `active` is a compare-and-set against what was read above.
+            // A name from a token is better than none; do not blank it. `active` is a compare-and-set against the row VERSION
+            // (xmin) read above, not the value: a re-enable and a disable that both committed since would leave the value
+            // equal to the baseline (false -> true -> false) and the stale list would win. Any update of the row loses.
             set: {
               email: user.email,
-              active: sql`case when ${schema.kcUser.active} is not distinct from ${seenActive}::boolean then ${user.enabled}::boolean else ${schema.kcUser.active} end`,
+              active: sql`case when ${schema.kcUser}.xmin::text = ${seenVersion}::text then ${user.enabled}::boolean else ${schema.kcUser.active} end`,
               ...(user.name ? { displayName: user.name } : {}),
             },
           })
@@ -319,7 +321,7 @@ async function signOutAccounts(
 }
 
 interface Mirror {
-  before: { userId: string; active: boolean; role: RoleKey }[]
+  before: { userId: string; active: boolean; role: RoleKey; /** `kc_user.xmin` as read: the row version the compare-and-set of `active` is made against. */ version: string }[]
   /** Departments (their paths as JSON) of each person of the organization. */
   groups: Map<string, string[]>
 }
@@ -327,7 +329,7 @@ interface Mirror {
 /** What the mirror holds for an organization now: its members with account state and role, and their departments. */
 async function readMirror(db: Db, orgId: string): Promise<Mirror> {
   const before = await db
-    .select({ userId: schema.kcOrgMember.userId, active: schema.kcUser.active, role: schema.kcOrgMember.role })
+    .select({ userId: schema.kcOrgMember.userId, active: schema.kcUser.active, role: schema.kcOrgMember.role, version: sql<string>`${schema.kcUser}.xmin::text` })
     .from(schema.kcOrgMember)
     .innerJoin(schema.kcUser, eq(schema.kcUser.id, schema.kcOrgMember.userId))
     .where(eq(schema.kcOrgMember.orgId, orgId))

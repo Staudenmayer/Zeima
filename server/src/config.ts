@@ -142,7 +142,7 @@ export const EnvSchema = Type.Object({
    */
   OWNER_LOCK_TIMEOUT_MS: Type.Integer({ minimum: 100, maximum: 60_000, default: 5_000 }),
   /** Event loop delay (ms) past which the API answers 503 `overloaded`. The default suits production; tests on a busy machine raise it. */
-  MAX_EVENT_LOOP_DELAY_MS: Type.Integer({ minimum: 100, default: 1000 }),
+  MAX_EVENT_LOOP_DELAY_MS: Type.Integer({ minimum: 100, maximum: 60_000, default: 1000 }),
 
   /** Ed25519 private key (PKCS#8 DER, base64url) that signs entitlement tokens. Cloud only; development uses a built-in key. */
   ENTITLEMENT_SIGNING_KEY: Type.Optional(Type.String()),
