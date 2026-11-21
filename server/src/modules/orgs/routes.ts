@@ -15,7 +15,6 @@ import { HttpProblem, problems } from '../../plugins/errors.ts'
 import { Quota } from '../../plugins/quota.ts'
 import { PRESENCE_STATES, type PresenceState } from '../../plugins/presence.ts'
 import { departmentsOf, effective, loadPolicies, orgWorkspaceId } from '../sync/policy.ts'
-import { reconcileOrganization } from './reconcile.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership, forgetMemberships, forgetOrganizationMemberships, forgetRoles, loadRoles, roleOf } from './roles.ts'
 import { lockPushOrder } from '../../db/locks.ts'
@@ -294,15 +293,21 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
         if (!(await outranks(db, actor, orgId, target.role))) {
           throw new HttpProblem(403, 'forbidden', 'this person has the same or more permissions than you; only an owner deactivates them')
         }
-        const [others] = await db
-          .select({ n: sql<number>`count(*)::int` })
-          .from(schema.kcOrgMember)
-          .where(and(eq(schema.kcOrgMember.userId, userId), ne(schema.kcOrgMember.orgId, orgId)))
-        if (!active && others!.n > 0) {
-          throw new HttpProblem(409, 'member_in_other_orgs', 'this person is in other organizations too; remove them from this one instead')
-        }
-        await kc.setEnabled(userId, active)
-        await db.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, userId))
+        // Keycloak and the mirror change together under the organization lock, like every writer of the member copy: a
+        // check against Keycloak that read its list earlier must not write the old state over this one. Looked at again inside.
+        await withOwnerLock(db, orgId, async (tx) => {
+          const [others] = await tx
+            .select({ n: sql<number>`count(*)::int` })
+            .from(schema.kcOrgMember)
+            .where(and(eq(schema.kcOrgMember.userId, userId), ne(schema.kcOrgMember.orgId, orgId)))
+          if (!active && others!.n > 0) {
+            throw new HttpProblem(409, 'member_in_other_orgs', 'this person is in other organizations too; remove them from this one instead')
+          }
+          await kc.setEnabled(userId, active)
+          await tx.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, userId))
+          // Switched on again: a sign-out that was still being retried is no longer wanted.
+          if (active) await tx.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+        })
         forgetAccount(userId)
         await audit(db, { orgId, actorId: actor.user.id, action: active ? 'member.reactivate' : 'member.deactivate', target: userId })
       }
@@ -1148,7 +1153,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       let held: string[] = []
       // The database first, in one transaction, then Keycloak: a failure at Keycloak rolls the database back and leaves the role.
       try {
-        await db.transaction(async (tx) => {
+        await withOwnerLock(db, orgId, async (tx) => {
           const holders = await tx
             .update(schema.kcOrgMember)
             .set({ role: 'member' })
@@ -1268,8 +1273,10 @@ export const orgRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const { orgId } = request.params
       authorize(actorIn({ user: request.user! }, orgId), 'member.manage', { orgId })
       heavyAdminCalls.spend(request.user!.id, 1, 'organization checks')
-      const db = database()
-      return reconcileOrganization(db, keycloak(), orgId, { seatLimit: async (id) => (await app.licensing.ofOrg(db, id))?.seats ?? null })
+      database()
+      keycloak()
+      // Through the shared queue's claim: it cannot run at the same time as a worker's check of the same organization.
+      return app.reconciler!.runNow(orgId)
     },
   )
 

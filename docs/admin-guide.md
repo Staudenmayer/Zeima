@@ -42,7 +42,7 @@ touches:
 | `PUBLIC_URL`, `KEYCLOAK_URL`, `KEYCLOAK_INTERNAL_URL` | The addresses (the internal one is how the API reaches Keycloak inside the network). |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | Lets the API manage organizations. Without it organization routes answer 503. |
 | `KEYCLOAK_WEBHOOK_SECRET` | Lets Keycloak tell the API about changes at once; otherwise the nightly check does it. |
-| `RECONCILE_INTERVAL_HOURS` | How often the API checks its copy of members against Keycloak (24). |
+| `RECONCILE_INTERVAL_HOURS` | How often the API checks its copy of members against Keycloak (24). With several replicas one queue is shared, see `server/README.md`. |
 | `ENTITLEMENT_PUBLIC_KEYS` | Vendor keys whose licenses are accepted. |
 | `SSO_ALLOW_PRIVATE_URLS` | Allow single sign-on providers on a private network (set it on an internal installation). |
 | `ADDON_REGISTRY_DIR`, `JURISDICTIONS_DIR` | Addons and country profiles you offer ([addons.md](addons.md), [country-profiles.md](country-profiles.md)). |

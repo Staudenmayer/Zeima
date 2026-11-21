@@ -70,6 +70,24 @@ export const EnvSchema = Type.Object({
   SSO_CHALLENGE_SECRET: Type.Optional(Type.String({ minLength: 16 })),
   /** Hours between checks of the member and department mirror against Keycloak; 0 turns the check off. */
   RECONCILE_INTERVAL_HOURS: Type.Integer({ minimum: 0, maximum: 720, default: 24 }),
+  /** How long the replica that runs the periodic check keeps its lease without renewing it (it renews every third of this); another replica takes over after. */
+  RECONCILE_LEASE_TTL_MS: Type.Integer({ minimum: 100, maximum: 86_400_000, default: 600_000 }),
+  /** About how often each replica looks for organizations waiting to be checked (jittered). */
+  RECONCILE_POLL_MS: Type.Integer({ minimum: 20, maximum: 600_000, default: 3_000 }),
+  /** Organizations one replica checks at the same time. */
+  RECONCILE_CONCURRENCY: Type.Integer({ minimum: 1, maximum: 64, default: 2 }),
+  /** A claimed organization goes back to the queue when its worker has not renewed the claim for this long (a crashed worker). */
+  RECONCILE_CLAIM_TTL_MS: Type.Integer({ minimum: 100, maximum: 86_400_000, default: 300_000 }),
+  /** Longest wait for another change of the organization's owners (or for a push, when somebody leaves) before the check is put back and retried. */
+  RECONCILE_LOCK_TIMEOUT_MS: Type.Integer({ minimum: 10, maximum: 600_000, default: 5_000 }),
+  /** Delay before a check that found the organization busy is tried again. */
+  RECONCILE_BUSY_RETRY_MS: Type.Integer({ minimum: 10, maximum: 600_000, default: 2_000 }),
+  /** First delay after a failed check (Keycloak or the database failing); it doubles with every failure in a row, with jitter, up to RECONCILE_RETRY_CAP_MS. Also the first delay of a failed sign-out. */
+  RECONCILE_RETRY_BASE_MS: Type.Integer({ minimum: 10, maximum: 3_600_000, default: 5_000 }),
+  /** Longest delay between retries of a failing check. */
+  RECONCILE_RETRY_CAP_MS: Type.Integer({ minimum: 10, maximum: 86_400_000, default: 900_000 }),
+  /** Failures in a row after which the queue gives up on an organization (it is logged as an error; the next periodic check queues it again). */
+  RECONCILE_MAX_ATTEMPTS: Type.Integer({ minimum: 1, maximum: 100, default: 8 }),
   /** Milliseconds between a shutdown signal and closing connections: /readyz answers 503 meanwhile, and WebSockets are closed (1012) spread over it. */
   SHUTDOWN_DRAIN_MS: Type.Integer({ minimum: 0, maximum: 300_000, default: 10_000 }),
   /**
@@ -156,6 +174,7 @@ export interface Config {
   keycloakWebhookSecret: string | null
   sso: { allowPrivateUrls: boolean; verifyDomains: boolean; challengeSecret: string | null }
   reconcileIntervalHours: number
+  reconcile: { leaseTtlMs: number; pollMs: number; concurrency: number; claimTtlMs: number; lockTimeoutMs: number; busyRetryMs: number; retryBaseMs: number; retryCapMs: number; maxAttempts: number }
   shutdownDrainMs: number
   dbOwnerPoolMax: number
   dbTenantPoolMax: number
@@ -295,6 +314,17 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     keycloakWebhookSecret: env.KEYCLOAK_WEBHOOK_SECRET ?? null,
     sso: { allowPrivateUrls: env.SSO_ALLOW_PRIVATE_URLS, verifyDomains: env.SSO_VERIFY_DOMAINS, challengeSecret: env.SSO_CHALLENGE_SECRET ?? null },
     reconcileIntervalHours: env.RECONCILE_INTERVAL_HOURS,
+    reconcile: {
+      leaseTtlMs: env.RECONCILE_LEASE_TTL_MS,
+      pollMs: env.RECONCILE_POLL_MS,
+      concurrency: env.RECONCILE_CONCURRENCY,
+      claimTtlMs: env.RECONCILE_CLAIM_TTL_MS,
+      lockTimeoutMs: env.RECONCILE_LOCK_TIMEOUT_MS,
+      busyRetryMs: env.RECONCILE_BUSY_RETRY_MS,
+      retryBaseMs: env.RECONCILE_RETRY_BASE_MS,
+      retryCapMs: env.RECONCILE_RETRY_CAP_MS,
+      maxAttempts: env.RECONCILE_MAX_ATTEMPTS,
+    },
     shutdownDrainMs: env.SHUTDOWN_DRAIN_MS,
     dbOwnerPoolMax: env.DB_OWNER_POOL_MAX,
     dbTenantPoolMax: env.DB_TENANT_POOL_MAX,

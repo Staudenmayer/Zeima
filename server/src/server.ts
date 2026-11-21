@@ -5,7 +5,6 @@ import { listenInternal } from './internal-listener.ts'
 import { ConfigError, loadConfig } from './config.ts'
 import { connect, enableTenantLogin, migrateDb, tenantUrlFor } from './db/index.ts'
 import { gracefulShutdown } from './shutdown.ts'
-import { reconcileAll } from './modules/orgs/reconcile.ts'
 
 let config: ReturnType<typeof loadConfig>
 try {
@@ -27,32 +26,12 @@ const { client, db, tenantClient } = connect(
 await migrateDb(db)
 if (config.appDatabasePassword) await enableTenantLogin(db, config.appDatabasePassword)
 
-const app = await buildApp(config, { db })
+// The member and department mirror is checked against Keycloak now and then, in case an event was missed: every
+// replica works through the shared queue, one of them (the lease holder) queues the organizations each interval.
+const app = await buildApp(config, { db, reconcileTiming: { autostart: true } })
 if (!config.appDatabasePassword && config.env === 'production') {
   // Not an error (a custom setup may do without), but the weaker arrangement: requests step down from the owner's session.
   app.log.warn('APP_DATABASE_PASSWORD is not set: requests run through the owner database login with SET ROLE, which a bug in a query could undo. Set it so they use the restricted login (docs/admin-guide.md, "The database logins").')
-}
-
-// The member and department mirror is checked against Keycloak now and then,
-// in case an event was missed.
-let stopTimers = () => {}
-let reconcileRun: Promise<void> | null = null
-if (config.reconcileIntervalHours > 0 && app.keycloakAdmin) {
-  const kc = app.keycloakAdmin
-  const run = () => {
-    if (reconcileRun) return
-    reconcileRun = reconcileAll(db, kc, (msg, err) => (err ? app.log.warn({ err }, msg) : app.log.info(msg)), {
-      seatLimit: async (orgId) => (await app.licensing.ofOrg(db, orgId))?.seats ?? null,
-    }).finally(() => {
-      reconcileRun = null
-    })
-  }
-  const first = setTimeout(run, 60_000)
-  const every = setInterval(run, config.reconcileIntervalHours * 3_600_000)
-  stopTimers = () => {
-    clearTimeout(first)
-    clearInterval(every)
-  }
 }
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
@@ -60,8 +39,8 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     app.log.info({ signal }, 'shutting down')
     gracefulShutdown(app, {
       drainMs: config.shutdownDrainMs,
-      stopTimers,
-      inFlight: () => reconcileRun,
+      stopTimers: () => app.reconciler?.stop(),
+      inFlight: () => app.reconciler?.shutdown() ?? null,
       endPools: async () => {
         await tenantClient?.end()
         await client.end()

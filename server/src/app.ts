@@ -27,6 +27,7 @@ import { authPlugin } from './plugins/auth.ts'
 import { rolesPlugin } from './modules/orgs/roles.ts'
 import { realtimePlugin } from './plugins/realtime.ts'
 import { presencePlugin, type PresenceTiming } from './plugins/presence.ts'
+import { type ReconcileTiming, reconcilerPlugin } from './plugins/reconciler.ts'
 import { type Bus, busPlugin, MemoryBus, PgBus } from './plugins/bus.ts'
 import { identityPlugin } from './plugins/identity.ts'
 import { docsPlugin } from './plugins/docs.ts'
@@ -58,6 +59,8 @@ export interface AppOptions {
   bus?: Bus
   /** Timing of the presence heartbeat and sweep (tests make them short). */
   presenceTiming?: Partial<PresenceTiming>
+  /** Timing of the reconcile queue and the nightly check (tests make them short); `autostart` starts the poll, the lease and the nightly timer (the server does). */
+  reconcileTiming?: Partial<ReconcileTiming>
 }
 
 export async function buildApp(config: Config, options: AppOptions = {}) {
@@ -102,6 +105,16 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   const bus = options.bus ?? (config.bus === 'pg' && db ? new PgBus({ url: config.busDatabaseUrl, log: app.log, pingIntervalMs: config.busPingIntervalMs, pingTimeoutMs: config.busPingTimeoutMs }) : new MemoryBus())
   await app.register(busPlugin, { bus, resyncSpreadMs: config.busResyncSpreadMs, resyncMinIntervalMs: config.busResyncMinIntervalMs })
   await app.register(presencePlugin, { timing: { resyncSpreadMs: config.busResyncSpreadMs, ...options.presenceTiming } })
+  await app.register(reconcilerPlugin, {
+    timing: {
+      ...config.reconcile,
+      firstMs: 60_000,
+      bootGapMs: 600_000,
+      everyMs: config.reconcileIntervalHours * 3_600_000,
+      autostart: false,
+      ...options.reconcileTiming,
+    },
+  })
   await app.register(rolesPlugin, { membershipTtlMs: config.env === 'test' ? 0 : undefined })
   // Only the database gates readiness: Keycloak down must not take every replica out of the load balancer.
   await app.register(healthRoutes, {

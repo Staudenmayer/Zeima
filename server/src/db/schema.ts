@@ -169,6 +169,43 @@ export const replica = pgTable('replica', {
   heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).notNull().defaultNow(),
 })
 
+/**
+ * Leader lease of a periodic job (owner only, no grant to `zeima_app`): the replica named in `holder` runs it until
+ * `until` (database clock) unless it renews; `last_run` is when it last ran, so a change of leader does not run it twice.
+ */
+export const jobLease = pgTable('job_lease', {
+  name: text('name').primaryKey(),
+  holder: text('holder').notNull(),
+  until: timestamp('until', { withTimezone: true }).notNull(),
+  lastRun: timestamp('last_run', { withTimezone: true }),
+})
+
+/**
+ * Organizations whose member copy must be checked against Keycloak (owner only). One row per organization: requests
+ * coalesce into it. A worker claims a row (`claimed_by`, until `claimed_until`, so a crashed worker's claim expires),
+ * runs, and deletes it; a request that arrives during the run sets `dirty` and one more run follows. `not_before`
+ * delays a retry (a later request never shortens it) and `attempts` counts the failures in a row.
+ */
+export const reconcileRequest = pgTable('reconcile_request', {
+  orgId: uuid('org_id').primaryKey(),
+  requestedAt: timestamp('requested_at', { withTimezone: true }).notNull().defaultNow(),
+  notBefore: timestamp('not_before', { withTimezone: true }).notNull().defaultNow(),
+  claimedBy: text('claimed_by'),
+  claimedUntil: timestamp('claimed_until', { withTimezone: true }),
+  dirty: boolean('dirty').notNull().default(false),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+})
+
+/** Accounts that were switched off and whose sessions Keycloak has not yet ended (owner only); retried with a backoff. */
+export const logoutPending = pgTable('logout_pending', {
+  userId: uuid('user_id')
+    .primaryKey()
+    .references(() => kcUser.id, { onDelete: 'cascade' }),
+  attempts: integer('attempts').notNull().default(0),
+  notBefore: timestamp('not_before', { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const kcOrgMember = pgTable(
   'kc_org_member',
   {

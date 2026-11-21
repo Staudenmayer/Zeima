@@ -23,6 +23,7 @@ import { authorize } from '../../plugins/authz.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership } from './roles.ts'
+import { signOutNow } from './reconcile.ts'
 import { audit, listMembers, type MemberRow, purgeMemberOrgData, requireSeat, seatUsage, withOwnerLock } from './service.ts'
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) })
@@ -342,8 +343,11 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
           const [given = '', ...rest] = (m.name ?? '').split(' ')
           const first = changes.givenName ?? given
           const last = changes.familyName ?? rest.join(' ')
-          await kc.setUserName(m.id, first, last)
-          await db.update(schema.kcUser).set({ displayName: `${first} ${last}`.trim() || null }).where(eq(schema.kcUser.id, m.id))
+          // Under the organization lock like every writer of the member copy, so a check that read Keycloak's list earlier does not put the old name back.
+          await withOwnerLock(db, orgId, async (tx) => {
+            await kc.setUserName(m.id, first, last)
+            await tx.update(schema.kcUser).set({ displayName: `${first} ${last}`.trim() || null }).where(eq(schema.kcUser.id, m.id))
+          })
         }
         if (changes.active === false && m.active && (await belongsElsewhere(orgId, m.id))) {
           // The account is also somebody else's (another organization, or the person's own); switching it off
@@ -367,11 +371,20 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
           }
         }
         if (changes.active !== undefined && changes.active !== m.active) {
-          await kc.setEnabled(m.id, changes.active)
-          if (!changes.active) await kc.logoutUser(m.id).catch(() => {})
-          await db.update(schema.kcUser).set({ active: changes.active }).where(eq(schema.kcUser.id, m.id))
+          const active = changes.active
+          // The switch in Keycloak and in the mirror under the organization lock: a check that read Keycloak's list before
+          // it must not write the old state over it. Signing out comes after (it is not part of the mirror).
+          await withOwnerLock(db, orgId, async (tx) => {
+            await kc.setEnabled(m.id, active)
+            await tx.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, m.id))
+            if (active) await tx.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, m.id))
+          })
           forgetAccount(m.id)
-          await audit(db, { orgId, actorId: null, action: changes.active ? 'member.reactivate' : 'member.deactivate', target: m.id, detail: { via: 'scim', key } })
+          if (!active) {
+            const retry = await signOutNow(db, kc, m.id, { log: (msg, err) => app.log.warn({ err }, msg) })
+            if (retry !== null) await app.reconciler?.queue.enqueue([orgId], retry).catch(() => {})
+          }
+          await audit(db, { orgId, actorId: null, action: active ? 'member.reactivate' : 'member.deactivate', target: m.id, detail: { via: 'scim', key } })
         }
         return 'changed'
       }
@@ -439,7 +452,8 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
         const kc = keycloak()
         const existing = await kc.findUserByEmail(email)
         if (existing && (await listMembers(db, orgId, { userIds: [existing.id] })).length) throw new ScimError(409, 'a user with this userName already exists', 'uniqueness')
-        requireSeat((await app.licensing.ofOrg(db, orgId))?.seats ?? null, await seatUsage(db, orgId))
+        const limit = (await app.licensing.ofOrg(db, orgId))?.seats ?? null
+        requireSeat(limit, await seatUsage(db, orgId))
 
         if (existing) {
           // The address already has an account that this organization did not create: it does not get pulled in
@@ -456,17 +470,21 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
           // whether it belongs to somebody else's account.
           throw new ScimError(409, 'a user with this userName already exists', 'uniqueness')
         }
-        const userId = await kc.createUser({ email, firstName, lastName, enabled: active, emailVerified: config.sso.verifyDomains })
-        await kc.addMember(orgId, userId)
-        await kc.setRole(orgId, userId, 'member')
         const displayName = `${firstName} ${lastName}`.trim() || null
         const enabled = active
-        await db.transaction(async (tx) => {
+        // Keycloak and the mirror together under the organization lock (and the seat is counted in it), so a check that read
+        // Keycloak's list before this person existed neither misses a seat nor treats them as a leaver.
+        const userId = await withOwnerLock(db, orgId, async (tx) => {
+          requireSeat(limit, await seatUsage(tx, orgId))
+          const created = await kc.createUser({ email, firstName, lastName, enabled: active, emailVerified: config.sso.verifyDomains })
+          await kc.addMember(orgId, created)
+          await kc.setRole(orgId, created, 'member')
           await tx
             .insert(schema.kcUser)
-            .values({ id: userId, email, displayName, active: enabled })
+            .values({ id: created, email, displayName, active: enabled })
             .onConflictDoUpdate({ target: schema.kcUser.id, set: { email, active: enabled, ...(displayName ? { displayName } : {}) } })
-          await tx.insert(schema.kcOrgMember).values({ orgId, userId, role: 'member' }).onConflictDoNothing()
+          await tx.insert(schema.kcOrgMember).values({ orgId, userId: created, role: 'member' }).onConflictDoNothing()
+          return created
         })
         forgetMembership(userId)
         await audit(db, { orgId, actorId: null, action: 'member.join', target: userId, detail: { role: 'member', via: 'scim', key: request.scimKey } })

@@ -8,7 +8,7 @@ import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox'
 import { Type } from 'typebox'
 import type { Config } from '../../config.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { orgsOfUser, reconcileOrganization } from '../orgs/reconcile.ts'
+import { orgsOfUser } from '../orgs/reconcile.ts'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -66,15 +66,12 @@ export const internalRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = asy
       }
       // Signed correctly, but is it fresh? Checked after the signature so the clock is not probed by strangers.
       if (Math.abs(Date.now() - Number(stamp)) > MAX_WEBHOOK_AGE_MS) throw new HttpProblem(401, 'unauthorized', 'the call is too old (or the clocks differ by more than five minutes)')
-      if (!app.db || !app.keycloakAdmin) throw new HttpProblem(503, 'unavailable', 'organization management is not set up')
+      if (!app.db || !app.keycloakAdmin || !app.reconciler) throw new HttpProblem(503, 'unavailable', 'organization management is not set up')
       const { orgId, userId } = request.body
       const orgs = orgId ? [orgId] : userId ? await orgsOfUser(app.db, userId) : []
-      // Answer now; the check takes a few calls to Keycloak.
-      const { db, keycloakAdmin: kc } = app
-      const seatLimit = async (orgId: string) => (await app.licensing.ofOrg(db, orgId))?.seats ?? null
-      for (const id of orgs) {
-        void reconcileOrganization(db, kc, id, { seatLimit }).catch((err: unknown) => app.log.warn({ err, orgId: id }, 'reconcile after event failed'))
-      }
+      // Only queued here: any replica's worker does the check (it takes a few calls to Keycloak), one at a time per organization.
+      // A failure to queue is an error answer, so Keycloak's listener knows the event was not taken.
+      if (orgs.length > 0) await app.reconciler!.request(orgs)
       return reply.code(202).send({ organizations: orgs.length })
     },
   )
