@@ -2,6 +2,7 @@
 import type { SidebarProps } from '@/components/ui/sidebar'
 
 import { computed, onMounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 import { useI18n } from 'vue-i18n'
 import { useAccountStore } from '@/stores/account'
@@ -29,6 +30,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import NavUser from '@/components/NavUser.vue'
 
@@ -37,6 +39,13 @@ const props = withDefaults(defineProps<SidebarProps>(), {
 })
 
 const { t } = useI18n()
+const { isTablet, setOpenMobile, setOpenTablet } = useSidebar()
+// The drawer (phone) and the overlay panel (tablet) close once a page opens.
+const route = useRoute()
+watch(() => route.path, () => {
+  setOpenMobile(false)
+  setOpenTablet(false)
+})
 const account = useAccountStore()
 const workspaces = useWorkspaceStore()
 const approvals = useApprovalsStore()
@@ -96,7 +105,7 @@ async function pickWorkspace(id: string) {
                 <ChevronsUpDown class="ml-auto size-4 opacity-60" />
               </SidebarMenuButton>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" class="w-(--reka-dropdown-menu-trigger-width) min-w-56">
+            <DropdownMenuContent align="start" :collision-padding="8" class="w-(--reka-dropdown-menu-trigger-width) min-w-56" :class="isTablet ? 'z-60' : ''">
               <DropdownMenuItem v-for="w in workspaces.all" :key="w.id" class="gap-2" @click="pickWorkspace(w.id)">
                 <User v-if="w.kind === 'personal'" class="size-4" />
                 <Building2 v-else class="size-4" />

@@ -265,17 +265,17 @@ async function save() {
 
 <template>
     <form class="flex h-full min-h-0 flex-col" @submit.prevent="save">
-        <div class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_18rem]">
-          <div class="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto px-1 pr-8 pb-4 -mx-1 [&>*]:shrink-0" :class="lead ? 'pt-[4.375rem]' : ''">
+        <div class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_18rem] phone:grid-cols-1 phone:overflow-y-auto">
+          <div class="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto px-1 pr-8 pb-4 -mx-1 [&>*]:shrink-0 phone:overflow-visible phone:pr-1" :class="lead ? 'pt-[4.375rem]' : ''">
             <div class="grid gap-2"><Label for="m-title">{{ $t('meetings.title') }}</Label><Input id="m-title" v-model="form.title" required maxlength="200" autofocus /></div>
-            <div class="grid grid-cols-4 gap-3">
+            <div class="grid grid-cols-4 gap-3 phone:grid-cols-2">
               <div class="grid gap-2"><Label for="m-date">{{ $t('entry.startDate') }}</Label><DateInput id="m-date" v-model="form.date" required /></div>
               <div class="grid gap-2"><Label for="m-start">{{ $t('entry.startTime') }}</Label><TimeInput id="m-start" v-model="form.start" required /></div>
               <div class="grid gap-2"><Label for="m-end-date">{{ $t('entry.endDate') }}</Label><DateInput id="m-end-date" v-model="form.endDate" required /></div>
               <div class="grid gap-2"><Label for="m-end">{{ $t('entry.endTime') }}</Label><TimeInput id="m-end" v-model="form.end" required /></div>
             </div>
             <!-- Does not repeat, or every week on the chosen days (those to the right of the choice). -->
-            <div class="grid grid-cols-4 items-end gap-3">
+            <div class="grid grid-cols-4 items-end gap-3 phone:grid-cols-2">
               <div class="grid gap-2">
                 <Label>{{ $t('meetings.repeat') }}</Label>
                 <Select v-model="form.repeat">
@@ -301,11 +301,11 @@ async function save() {
                 <Input id="m-count" :model-value="form.count || ''" type="number" min="1" max="500" :placeholder="$t('meetings.noEnd')" @update:model-value="(v) => (form.count = Number(v) || 0)" />
               </div>
             </div>
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
               <div class="grid gap-2"><Label>{{ $t('meetings.activity') }}</Label><ActivitySelect v-model="form.activityId" /></div>
               <div class="grid gap-2"><Label>{{ $t('meetings.project') }}</Label><ProjectSelect v-model="form.projectId" /></div>
             </div>
-            <div class="grid grid-cols-4 items-end gap-3">
+            <div class="grid grid-cols-4 items-end gap-3 phone:grid-cols-2">
               <div class="col-span-2 grid gap-2">
                 <Label>{{ $t('entry.tags') }} <span class="font-normal text-muted-foreground">{{ $t('common.optional') }}</span></Label>
                 <TagInput v-model="form.tagIds" :project-id="form.projectId" />
@@ -320,7 +320,7 @@ async function save() {
               </label>
             </div>
             <!-- Place and online link side by side; the room warning goes under both. -->
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
               <div class="grid gap-2">
                 <div class="flex items-center justify-between gap-2">
                   <Label for="m-loc">{{ $t('meetings.location') }} <span class="font-normal text-muted-foreground">{{ $t('common.optional') }}</span></Label>
