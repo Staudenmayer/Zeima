@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { links } from '../data/links'
 import { ref, computed, onMounted } from 'vue'
 import AppWindow from '../components/AppWindow.vue'
 import QuickSwitchPanel from '../components/QuickSwitchPanel.vue'
@@ -14,6 +15,7 @@ onMounted(() => {
   } catch {}
 })
 const osLabel = computed(() => (osList.find((o) => o.id === os.value) || osList[2]).label)
+const downloadUrl = computed(() => links.download[os.value])
 </script>
 
 <template>
@@ -201,8 +203,7 @@ const osLabel = computed(() => (osList.find((o) => o.id === os.value) || osList[
               <span>{{ it }}</span>
             </li>
           </ul>
-          <v-btn v-if="pl.to" :to="pl.to" height="48" block rounded="lg" variant="flat" class="z-btn plan__btn">{{ pl.cta }}</v-btn>
-          <v-btn v-else :href="pl.href" height="48" block rounded="lg" variant="flat" class="z-btn plan__btn" @click.prevent>{{ pl.cta }}</v-btn>
+          <v-btn :to="pl.to" height="48" block rounded="lg" variant="flat" class="z-btn plan__btn">{{ pl.cta }}</v-btn>
         </article>
       </div>
     </section>
@@ -221,9 +222,9 @@ const osLabel = computed(() => (osList.find((o) => o.id === os.value) || osList[
               <span style="font-size:24px;line-height:30px;font-weight:600;letter-spacing:-0.02em">Zeima for {{ osLabel }}</span>
               <span style="font-size:14px;line-height:20px;color:#475569">Version {{ version }} · alpha · free</span>
             </div>
-            <v-btn href="#" height="52" block rounded="lg" variant="flat" class="z-btn" style="background:#0f172a!important;color:#ffffff!important;font-size:17px;font-weight:500" @click.prevent>
+            <v-btn :href="downloadUrl || undefined" :disabled="!downloadUrl" height="52" block rounded="lg" variant="flat" class="z-btn" style="background:#0f172a!important;color:#ffffff!important;font-size:17px;font-weight:500">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right:10px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
-              Download for {{ osLabel }}
+              {{ downloadUrl ? `Download for ${osLabel}` : 'Download not available yet' }}
             </v-btn>
             <span style="font-size:13px;line-height:20px;color:#475569">Other systems and older versions: <router-link to="/changelog" style="color:#1d4ed8">all releases</router-link>. Checksums are published with every release.</span>
           </div>

@@ -39,6 +39,7 @@ const method = computed(() => methods[tab.value])
           <ul style="margin:8px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px">
             <li v-for="pt in method.points" :key="pt" style="display:flex;gap:10px;font-size:15px;line-height:24px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:3px"><path d="M20 6 9 17l-5-5" /></svg><span>{{ pt }}</span></li>
           </ul>
+          <router-link :to="method.guide.to" class="z-inline-link" style="margin-top:8px">Full guide: {{ method.guide.label }} →</router-link>
         </div>
         <div class="zp-card" style="background:#0b1220;color:#e2e8f0;border-radius:16px;padding:24px;overflow-x:auto">
           <div style="font-size:12px;line-height:16px;letter-spacing:.06em;text-transform:uppercase;color:#a5b2c6;margin-bottom:14px">{{ method.label }}</div>
@@ -54,6 +55,7 @@ const method = computed(() => methods[tab.value])
           <span class="z-mono" style="font-size:13px;color:var(--blue);font-weight:500">{{ n.n }}</span>
           <span style="font-size:18px;line-height:26px;font-weight:600">{{ n.title }}</span>
           <span style="font-size:15px;line-height:24px;color:var(--mut);text-wrap:pretty">{{ n.body }}</span>
+          <router-link :to="n.to" class="z-inline-link" style="font-size:14px" :aria-label="'Read more: ' + n.title">Read more →</router-link>
         </li>
       </ol>
     </section>

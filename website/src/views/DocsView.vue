@@ -1,8 +1,24 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { docSections, docGroups, docShortcuts } from '../data/docs'
+import { computed, ref } from 'vue'
+import { docSections, docGroups, docShortcuts, type Doc } from '../data/docs'
+import { docText, isDocSlug } from '../data/docPages'
 
 const q = ref('')
+
+/** Every word must appear in the card or in the text of its page. */
+const results = computed(() => {
+  const words = (q.value ?? '').toLowerCase().split(/\s+/).filter(Boolean)
+  const matches = (d: Doc) => {
+    const slug = d.to.replace('/docs/', '')
+    const text = `${d.title} ${d.body} ${isDocSlug(slug) ? docText(slug) : ''}`.toLowerCase()
+    return words.every((w) => text.includes(w))
+  }
+  return {
+    searching: words.length > 0,
+    sections: docSections.map((s) => ({ ...s, docs: s.docs.filter(matches) })).filter((s) => s.docs.length),
+  }
+})
+const groups = computed(() => (results.value.searching ? results.value.sections : docGroups))
 </script>
 
 <template>
@@ -26,11 +42,11 @@ const q = ref('')
   <main class="z-wrap docs-main">
     <nav aria-label="Documentation sections" class="docs-side">
       <span class="z-label-up" style="margin-bottom:8px">Sections</span>
-      <router-link v-for="g in docGroups" :key="g.id" :to="{ path: '/docs', hash: '#' + g.id }" class="z-link" style="text-decoration:none;padding:6px 0;font-weight:500">{{ g.title }}</router-link>
+      <router-link v-for="g in groups" :key="g.id" :to="{ path: '/docs', hash: '#' + g.id }" class="z-link" style="text-decoration:none;padding:6px 0;font-weight:500">{{ g.title }}</router-link>
     </nav>
 
     <div style="flex:1 1 640px;min-width:0;display:flex;flex-direction:column;gap:72px">
-      <section id="start" style="display:flex;flex-direction:column;gap:24px">
+      <section v-show="!results.searching" id="start" style="display:flex;flex-direction:column;gap:24px">
         <h2 class="z-h2-sm">Start here</h2>
         <p style="margin:0;color:var(--mut);max-width:40em;text-wrap:pretty">Install the app, and Zeima sits in your tray. A setup wizard walks you through your work schedule and country. Your data is stored in <span class="z-mono" style="font-size:14px">zeima.db</span> in the app data folder, shown under Settings, About.</p>
         <div class="zp-card" style="border:1px solid var(--bd);border-radius:16px;overflow:hidden;background:var(--card)">
@@ -42,13 +58,15 @@ const q = ref('')
         </div>
       </section>
 
-      <section v-for="sec in docSections" :id="sec.id" :key="sec.id" style="display:flex;flex-direction:column;gap:24px">
+      <p v-if="results.searching && !results.sections.length" role="status" style="margin:0;color:var(--mut)">No pages match “{{ q }}”.</p>
+
+      <section v-for="sec in results.sections" :id="sec.id" :key="sec.id" style="display:flex;flex-direction:column;gap:24px">
         <div style="display:flex;flex-direction:column;gap:8px"><h2 class="z-h2-sm">{{ sec.title }}</h2><p style="margin:0;color:var(--mut);max-width:40em;text-wrap:pretty">{{ sec.intro }}</p></div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:16px">
-          <component :is="d.to ? 'router-link' : 'a'" v-for="d in sec.docs" :key="d.title" :to="d.to" :href="d.to ? undefined : d.href" class="zp-card doc">
+          <router-link v-for="d in sec.docs" :key="d.title" :to="d.to" class="zp-card doc">
             <span style="font-size:17px;line-height:24px;font-weight:600">{{ d.title }} <span aria-hidden="true" style="color:var(--blue)">→</span></span>
             <span style="font-size:14px;line-height:22px;color:var(--mut);text-wrap:pretty">{{ d.body }}</span>
-          </component>
+          </router-link>
         </div>
       </section>
     </div>

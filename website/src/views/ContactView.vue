@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { links } from '../data/links'
 
 interface Channel {
   title: string
@@ -17,10 +18,10 @@ interface ContactForm {
 }
 
 const channels: Channel[] = [
-  { title: 'Support', body: 'Help with the app, sync or a server you run. Include your version from Settings, About.', cta: '[SUPPORT EMAIL]', href: '#' },
+  { title: 'Support', body: 'Help with the app, sync or a server you run. Include your version from Settings, About.', cta: links.supportEmail || '[SUPPORT EMAIL]', href: links.supportEmail && `mailto:${links.supportEmail}` },
   { title: 'Sales and teams', body: 'Organizations, hosting, single sign-on and licensing.', cta: 'Talk to us', to: '/talk' },
-  { title: 'Security', body: 'Found a vulnerability? Write to us privately before you make it public.', cta: '[SECURITY EMAIL]', href: '#' },
-  { title: 'Bug reports and ideas', body: 'Public issues are the fastest way to get a fix or a feature in front of us.', cta: '[ISSUE TRACKER LINK]', href: '#' },
+  { title: 'Security', body: 'Found a vulnerability? Write to us privately before you make it public.', cta: links.securityEmail || '[SECURITY EMAIL]', href: links.securityEmail && `mailto:${links.securityEmail}` },
+  { title: 'Bug reports and ideas', body: 'Public issues are the fastest way to get a fix or a feature in front of us.', cta: links.issueTracker || '[ISSUE TRACKER LINK]', href: links.issueTracker },
 ]
 const topics = ['Something is broken', 'I have a question', 'Feature idea', 'Billing or licence', 'Something else']
 const form = ref<ContactForm>({ name: '', mail: '', topic: topics[0], ver: '', msg: '' })
@@ -42,7 +43,8 @@ function onSubmit() {}
           <span style="font-size:18px;line-height:26px;font-weight:600">{{ c.title }}</span>
           <span style="font-size:15px;line-height:24px;color:var(--mut);text-wrap:pretty">{{ c.body }}</span>
           <router-link v-if="c.to" :to="c.to" class="ch__cta">{{ c.cta }} <span aria-hidden="true">→</span></router-link>
-          <a v-else :href="c.href" class="ch__cta">{{ c.cta }} <span aria-hidden="true">→</span></a>
+          <a v-else-if="c.href" :href="c.href" class="ch__cta">{{ c.cta }} <span aria-hidden="true">→</span></a>
+          <span v-else class="ch__cta" style="color:var(--mut)">{{ c.cta }}</span>
         </div>
       </div>
 

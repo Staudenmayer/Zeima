@@ -36,8 +36,7 @@ export interface Plan {
   price: string
   unit?: string
   cta: string
-  to?: string
-  href?: string
+  to: string
   items: string[]
 }
 export interface Question {
@@ -108,7 +107,7 @@ export const orgFeatures: TitledText[] = [
 export const plans: Plan[] = [
   { name: 'Free', tag: 'Local', for: 'For one person on one machine.', price: '€0', unit: 'forever', cta: 'Download', to: '/#download',
     items: ['Timer, projects, tags and manual entries', 'Work hours, auto-pause, absences and holidays', 'Dashboard, reports and CSV, XLSX, PDF export', 'Cost centers and personal calendar import', 'Local addons'] },
-  { name: 'Pro', tag: 'Personal sync', for: 'For one person on several devices.', price: '€20', unit: 'per month', cta: 'Get Pro', href: '#',
+  { name: 'Pro', tag: 'Personal sync', for: 'For one person on several devices.', price: '€20', unit: 'per month', cta: 'Get Pro', to: '/contact',
     items: ['Everything in Free', 'Encrypted backup', 'Multi-device sync', 'Hosted for you'] },
   { name: 'Team', tag: 'Organizations', for: 'For companies that need to see the whole picture.', price: 'Individual', cta: 'Talk to us', to: '/talk',
     items: ['Everything in Pro', 'Organization, users, groups and roles', 'Shared projects, cost centers and tags', 'Presence, work location and approvals', 'Cloud or self-hosted, SSO as an add-on'] },
