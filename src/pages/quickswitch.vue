@@ -17,7 +17,7 @@ function close() {
 </script>
 
 <template>
-  <div class="window-panel h-full overflow-hidden rounded-3xl border bg-popover text-popover-foreground">
+  <div class="window-panel h-full overflow-hidden rounded-xl border bg-popover text-popover-foreground">
     <QuickSwitchPanel ref="panel" @done="close" />
   </div>
 </template>

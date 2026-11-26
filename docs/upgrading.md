@@ -12,7 +12,7 @@ What to do, in order, whichever way you run Zeima. Read the release notes of the
   reach a running installation only when you apply them (step 3).
 - **Update the server before the apps.** An app talks to older servers as far as it can, but a new server is
   built to keep working with the apps you already have.
-- **One API process.** Presence is kept in memory; do not scale the API to two copies.
+- **More than one API copy** is possible; see [Running more than one API replica](admin-guide.md#running-more-than-one-api-replica).
 
 ## 1. Back up
 
