@@ -13,6 +13,9 @@ export const [useSidebar, provideSidebarContext] = createContext<{
   open: Ref<boolean>
   setOpen: (value: boolean) => void
   isMobile: Ref<boolean>
+  isTablet: Ref<boolean>
+  openTablet: Ref<boolean>
+  setOpenTablet: (value: boolean) => void
   openMobile: Ref<boolean>
   setOpenMobile: (value: boolean) => void
   toggleSidebar: () => void

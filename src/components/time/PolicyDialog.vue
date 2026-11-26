@@ -89,7 +89,7 @@ async function submit() {
           </Select>
           <p class="text-xs text-muted-foreground">{{ $t('org.policy.planningHint') }}</p>
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
           <div class="grid gap-2"><Label for="pol-target">{{ $t('org.policy.weeklyTarget') }}</Label><Input id="pol-target" :model-value="targetHours ?? ''" @update:model-value="targetHours = $event === '' ? null : Number($event)" type="number" min="0" max="168" step="0.5" /></div>
           <div class="grid gap-2"><Label for="pol-idle">{{ $t('org.policy.autoPause') }}</Label><Input id="pol-idle" :model-value="idleMinutes ?? ''" @update:model-value="idleMinutes = $event === '' ? null : Number($event)" type="number" min="1" max="600" /></div>
         </div>
