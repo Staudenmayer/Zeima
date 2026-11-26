@@ -162,7 +162,7 @@ const byProject = computed(() => {
       :class="w === 'stats' || w === 'breakdown' ? 'lg:col-span-2' : ''"
     >
       <template v-if="w === 'stats'">
-        <div class="grid gap-4 md:grid-cols-1 xl:grid-cols-3">
+        <div class="grid gap-4 xl:grid-cols-3">
           <Card>
             <CardHeader>
               <CardDescription>{{ $t('dashboard.today') }} · {{ format.shortDate(today) }}</CardDescription>

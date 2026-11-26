@@ -53,6 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The base branch, for the breaking-change check below: without stored credentials it cannot be fetched later.
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -90,7 +92,6 @@ jobs:
       - name: No breaking API changes
         if: github.event_name == 'pull_request'
         run: |
-          git fetch --depth=1 origin "$GITHUB_BASE_REF"
           if git show "origin/$GITHUB_BASE_REF:packages/api-contract/openapi.json" > .base-openapi.json 2>/dev/null; then
             docker run --rm -v "$PWD:/w:ro" docker.io/tufin/oasdiff:v1.11.0 breaking \
               /w/.base-openapi.json /w/packages/api-contract/openapi.json --fail-on ERR
@@ -187,6 +188,9 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Debug info for every dependency fills the Linux runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

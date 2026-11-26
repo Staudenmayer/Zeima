@@ -65,7 +65,7 @@ function close(value: boolean) {
   <Dialog :open="open" @update:open="close">
     <DialogContent :aria-describedby="undefined" :show-close-button="false" class="flex flex-col overflow-hidden sm:max-w-6xl" style="height: min(50rem, 97vh); max-height: min(50rem, 97vh)">
       <!-- The line before the attendees runs the whole height of the dialog; it fades in once the slide to the meeting form is over, and out as soon as the slide back starts. -->
-      <div class="pointer-events-none absolute inset-y-0 right-[19.5rem] w-px bg-border" :style="{ opacity: isMeeting ? 1 : 0, transition: isMeeting ? 'opacity 0.2s ease 0.3s' : 'opacity 0.1s ease' }" aria-hidden="true" />
+      <div class="pointer-events-none absolute inset-y-0 right-[19.5rem] w-px bg-border phone:hidden" :style="{ opacity: isMeeting ? 1 : 0, transition: isMeeting ? 'opacity 0.2s ease 0.3s' : 'opacity 0.1s ease' }" aria-hidden="true" />
       <DialogHeader class="flex-row items-center gap-1">
         <DialogTitle class="min-w-0 flex-1 truncate">
           <template v-if="isMeeting">{{ meeting ? $t('meetings.edit') : $t('meetings.new') }}</template>

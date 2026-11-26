@@ -85,7 +85,7 @@ async function save() {
             </SelectContent>
           </Select>
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label for="absence-from">{{ $t('absences.from') }}</Label>
             <DateInput id="absence-from" v-model="startDate" required />
