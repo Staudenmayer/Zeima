@@ -52,7 +52,7 @@ async function save() {
         <DialogTitle>{{ costCenter ? $t('costCenters.edit') : $t('costCenters.new') }}</DialogTitle>
       </DialogHeader>
       <form class="grid gap-4" @submit.prevent="save">
-        <div class="grid grid-cols-[8rem_1fr] gap-3">
+        <div class="grid grid-cols-[8rem_1fr] gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label for="cc-code">{{ $t('costCenters.code') }}</Label>
             <Input id="cc-code" v-model="form.code" class="font-mono" required autofocus />
@@ -70,7 +70,7 @@ async function save() {
             :exclude="costCenter ? [costCenter.id] : []"
           />
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label for="cc-from">{{ $t('costCenters.validFrom') }}</Label>
             <DateInput id="cc-from" :model-value="form.validFrom ?? ''" @update:model-value="form.validFrom = $event || null" />

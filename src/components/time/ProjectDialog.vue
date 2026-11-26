@@ -135,8 +135,8 @@ async function deleteTag() {
         <DialogTitle>{{ project ? $t('projects.edit') : $t('projects.new') }}</DialogTitle>
       </DialogHeader>
       <form class="grid gap-4" @submit.prevent="save">
-        <div class="grid grid-cols-3 gap-3">
-          <div class="col-span-2 grid gap-2">
+        <div class="grid grid-cols-3 gap-3 phone:grid-cols-1">
+          <div class="col-span-2 grid gap-2 phone:col-span-1">
             <Label for="project-name">{{ $t('projects.name') }}</Label>
             <Input id="project-name" v-model="form.name" required autofocus />
           </div>
@@ -150,7 +150,7 @@ async function deleteTag() {
           <Label>{{ $t('projects.color') }}</Label>
           <ColorPicker v-model="form.color" />
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label for="project-client">{{ $t('projects.client') }}</Label>
             <Input id="project-client" v-model="client" />
@@ -161,7 +161,7 @@ async function deleteTag() {
           </div>
         </div>
         <div v-if="workspaces.inOrg" class="grid gap-3 rounded-md border p-3">
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
             <div class="grid gap-2">
               <Label>{{ $t('projects.visibility') }}</Label>
               <Select v-model="form.visibility">
@@ -198,7 +198,7 @@ async function deleteTag() {
           <Label>{{ $t('costCenters.projectDefault') }}</Label>
           <CostCenterSelect :model-value="form.costCenterId ?? null" :empty-label="$t('common.none')" @update:model-value="form.costCenterId = $event" />
         </div>
-        <div class="grid grid-cols-3 gap-3">
+        <div class="grid grid-cols-3 gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label for="project-budget">{{ $t('projects.budget') }} ({{ $t('projects.budgetHours') }})</Label>
             <DurationInput id="project-budget" v-model="budgetMinutes" />
@@ -217,7 +217,7 @@ async function deleteTag() {
             <Input id="project-warn" v-model.number="form.budgetWarnPct" type="number" min="1" max="100" />
           </div>
         </div>
-        <div class="grid grid-cols-2 items-end gap-3">
+        <div class="grid grid-cols-2 items-end gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label>{{ $t('projects.status') }}</Label>
             <Select v-model="form.status">

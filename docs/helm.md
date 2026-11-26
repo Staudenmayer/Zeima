@@ -30,6 +30,7 @@ helm install zeima deploy/helm/zeima -n zeima --create-namespace \
   --set keycloak.image.repository=registry.example.com/zeima/keycloak \
   --set ingress.className=nginx --set ingress.tlsSecretName=zeima-tls \
   --set smtp.host=smtp.example.com --set smtp.port=587 --set smtp.starttls=true \
+  --set keycloak.registrationAllowed=false \
   --set keycloak.verifyEmail=true
 ```
 

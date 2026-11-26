@@ -43,7 +43,7 @@ onBeforeUnmount(() => {
   clearInterval(refresh)
   unlisten?.()
 })
-const { isMobile } = useSidebar()
+const { isMobile, isTablet } = useSidebar()
 
 const email = computed(() => account.status.user?.email ?? account.status.user?.name ?? '')
 const name = computed(() => (account.status.signedIn ? (account.status.user?.name ?? email.value.split('@')[0] ?? '') : null))
@@ -87,7 +87,9 @@ async function signOut() {
         </DropdownMenuTrigger>
         <DropdownMenuContent
           class="w-(--reka-dropdown-menu-trigger-width) min-w-64 rounded-lg"
-          :side="isMobile ? 'bottom' : 'right'"
+          :class="isTablet ? 'z-60' : ''"
+          :collision-padding="8"
+          :side="isMobile || isTablet ? 'bottom' : 'right'"
           align="end"
           :side-offset="4"
         >
