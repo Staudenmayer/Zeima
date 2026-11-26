@@ -42,7 +42,7 @@ async function run(action: () => Promise<void>) {
     >
       <template v-if="timer.running">
         <ActivityLabel :activity="activity" class="max-w-40" />
-        <ProjectDot v-if="project" :project="project" class="hidden max-w-40 text-muted-foreground md:inline-flex" />
+        <ProjectDot v-if="project" :project="project" class="hidden max-w-40 text-muted-foreground roomy:inline-flex" />
         <span class="ml-1 font-mono tabular-nums">{{ formatClock(timer.elapsedMs) }}</span>
       </template>
       <template v-else-if="timer.paused">
