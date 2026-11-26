@@ -3,6 +3,11 @@
 @import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
+/* Window-width tiers: phone < 540, tablet 540-799, desktop >= 800. */
+@custom-variant phone (@media (width < 540px));
+@custom-variant tablet (@media (540px <= width < 800px));
+@custom-variant compact (@media (width < 800px));
+@custom-variant roomy (@media (width >= 540px));
 
 @theme inline {
   --font-sans: 'Roboto', ui-sans-serif, system-ui, sans-serif;

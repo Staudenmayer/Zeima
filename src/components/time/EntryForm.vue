@@ -91,7 +91,7 @@ async function save() {
   <form class="flex h-full flex-col gap-4 overflow-y-auto px-1 -mx-1" :class="lead ? 'pt-[4.375rem]' : ''" @submit.prevent="save">
         <!-- Start and end each have a date (entries may span several days), then activity and project,
              tags, cost center and billable, and the note. -->
-        <div class="grid grid-cols-4 gap-3">
+        <div class="grid grid-cols-4 gap-3 phone:grid-cols-2">
           <div class="grid gap-2">
             <Label for="entry-date">{{ $t('entry.startDate') }}</Label>
             <DateInput id="entry-date" v-model="date" required />
@@ -112,7 +112,7 @@ async function save() {
           </template>
           <div v-else class="col-span-2 flex items-end pb-2 text-sm text-muted-foreground">{{ $t('timesheet.running') }}</div>
         </div>
-        <div class="grid grid-cols-2 items-start gap-3">
+        <div class="grid grid-cols-2 items-start gap-3 phone:grid-cols-1">
           <div class="grid gap-2">
             <Label>{{ $t('entry.activity') }}</Label>
             <ActivitySelect v-model="activityId" :invalid="activityMissing" />
@@ -126,7 +126,7 @@ async function save() {
             <ProjectSelect v-model="projectId" :include-archived="entry !== null" />
           </div>
         </div>
-        <div class="grid grid-cols-4 items-end gap-3">
+        <div class="grid grid-cols-4 items-end gap-3 phone:grid-cols-2">
           <div class="col-span-2 grid gap-2">
             <Label>{{ $t('entry.tags') }} <span class="font-normal text-muted-foreground">{{ $t('common.optional') }}</span></Label>
             <TagInput v-model="tagIds" :project-id="projectId" />

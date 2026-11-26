@@ -312,7 +312,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
   <template v-else>
 
   <!-- Totals -->
-  <div class="mb-6 grid gap-4 sm:grid-cols-3">
+  <div class="mb-6 grid gap-4 roomy:grid-cols-3">
     <Card class="py-4">
       <CardHeader class="px-4">
         <CardDescription>{{ $t('reports.total') }}</CardDescription>
@@ -369,7 +369,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
       <thead class="text-left text-xs text-muted-foreground">
         <tr class="border-b">
           <SortHead :sort="summarySort" column="group" class="px-3 py-2">{{ $t(`reports.groups.${shownGroups[0]}`) }}</SortHead>
-          <th class="hidden w-1/4 px-3 py-2 sm:table-cell"><span class="sr-only">{{ $t('reports.share') }}</span></th>
+          <th class="hidden w-1/4 px-3 py-2 roomy:table-cell"><span class="sr-only">{{ $t('reports.share') }}</span></th>
           <SortHead :sort="summarySort" column="hours" class="w-24 px-3 py-2 text-right font-medium">{{ $t('reports.hours') }}</SortHead>
           <SortHead :sort="summarySort" column="billable" class="w-28 px-3 py-2 text-right font-medium">{{ $t('reports.billable') }}</SortHead>
           <SortHead :sort="summarySort" column="entries" class="w-20 px-3 py-2 text-right font-medium">{{ $t('reports.entries') }}</SortHead>
@@ -402,7 +402,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
                 </template>
               </div>
             </td>
-            <td class="hidden px-3 py-1.5 sm:table-cell">
+            <td class="hidden px-3 py-1.5 roomy:table-cell">
               <div class="h-1.5 overflow-hidden rounded-full bg-muted">
                 <div
                   class="h-full rounded-full bg-primary/70"
@@ -431,7 +431,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
                   </span>
                 </span>
               </td>
-              <td class="hidden px-3 py-1.5 sm:table-cell" />
+              <td class="hidden px-3 py-1.5 roomy:table-cell" />
               <td class="px-3 py-1.5 text-right tabular-nums">{{ hours(child.ms) }}</td>
               <td class="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{{ hours(child.billableMs) }}</td>
               <td class="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{{ child.entryCount }}</td>
@@ -442,7 +442,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
       <tfoot>
         <tr class="border-t bg-muted/40 font-medium">
           <td class="px-3 py-1.5">{{ $t('common.total') }}</td>
-          <td class="hidden sm:table-cell" />
+          <td class="hidden roomy:table-cell" />
           <td class="px-3 py-1.5 text-right tabular-nums">{{ hours(report.totalMs) }}</td>
           <td class="px-3 py-1.5 text-right tabular-nums">{{ hours(report.billableMs) }}</td>
           <td class="px-3 py-1.5 text-right tabular-nums">{{ report.entryCount }}</td>

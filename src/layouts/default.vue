@@ -2,15 +2,15 @@
   <SidebarProvider>
     <AppSidebar />
     <SidebarInset :class="route.meta.fill ? 'h-svh' : ''">
-      <header class="flex h-14 shrink-0 items-center gap-2 border-b px-4">
+      <header class="flex h-14 shrink-0 items-center gap-1.5 border-b px-2 roomy:gap-2 roomy:px-4">
         <SidebarTrigger class="-ml-1" />
         <Separator orientation="vertical" class="mr-2 data-[orientation=vertical]:h-4" />
-        <span class="truncate font-medium">{{ route.meta.titleKey ? $t(route.meta.titleKey) : '' }}</span>
-        <div class="ml-auto flex min-w-0 items-center gap-2">
+        <span class="truncate text-xl font-medium roomy:text-base">{{ route.meta.titleKey ? $t(route.meta.titleKey) : '' }}</span>
+        <div class="ml-auto flex min-w-0 items-center gap-1.5 roomy:gap-2">
           <TimerPill />
         </div>
       </header>
-      <main :class="route.meta.fill ? 'flex min-h-0 flex-1 flex-col overflow-y-auto p-6' : 'p-6'">
+      <main :class="route.meta.fill ? 'flex min-h-0 flex-1 flex-col overflow-y-auto p-3 roomy:p-4 min-[800px]:p-6' : 'p-3 roomy:p-4 min-[800px]:p-6'">
         <SectionTabs />
         <slot />
       </main>
