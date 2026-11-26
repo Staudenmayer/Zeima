@@ -7,12 +7,7 @@ and organization features use a separate API server.
 
 Status: alpha, version 1.0.0-alpha.6.
 
-## Video
-
-[![Watch the Zeima introduction film](docs/assets/zeima-poster.jpg)](docs/assets/zeima-film.mp4)
-
-Click the picture to open the [introduction film](docs/assets/zeima-film.mp4)
-(1:45, with sound).
+![Zeima dashboard, from the introduction film](docs/assets/zeima-poster.jpg)
 
 ## Features
 
