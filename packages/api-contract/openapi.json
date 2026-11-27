@@ -3155,7 +3155,7 @@
         "tags": [
           "organizations"
         ],
-        "description": "Every member may ask. Accounts that were deactivated are left out.",
+        "description": "Every member may ask and sees everybody's email address. Accounts that were deactivated are left out.",
         "parameters": [
           {
             "schema": {

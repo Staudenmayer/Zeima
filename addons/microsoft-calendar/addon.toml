@@ -1,0 +1,64 @@
+# Two-way sync with a Microsoft 365 or Outlook.com calendar through Microsoft Graph.
+# Whoever distributes Zeima registers the app with Microsoft; addons/build.sh puts
+# the client id from ZEIMA_MICROSOFT_CLIENT_ID in place of the zeros below.
+id = "dev.zeima.microsoft-calendar"
+name = "Microsoft 365 calendar"
+version = "1.0.0"
+author = "Zeima"
+description = "Shows your Outlook events in the timesheet, keeps your answers to meetings the same in Zeima and Outlook, and can write your Zeima meetings (with invitations) and approved absences to your Outlook calendar."
+min_app_version = "1.0.0"
+wasm = "microsoft_calendar.wasm"
+permissions = ["network", "meetings:read", "meetings:respond", "people:read", "absences:read", "notify"]
+allowed_hosts = ["graph.microsoft.com"]
+hooks = ["schedule.tick", "timeline.events", "meeting.changed", "meeting.responses", "absence.changed"]
+schedule_minutes = 5
+sync_on_focus = true
+
+[[oauth]]
+id = "microsoft"
+name = "Microsoft 365"
+auth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+client_id = "00000000-0000-0000-0000-000000000000"
+scopes = ["offline_access", "User.Read", "Calendars.ReadWrite"]
+auth_params = { prompt = "select_account" }
+redirect_host = "localhost"
+
+[[settings]]
+key = "show_events"
+label = "Show Outlook events in the timesheet"
+type = "boolean"
+default = "true"
+
+[[settings]]
+key = "hide_free"
+label = "Hide events marked as free"
+type = "boolean"
+default = "false"
+
+[[settings]]
+key = "sync_answers"
+label = "Keep meeting answers the same in Zeima and Outlook"
+type = "boolean"
+default = "true"
+description = "Answer a meeting in either one. Answering in Zeima sends your reply to the organizer through Outlook. A meeting you decline in Outlook usually leaves your calendar; Zeima then records it as declined and tells you."
+
+[[settings]]
+key = "push_meetings"
+label = "Write the Zeima meetings you organize to Outlook"
+type = "boolean"
+default = "false"
+description = "Microsoft sends invitations, changes and cancellations to the people asked, by email. Turning this on invites people to all your upcoming meetings."
+
+[[settings]]
+key = "out_of_office"
+label = "Enter approved absences as out of office"
+type = "boolean"
+default = "false"
+
+[[settings]]
+key = "out_of_office_title"
+label = "Title of out-of-office events"
+type = "text"
+default = "Out of office"
+description = "The kind of absence is not written to Outlook."

@@ -81,14 +81,27 @@ In quick switch, plain text searches activities, `@` picks a project and `#`
 picks a tag. For example, `dev @INT #review` followed by Enter starts
 Development on project INT with the tag review. See
 [SPEC section 5.1](docs/SPEC.md#51-tracking-timeular-style).
+| `Ctrl+Shift+T` | Show or hide the window |
+| `Ctrl+Shift+Space` | Open quick switch |
+| `Ctrl+Shift+P` | Pause or resume |
+
+In quick switch, plain text searches activities, `@` picks a project and `#`
+picks a tag. For example, `dev @INT #review` followed by Enter starts
+Development on project INT with the tag review. See
+[SPEC section 5.1](docs/SPEC.md#51-tracking-timeular-style).
 
 ## Development
 
 Requirements: Rust (stable), Bun, Node 24 for the server, and the
 [Tauri system dependencies](https://tauri.app/start/prerequisites/).
+Requirements: Rust (stable), Bun, Node 24 for the server, and the
+[Tauri system dependencies](https://tauri.app/start/prerequisites/).
 
 ```sh
 bun install
+bun run tauri dev                        # run the app
+cargo test --workspace --all-features    # Rust tests; also regenerates src/bindings.ts
+bun run test                             # frontend unit tests
 bun run tauri dev                        # run the app
 cargo test --workspace --all-features    # Rust tests; also regenerates src/bindings.ts
 bun run test                             # frontend unit tests
@@ -112,9 +125,35 @@ DEFAULT_PLAN=pro bun run --cwd server dev         # Pro plan for everyone, devel
 
 Connecting the app and signing in are described in
 [docs/setup-server.md](docs/setup-server.md).
+bun run --cwd server dev                 # API server
+bun run --cwd server test                # server tests
+```
+
+`src/bindings.ts` is generated from Rust; do not edit it.
+
+The server tests that run the core as WebAssembly need it built first with
+`bun run --cwd packages/core-wasm build`. This needs the
+`wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.100.
+
+### Local server stack
+
+```sh
+docker compose -f deploy/compose.dev.yml up -d    # Postgres, Keycloak, Mailpit
+DEFAULT_PLAN=pro bun run --cwd server dev         # Pro plan for everyone, development only
+```
+
+Connecting the app and signing in are described in
+[docs/setup-server.md](docs/setup-server.md).
 
 ### Dev container
 
+`.devcontainer/` sets up Rust, Node 24, Bun and the Tauri libraries, and starts
+Postgres, Keycloak (with the `zeima` realm) and Mailpit next to it. Open the
+folder in VS Code and choose "Reopen in Container". Inside,
+`cargo test --workspace --all-features`, `bun run test`,
+`bun run --cwd server test` and `bun run --cwd server dev` work as above. The
+desktop window (`tauri dev`) needs a display, so run that on the host; the
+container is for the Rust core, the frontend checks and the server.
 `.devcontainer/` sets up Rust, Node 24, Bun and the Tauri libraries, and starts
 Postgres, Keycloak (with the `zeima` realm) and Mailpit next to it. Open the
 folder in VS Code and choose "Reopen in Container". Inside,

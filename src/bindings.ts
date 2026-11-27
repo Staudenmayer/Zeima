@@ -178,6 +178,8 @@ export const commands = {
 	 *  IPC numbers are JS numbers).
 	 */
 	addonTimeline: (from: number | null, to: number | null) => typedError<AddonTimelineItem[], CmdError>(__TAURI_INVOKE("addon_timeline", { from, to })),
+	/**  What addons know about the participants' answers to one date of a meeting. */
+	addonMeetingResponses: (meetingId: string, occurrenceAt: number | null) => typedError<AddonMeetingResponse[], CmdError>(__TAURI_INVOKE("addon_meeting_responses", { meetingId, occurrenceAt })),
 	accountStatus: () => typedError<AccountStatus, CmdError>(__TAURI_INVOKE("account_status")),
 	/**
 	 *  Sets (or, with `None`, clears) the server. Checks that it is a Zeima
@@ -429,12 +431,28 @@ export type AddonManifest = {
 	hooks?: Hook[],
 	/**  Interval for `schedule.tick`, at least 1. */
 	schedule_minutes?: number | null,
+	/**
+	 *  Also run `schedule.tick` when the app's window gets the focus (at most
+	 *  once a minute).
+	 */
+	sync_on_focus?: boolean,
 	/**  Formats offered in the report export menu (`report.export`). */
 	export_formats?: ExportFormatDef[],
 	/**  Settings form, in display order. */
 	settings?: SettingField[],
 	/**  Accounts the user can connect (needs `network`). */
 	oauth?: OAuthProvider[],
+};
+
+/**  A participant's answer another system knows (`meeting.responses`). */
+export type AddonMeetingResponse = {
+	addonId: string,
+	addonName: string,
+	userId: string | null,
+	name: string | null,
+	email: string | null,
+	/**  `accepted`, `tentative`, `declined` or `none`. */
+	status: string,
 };
 
 /**  A package the user picked, before installing. */
@@ -838,7 +856,9 @@ export type Hook = "entry.started" | "entry.stopped" | "entry.created" | "entry.
 /**  Called every `schedule_minutes`. */
 "schedule.tick" | 
 /**  Items shown in the timesheet calendar, e.g. calendar events. */
-"timeline.events";
+"timeline.events" | 
+/**  Answers participants gave elsewhere, shown beside a meeting. */
+"meeting.responses";
 
 export type IdTotal = {
 	id: string,
@@ -1083,6 +1103,10 @@ export type Permission =
 "activities:read" | "tags:read" | "cost-centers:read" | 
 /**  Read the person's meetings and what they answered (organization workspaces). */
 "meetings:read" | 
+/**  Answer meetings in the person's name. */
+"meetings:respond" | 
+/**  Read names and email addresses of the people in the person's meetings. */
+"people:read" | 
 /**  Read the person's absences and their approval status. */
 "absences:read" | 
 /**  Read work days: target, worked time, balance, holidays. */

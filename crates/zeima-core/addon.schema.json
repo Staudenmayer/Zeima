@@ -96,6 +96,11 @@
         "$ref": "#/$defs/SettingField"
       }
     },
+    "sync_on_focus": {
+      "description": "Also run `schedule.tick` when the app's window gets the focus (at most\nonce a minute).",
+      "type": "boolean",
+      "default": false
+    },
     "version": {
       "description": "`MAJOR.MINOR.PATCH`.",
       "type": "string"
@@ -179,6 +184,11 @@
           "description": "Items shown in the timesheet calendar, e.g. calendar events.",
           "type": "string",
           "const": "timeline.events"
+        },
+        {
+          "description": "Answers participants gave elsewhere, shown beside a meeting.",
+          "type": "string",
+          "const": "meeting.responses"
         }
       ]
     },
@@ -276,6 +286,16 @@
           "description": "Read the person's meetings and what they answered (organization workspaces).",
           "type": "string",
           "const": "meetings:read"
+        },
+        {
+          "description": "Answer meetings in the person's name.",
+          "type": "string",
+          "const": "meetings:respond"
+        },
+        {
+          "description": "Read names and email addresses of the people in the person's meetings.",
+          "type": "string",
+          "const": "people:read"
         },
         {
           "description": "Read the person's absences and their approval status.",

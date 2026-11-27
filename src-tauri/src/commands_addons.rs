@@ -243,6 +243,10 @@ fn consent_text(
             (P::CostCentersRead, true) => "deine Kostenstellen lesen",
             (P::MeetingsRead, false) => "read your meetings and answers",
             (P::MeetingsRead, true) => "deine Besprechungen und Antworten lesen",
+            (P::MeetingsRespond, false) => "answer meetings in your name",
+            (P::MeetingsRespond, true) => "Besprechungen in deinem Namen beantworten",
+            (P::PeopleRead, false) => "read names and email addresses of the people in your meetings",
+            (P::PeopleRead, true) => "Namen und E-Mail-Adressen der Personen in deinen Besprechungen lesen",
             (P::AbsencesRead, false) => "read your absences",
             (P::AbsencesRead, true) => "deine Abwesenheiten lesen",
             (P::WorkRead, false) => "read your work days",
@@ -834,6 +838,49 @@ pub struct AddonTimelineItem {
     pub billable: bool,
     pub cost_center_id: Option<String>,
     pub note: String,
+}
+
+/// A participant's answer another system knows (`meeting.responses`).
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonMeetingResponse {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub user_id: Option<String>,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// `accepted`, `tentative`, `declined` or `none`.
+    pub status: String,
+}
+
+/// What addons know about the participants' answers to one date of a meeting.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_meeting_responses(
+    addons: State<'_, Addons>,
+    meeting_id: String,
+    occurrence_at: f64,
+) -> CmdResult<Vec<AddonMeetingResponse>> {
+    let request = sdk::MeetingResponsesRequest {
+        meeting_id,
+        occurrence_at: occurrence_at.round() as i64,
+    };
+    let clean =
+        |t: Option<String>| t.map(|t| zeima_core::addon::display_safe(&t).chars().take(120).collect());
+    Ok(addons
+        .meeting_responses(&request)
+        .await
+        .into_iter()
+        .filter(|(_, _, r)| matches!(r.status.as_str(), "accepted" | "tentative" | "declined" | "none"))
+        .map(|(addon_id, addon_name, r)| AddonMeetingResponse {
+            addon_id,
+            addon_name,
+            user_id: r.user_id,
+            name: clean(r.name),
+            email: clean(r.email),
+            status: r.status,
+        })
+        .collect())
 }
 
 /// Items of all addons overlapping `[from, to)` (unix ms; `f64` because

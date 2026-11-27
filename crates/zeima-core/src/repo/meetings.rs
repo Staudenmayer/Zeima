@@ -259,7 +259,8 @@ impl Core {
         }
     }
 
-    async fn get_meeting(&self, id: &str) -> Result<Meeting> {
+    /// One meeting of this workspace.
+    pub async fn get_meeting(&self, id: &str) -> Result<Meeting> {
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),

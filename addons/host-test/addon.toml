@@ -4,12 +4,12 @@ id = "dev.zeima.host-test"
 name = "Host test"
 version = "1.0.0"
 author = "Zeima"
-description = "Test fixture for secrets, OAuth tokens and timeline items."
+description = "Test fixture for secrets, OAuth tokens, timeline items and meetings."
 min_app_version = "0.1.0"
 wasm = "host_test.wasm"
-permissions = ["network"]
+permissions = ["network", "meetings:read", "meetings:respond", "people:read", "absences:read"]
 allowed_hosts = ["api.example.com"]
-hooks = ["schedule.tick", "timeline.events"]
+hooks = ["schedule.tick", "timeline.events", "quickswitch.suggest"]
 schedule_minutes = 5
 
 [[oauth]]

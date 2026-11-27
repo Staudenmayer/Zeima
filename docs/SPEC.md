@@ -367,13 +367,13 @@ Delivered as first-party **addons** (§5.12), not built into the app. The addon 
 - **Manifest** (`addon.toml`): `id, name, version, author, min_app_version, permissions[], hooks[], ui_contributions[]`
 - **Runtime**: WASM modules via **Extism**. The host exposes a capability-scoped API:
   - read: `entries`, `projects`, `activities`, `tags`, `cost-centers`, `meetings`, `absences`, `work` days (per permission)
-  - write: `create_entry`, `set_tags`, `notify`
+  - write: `create_entry`, `set_tags`, `respond_to_meeting` (the person's own answer), `notify`
   - `http_fetch` to declared domains only
   - `kv_store` (per addon)
-- **Hooks** (event bus): `entry.started`, `entry.stopped`, `entry.created/updated/deleted`, `day.closed`, `meeting.changed` (created, updated, cancelled, answered), `absence.changed` (created, updated, deleted, approved, rejected), `report.export` (custom export formats), `quickswitch.suggest`, `schedule.tick` (with the user's local date and time), `timeline.events`. Developer guide: `docs/addons.md`.
+- **Hooks** (event bus): `entry.started`, `entry.stopped`, `entry.created/updated/deleted`, `day.closed`, `meeting.changed` (created, updated, cancelled, answered), `absence.changed` (created, updated, deleted, approved, rejected), `report.export` (custom export formats), `quickswitch.suggest`, `schedule.tick` (with the user's local date and time), `timeline.events`, `meeting.responses` (answers participants gave elsewhere). Developer guide: `docs/addons.md`.
 - **UI contributions** (v2): settings panel (declarative JSON form schema), dashboard widget (declarative chart spec), report export format. No arbitrary HTML/JS in v1, for security.
 - **Distribution**: local install from file in v1. Later a signed registry, and orgs can allowlist addons.
-- First-party addons to prove the API: calendars (§5.7, the first ones), configurable CSV export format, and later a Microsoft 365 calendar addon with meeting sync and Jira issue linking (PLAN Phase 8).
+- First-party addons to prove the API: calendars (§5.7, the first ones), configurable CSV export format, a Microsoft 365 calendar addon with meeting sync (`docs/microsoft-365.md`) and later Jira issue linking (PLAN Phase 8).
 
 ### 5.13 Country Profiles (Jurisdictions)
 All country-specific behaviour is **data, not code**. Adding a country means adding one file plus fixture tests. No Rust or Vue changes are needed.

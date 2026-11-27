@@ -193,12 +193,21 @@ jobs:
             addons/recent-notes
             addons/ics-calendar
             addons/day-digest
+            addons/microsoft-calendar
       - name: Build example addons
+        env:
+          ZEIMA_MICROSOFT_CLIENT_ID: ${{ vars.ZEIMA_MICROSOFT_CLIENT_ID }}
         run: |
           bash addons/build.sh csv-export
           bash addons/build.sh recent-notes
           bash addons/build.sh ics-calendar
           bash addons/build.sh day-digest
+          # Without the app registration the package could not sign in, so it is left out.
+          if [ -n "$ZEIMA_MICROSOFT_CLIENT_ID" ]; then
+            bash addons/build.sh microsoft-calendar
+          else
+            echo "::warning::ZEIMA_MICROSOFT_CLIENT_ID (repository variable) is empty: the Microsoft 365 addon is not released."
+          fi
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

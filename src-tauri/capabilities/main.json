@@ -42,6 +42,7 @@
     "allow-addon-export-formats",
     "allow-addon-install",
     "allow-addon-list",
+    "allow-addon-meeting-responses",
     "allow-addon-oauth-cancel",
     "allow-addon-oauth-connect",
     "allow-addon-oauth-disconnect",

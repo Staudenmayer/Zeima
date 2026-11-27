@@ -11,6 +11,8 @@ export const PERMISSION_KEYS: Record<Permission, string> = {
   'tags:read': 'tagsRead',
   'cost-centers:read': 'costCentersRead',
   'meetings:read': 'meetingsRead',
+  'meetings:respond': 'meetingsRespond',
+  'people:read': 'peopleRead',
   'absences:read': 'absencesRead',
   'work:read': 'workRead',
   notify: 'notify',
@@ -31,4 +33,5 @@ export const HOOK_KEYS: Record<Hook, string> = {
   'quickswitch.suggest': 'quickswitchSuggest',
   'schedule.tick': 'scheduleTick',
   'timeline.events': 'timelineEvents',
+  'meeting.responses': 'meetingResponses',
 }

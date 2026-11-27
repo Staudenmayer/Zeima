@@ -30,6 +30,12 @@ pub enum Permission {
     /// Read the person's meetings and what they answered (organization workspaces).
     #[serde(rename = "meetings:read")]
     MeetingsRead,
+    /// Answer meetings in the person's name.
+    #[serde(rename = "meetings:respond")]
+    MeetingsRespond,
+    /// Read names and email addresses of the people in the person's meetings.
+    #[serde(rename = "people:read")]
+    PeopleRead,
     /// Read the person's absences and their approval status.
     #[serde(rename = "absences:read")]
     AbsencesRead,
@@ -79,6 +85,9 @@ pub enum Hook {
     /// Items shown in the timesheet calendar, e.g. calendar events.
     #[serde(rename = "timeline.events")]
     TimelineEvents,
+    /// Answers participants gave elsewhere, shown beside a meeting.
+    #[serde(rename = "meeting.responses")]
+    MeetingResponses,
 }
 
 impl Hook {
@@ -96,6 +105,7 @@ impl Hook {
             Self::QuickswitchSuggest => "quickswitch.suggest",
             Self::ScheduleTick => "schedule.tick",
             Self::TimelineEvents => "timeline.events",
+            Self::MeetingResponses => "meeting.responses",
         }
     }
 
@@ -103,7 +113,11 @@ impl Hook {
     pub fn is_event(self) -> bool {
         !matches!(
             self,
-            Self::ReportExport | Self::QuickswitchSuggest | Self::ScheduleTick | Self::TimelineEvents
+            Self::ReportExport
+                | Self::QuickswitchSuggest
+                | Self::ScheduleTick
+                | Self::TimelineEvents
+                | Self::MeetingResponses
         )
     }
 }
@@ -233,6 +247,10 @@ pub struct AddonManifest {
     /// Interval for `schedule.tick`, at least 1.
     #[serde(default)]
     pub schedule_minutes: Option<u32>,
+    /// Also run `schedule.tick` when the app's window gets the focus (at most
+    /// once a minute).
+    #[serde(default)]
+    pub sync_on_focus: bool,
     /// Formats offered in the report export menu (`report.export`).
     #[serde(default)]
     pub export_formats: Vec<ExportFormatDef>,
@@ -526,6 +544,20 @@ impl AddonManifest {
                 ))
             }
             (false, None) => {}
+        }
+        if self.sync_on_focus && !ticks {
+            return Err(Error::validation(
+                "sync_on_focus",
+                "only allowed with the schedule.tick hook",
+            ));
+        }
+        if self.hooks.contains(&Hook::MeetingResponses)
+            && !self.permissions.contains(&Permission::MeetingsRead)
+        {
+            return Err(Error::validation(
+                "hooks",
+                "meeting.responses needs the meetings:read permission",
+            ));
         }
         let mut provider_ids = std::collections::HashSet::new();
         for p in &self.oauth {

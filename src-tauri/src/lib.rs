@@ -155,6 +155,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands_addons::addon_oauth_cancel,
             commands_addons::addon_oauth_disconnect,
             commands_addons::addon_timeline,
+            commands_addons::addon_meeting_responses,
             account::account_status,
             account::account_set_server,
             account::account_sign_in,

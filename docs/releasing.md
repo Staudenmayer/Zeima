@@ -69,6 +69,11 @@ trust the public development key. A release build with no key cannot verify
 plans, so it behaves as Free. Set it as a repository variable and pass it to
 the build step (see `server/README.md`, "Plans and sync").
 
+## Microsoft 365 addon
+
+Set the repository variable `ZEIMA_MICROSOFT_CLIENT_ID` to the client id of the app registration
+([microsoft-365.md](microsoft-365.md)); without it the release has no Microsoft 365 addon.
+
 ## Addon publisher keys
 
 Addons signed with the vendor's key show "Signed by …" without a server vouching for them. Make a key pair with
