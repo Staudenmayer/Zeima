@@ -17,10 +17,10 @@ import { PRESENCE_STATES, type PresenceState } from '../../plugins/presence.ts'
 import { departmentsOf, effective, loadPolicies, orgWorkspaceId } from '../sync/policy.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership, forgetMemberships, forgetOrganizationMemberships, forgetRoles, loadRoles, roleOf } from './roles.ts'
-import { lockPushOrder } from '../../db/locks.ts'
+import { lockOrgWorkspaces } from '../../db/locks.ts'
 import { freeBusy } from '../../meetings/freebusy.ts'
 import { roomBookings } from '../../meetings/rooms.ts'
-import { audit, auditEntries, avatarsOf, createOrganization, deleteOrganization, memberOf, ownerCount, purgeMemberOrgData, pendingInvitations, requireSeat, seatUsage, sharingGroups, listMembers, withOwnerLock } from './service.ts'
+import { audit, auditEntries, avatarsOf, createOrganization, deleteOrganization, memberOf, ownerCount, pendingInvitations, requireSeat, seatUsage, sharingGroups, listMembers, withOwnerLock } from './service.ts'
 
 /** A role: a built-in one's name (`admin`) or the id of one the organization made. */
 const Role = Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9-]+$' })
@@ -102,13 +102,13 @@ const Seats = Type.Object({
 
 const OrgInfo = Type.Object({ id: Type.String(), name: Type.String(), role: Role, seats: Seats })
 
-export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = async (app, { rateDivisor = 1 } = {}) => {
+export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }> = async (app, { rateDivisor = () => 1 }) => {
   /** A device reports about once a minute and on each change; far more than that is somebody making the others' sockets busy. */
-  const presenceReports = new Quota(perReplica(90, rateDivisor))
+  const presenceReports = new Quota(() => perReplica(90, rateDivisor()))
   /** Free/busy and room lookups read a whole workspace's meetings: a person asks a few times a minute. */
-  const planningLookups = new Quota(perReplica(30, rateDivisor))
+  const planningLookups = new Quota(() => perReplica(30, rateDivisor()))
   /** Calls that make the API talk to Keycloak at length (a whole-organization check, a provider's metadata). */
-  const heavyAdminCalls = new Quota(perReplica(6, rateDivisor))
+  const heavyAdminCalls = new Quota(() => perReplica(6, rateDivisor()))
   const keycloak = (): KeycloakAdmin => {
     if (!app.keycloakAdmin) {
       throw new HttpProblem(503, 'org_admin_unavailable', 'organization management is not set up: the API has no Keycloak admin credentials')
@@ -279,9 +279,9 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
           }
           await kc.setRole(orgId, userId, role)
           await tx.update(schema.kcOrgMember).set({ role }).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
+          await audit(tx, { orgId, actorId: actor.user.id, action: 'member.role', target: userId, detail: { from: target.role, to: role } })
         })
         forgetMembership(userId)
-        await audit(db, { orgId, actorId: actor.user.id, action: 'member.role', target: userId, detail: { from: target.role, to: role } })
       }
 
       if (active !== undefined && active !== target.active) {
@@ -307,9 +307,9 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
           await tx.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, userId))
           // Switched on again: a sign-out that was still being retried is no longer wanted.
           if (active) await tx.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, userId))
+          await audit(tx, { orgId, actorId: actor.user.id, action: active ? 'member.reactivate' : 'member.deactivate', target: userId })
         })
         forgetAccount(userId)
-        await audit(db, { orgId, actorId: actor.user.id, action: active ? 'member.reactivate' : 'member.deactivate', target: userId })
       }
       return (await memberOf(db, orgId, userId))!
     },
@@ -320,7 +320,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
     {
       schema: {
         tags: ['organizations'],
-        summary: 'Removes a member from the organization (their account and personal workspace stay; they lose access and their local copy of the organization data is deleted; the organization keeps its records on the server, except the time entries and pauses of that person, which are deleted)',
+        summary: 'Removes a member from the organization (their account and personal workspace stay; they lose access and their app removes its local copy of the organization data, discarding changes it had not sent; the organization keeps its records on the server, including that person\'s time entries and pauses)',
         security: SECURITY,
         params: MemberParams,
         response: { 204: Type.Null(), ...problems(401, 403, 404, 409, 502, 503) },
@@ -349,13 +349,12 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         }
         await keycloak().removeMember(orgId, userId)
         // Pushes finish first or see the membership gone.
-        await lockPushOrder(tx)
+        await lockOrgWorkspaces(tx, orgId)
         await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
         await tx.execute(sql`delete from kc_group_member where user_id = ${userId} and group_id in (select id from kc_group where org_id = ${orgId})`)
-        await purgeMemberOrgData(tx, orgId, userId)
+        await audit(tx, { orgId, actorId: actor.user.id, action: userId === actor.user.id ? 'member.leave' : 'member.remove', target: userId })
       })
       forgetMembership(userId)
-      await audit(db, { orgId, actorId: actor.user.id, action: userId === actor.user.id ? 'member.leave' : 'member.remove', target: userId })
       return reply.code(204).send(null)
     },
   )
@@ -396,7 +395,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
           groupIds: Type.Optional(Type.Array(Type.String({ format: 'uuid' }), { maxItems: 50, description: 'Departments to put the person into when they join' })),
           jobId: Type.Optional(Nullable(Type.String({ format: 'uuid' }))),
         }),
-        response: { 201: Invitation, ...problems(400, 401, 403, 409, 502, 503) },
+        response: { 201: Invitation, ...problems(400, 401, 403, 404, 409, 502, 503) },
       },
     },
     async (request, reply) => {
@@ -607,9 +606,9 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         if (again) throw new HttpProblem(409, 'already_exists', 'a department with this name already exists here')
         const created = await kc.createGroup(orgId, path.split('/'))
         await tx.insert(schema.kcGroup).values({ id: created, orgId, path: `${prefix(orgId)}${path}` })
+        await audit(tx, { orgId, actorId: actor.user.id, action: 'group.create', target: path })
         return created
       })
-      await audit(db, { orgId, actorId: actor.user.id, action: 'group.create', target: path })
       return reply.code(201).send({ id, name, path, parentId: request.body.parentId ?? null, memberIds: [] })
     },
   )
@@ -666,9 +665,9 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
           .update(schema.kcGroup)
           .set({ path: sql`${`${prefix(orgId)}${newPath}`} || substr(${schema.kcGroup.path}, ${group.path.length + 1})` })
           .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${like})`))
+        await audit(tx, { orgId, actorId: actor.user.id, action: 'group.rename', target: newPath, detail: { from: oldPath } })
       })
       forgetOrganizationMemberships(orgId)
-      await audit(db, { orgId, actorId: actor.user.id, action: 'group.rename', target: newPath, detail: { from: oldPath } })
       return (await loadGroups(orgId)).find((g) => g.id === groupId)!
     },
   )
@@ -698,9 +697,9 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         await tx
           .delete(schema.kcGroup)
           .where(and(eq(schema.kcGroup.orgId, orgId), sql`(${schema.kcGroup.path} = ${group.path} or ${schema.kcGroup.path} like ${`${group.path.replace(/[\\%_]/g, '\\$&')}/%`})`))
+        await audit(tx, { orgId, actorId: actor.user.id, action: 'group.delete', target: group.path.slice(prefix(orgId).length) })
       })
       forgetOrganizationMemberships(orgId)
-      await audit(db, { orgId, actorId: actor.user.id, action: 'group.delete', target: group.path.slice(prefix(orgId).length) })
       return reply.code(204).send(null)
     },
   )
@@ -746,15 +745,15 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
             await kc.removeFromGroup(userId, groupId)
             await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, groupId), eq(schema.kcGroupMember.userId, userId)))
           }
+          await audit(tx, {
+            orgId,
+            actorId: actor.user.id,
+            action: method === 'PUT' ? 'group.add' : 'group.remove',
+            target: userId,
+            detail: { group: group.path.slice(prefix(orgId).length) },
+          })
         })
         forgetMembership(userId)
-        await audit(db, {
-          orgId,
-          actorId: actor.user.id,
-          action: method === 'PUT' ? 'group.add' : 'group.remove',
-          target: userId,
-          detail: { group: group.path.slice(prefix(orgId).length) },
-        })
         return reply.code(204).send(null)
       },
     })
@@ -1078,7 +1077,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         security: SECURITY,
         params: OrgParams,
         body: RoleBody,
-        response: { 201: RoleOut, ...problems(400, 401, 403, 409, 502, 503) },
+        response: { 201: RoleOut, ...problems(400, 401, 403, 404, 409, 502, 503) },
       },
     },
     async (request, reply) => {
@@ -1092,10 +1091,14 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         throw new HttpProblem(409, 'conflict', 'a role with this name exists')
       }
       const id = randomUUID()
-      await keycloak().createRole(orgId, id)
-      await db.insert(schema.orgRole).values({ id, orgId, key: null, name, description: request.body.description?.trim() ?? '', permissions })
+      const kc = keycloak()
+      // Under the organization lock, which a deletion of the organization holds too.
+      await withOwnerLock(db, orgId, async (tx) => {
+        await kc.createRole(orgId, id)
+        await tx.insert(schema.orgRole).values({ id, orgId, key: null, name, description: request.body.description?.trim() ?? '', permissions })
+        await audit(tx, { orgId, actorId: actor.user.id, action: 'role.create', target: name })
+      })
       forgetRoles(orgId)
-      await audit(db, { orgId, actorId: actor.user.id, action: 'role.create', target: name })
       return reply.code(201).send((await rolesOut(orgId, actor)).find((r) => r.key === id)!)
     },
   )
@@ -1132,16 +1135,18 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
         throw new HttpProblem(409, 'conflict', 'a role with this name exists')
       }
       const description = request.body.description?.trim() ?? role.description
-      if (role.builtin) {
-        await db
-          .insert(schema.orgRole)
-          .values({ id: randomUUID(), orgId, key: roleKey, name, description, permissions })
-          .onConflictDoUpdate({ target: [schema.orgRole.orgId, schema.orgRole.key], targetWhere: sql`${schema.orgRole.key} IS NOT NULL`, set: { description, permissions } })
-      } else {
-        await db.update(schema.orgRole).set({ name, description, permissions }).where(and(eq(schema.orgRole.id, roleKey), eq(schema.orgRole.orgId, orgId)))
-      }
+      await withOwnerLock(db, orgId, async (tx) => {
+        if (role.builtin) {
+          await tx
+            .insert(schema.orgRole)
+            .values({ id: randomUUID(), orgId, key: roleKey, name, description, permissions })
+            .onConflictDoUpdate({ target: [schema.orgRole.orgId, schema.orgRole.key], targetWhere: sql`${schema.orgRole.key} IS NOT NULL`, set: { description, permissions } })
+        } else {
+          await tx.update(schema.orgRole).set({ name, description, permissions }).where(and(eq(schema.orgRole.id, roleKey), eq(schema.orgRole.orgId, orgId)))
+        }
+        await audit(tx, { orgId, actorId: actor.user.id, action: 'role.update', target: name })
+      })
       forgetRoles(orgId)
-      await audit(db, { orgId, actorId: actor.user.id, action: 'role.update', target: name })
       return (await rolesOut(orgId, actor)).find((r) => r.key === roleKey)!
     },
   )
@@ -1187,6 +1192,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
           held = holders.map((h) => h.userId)
           for (const h of holders) await kc.setRole(orgId, h.userId, 'member')
           await kc.deleteRole(orgId, roleKey)
+          await audit(tx, { orgId, actorId: actor.user.id, action: 'role.delete', target: role.name })
         })
       } catch (err) {
         if (err instanceof HttpProblem) throw err
@@ -1195,7 +1201,6 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: number }> = as
       }
       forgetRoles(orgId)
       forgetMemberships(orgId, held)
-      await audit(db, { orgId, actorId: actor.user.id, action: 'role.delete', target: role.name })
       return reply.code(204).send(null)
     },
   )

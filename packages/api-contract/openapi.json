@@ -1239,7 +1239,7 @@
         }
       },
       "delete": {
-        "summary": "Removes a member from the organization (their account and personal workspace stay; they lose access and their local copy of the organization data is deleted; the organization keeps its records on the server, except the time entries and pauses of that person, which are deleted)",
+        "summary": "Removes a member from the organization (their account and personal workspace stay; they lose access and their app removes its local copy of the organization data, discarding changes it had not sent; the organization keeps its records on the server, including that person's time entries and pauses)",
         "tags": [
           "organizations"
         ],
@@ -1591,6 +1591,16 @@
             }
           },
           "403": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "Problem details (RFC 9457)",
             "content": {
               "application/problem+json": {
@@ -3730,6 +3740,16 @@
             }
           },
           "403": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "Problem details (RFC 9457)",
             "content": {
               "application/problem+json": {
@@ -6922,7 +6942,7 @@
         "tags": [
           "sync"
         ],
-        "description": "Returns the merged state of rows changed after `cursor`, oldest first, across all workspaces the caller can see. Merge each field into the local row with the same rule as push. Pass the returned `cursor` next time; `more` says to ask again.",
+        "description": "Returns the merged state of rows changed after `cursor`, oldest first, across all workspaces the caller can see. Merge each field into the local row with the same rule as push. Pass the returned `cursor` next time; `more` says to ask again. Pass the returned `epoch` too (an empty one on first use). It changes whenever what the caller may see has changed, and rows older than the cursor may have become visible or invisible: the answer is then empty with `resync: true`, and the caller pulls everything again from cursor 0 with the new epoch. During the pass the caller may leave `epoch` out (pages then keep coming) and compare the answers' `epoch` itself. After the last page of a pass in which every answer had the same epoch, rows of organization workspaces it did not deliver are no longer visible. Without `epoch` no answer says `resync`.",
         "parameters": [
           {
             "schema": {
@@ -6944,6 +6964,16 @@
             "in": "query",
             "name": "limit",
             "required": true
+          },
+          {
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "in": "query",
+            "name": "epoch",
+            "required": false,
+            "description": "The `epoch` of the last answer; empty if there is none yet"
           }
         ],
         "security": [
@@ -6961,7 +6991,8 @@
                   "required": [
                     "rows",
                     "cursor",
-                    "more"
+                    "more",
+                    "epoch"
                   ],
                   "properties": {
                     "rows": {
@@ -7021,6 +7052,14 @@
                     },
                     "more": {
                       "type": "boolean"
+                    },
+                    "epoch": {
+                      "type": "string",
+                      "description": "Opaque; send it with the next pull"
+                    },
+                    "resync": {
+                      "type": "boolean",
+                      "description": "The sent `epoch` is out of date: start again at cursor 0 with this one"
                     }
                   }
                 }

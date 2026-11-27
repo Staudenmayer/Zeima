@@ -314,7 +314,7 @@ impl Pending {
         }
         let rows = sqlx::query(
             "SELECT seq, payload FROM change_log \
-             WHERE pushed_at IS NULL AND table_name = ? AND row_id = ? AND op = 'upsert'",
+             WHERE pushed_at IS NULL AND held_for IS NULL AND table_name = ? AND row_id = ? AND op = 'upsert'",
         )
         .bind(&self.table)
         .bind(&self.row_id)
@@ -455,7 +455,16 @@ impl Core {
             }
 
             let known = load_state(&mut tx, &row.table, &row.row_id).await?;
-            let merged = merge_state(&known, &remote);
+            let mut merged = merge_state(&known, &remote);
+            // The same write with another value: what the account is shown of a row can change (a manager's view
+            // with the note or more left out, and back). The server's current view counts.
+            for (name, theirs) in &remote.fields {
+                if let Some(mine) = merged.fields.get_mut(name) {
+                    if mine.h == theirs.h {
+                        mine.v.clone_from(&theirs.v);
+                    }
+                }
+            }
             if merged == known && !force {
                 continue;
             }
@@ -463,7 +472,7 @@ impl Core {
             let fresh: BTreeSet<String> = merged
                 .fields
                 .iter()
-                .filter(|(name, f)| force || known.fields.get(*name).is_none_or(|k| k.h != f.h))
+                .filter(|(name, f)| force || known.fields.get(*name) != Some(*f))
                 .map(|(name, _)| name.clone())
                 .collect();
             let deleted_changed = force || merged.deleted != known.deleted;
@@ -501,6 +510,12 @@ impl Core {
                 Ok(written) => {
                     savepoint.commit().await?;
                     remember(&mut tx, &row.table, &local_id, &row.row_id).await?;
+                    // Delivered again: what is done to it here counts again.
+                    sqlx::query("DELETE FROM sync_pruned WHERE table_name = ? AND row_id = ?")
+                        .bind(&row.table)
+                        .bind(&local_id)
+                        .execute(&mut *tx)
+                        .await?;
                     pending.follow(&mut tx, &written.values).await?;
                     sqlx::query("DELETE FROM sync_conflict WHERE table_name = ? AND row_id = ?")
                         .bind(&row.table)
@@ -1003,7 +1018,8 @@ impl Core {
     /// bookkeeping, so the next pull rebuilds it from the server. For a
     /// device that joins an account that already has data and should take
     /// the server's version rather than merge two histories. The workspace
-    /// and user records stay.
+    /// and user records stay, and so do changes held for another account
+    /// (with what is needed to send them once it is back).
     pub async fn sync_wipe_local(&self) -> Result<()> {
         let mut conn = self.pool().acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
@@ -1019,40 +1035,38 @@ impl Core {
                 sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("DELETE FROM change_log WHERE table_name = ?")
+                sqlx::query(
+                    "DELETE FROM change_log WHERE table_name = ? AND (held_for IS NULL OR pushed_at IS NOT NULL)",
+                )
                     .bind(table)
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("DELETE FROM sync_state").execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM sync_alias").execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM sync_conflict").execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM daily_summary").execute(&mut *tx).await?;
             sqlx::query(
-                "INSERT INTO local_meta (key, value) VALUES ('sync_cursor', '0') \
-                 ON CONFLICT (key) DO UPDATE SET value = '0'",
+                "DELETE FROM sync_state WHERE NOT EXISTS (SELECT 1 FROM change_log c \
+                 LEFT JOIN sync_alias a ON a.table_name = c.table_name AND a.local_id = c.row_id \
+                 WHERE c.pushed_at IS NULL AND c.table_name = sync_state.table_name \
+                 AND coalesce(a.canonical_id, c.row_id) = sync_state.row_id)",
             )
             .execute(&mut *tx)
             .await?;
+            sqlx::query(
+                "DELETE FROM sync_alias WHERE NOT EXISTS (SELECT 1 FROM change_log c \
+                 WHERE c.pushed_at IS NULL AND c.table_name = sync_alias.table_name \
+                 AND c.row_id = sync_alias.local_id)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM sync_pruned").execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM sync_conflict").execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM daily_summary").execute(&mut *tx).await?;
+            super::sync_feed::reset_feed(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, crate::Error>(())
         }
         .await;
         let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await;
         result
-    }
-
-    /// Position in the server's change feed.
-    pub async fn sync_cursor(&self) -> Result<i64> {
-        Ok(self
-            .get_meta("sync_cursor")
-            .await?
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0))
-    }
-
-    pub async fn set_sync_cursor(&self, cursor: i64) -> Result<()> {
-        self.set_meta("sync_cursor", &cursor.to_string()).await
     }
 }
 

@@ -17,7 +17,7 @@ describe.skipIf(!(await reachable()))('a member who joins while the organization
     await db?.drop()
   })
 
-  it('is left alone (not removed or purged); a real leaver in the same run still is', async () => {
+  it('is left alone (not removed); a real leaver in the same run still is, and their times stay', async () => {
     const org = id(900)
     const [owner, stay, leaver, joiner, newcomer] = [id(1), id(2), id(3), id(4), id(5)]
     const u = (userId: string, n: number) => ({ id: userId, email: `${n}@race.example`, name: `u${n}`, enabled: true })
@@ -43,6 +43,6 @@ describe.skipIf(!(await reachable()))('a member who joins while the organization
     const members = (await db.db.select().from(schema.kcOrgMember).where(eq(schema.kcOrgMember.orgId, org))).map((m) => m.userId).sort()
     expect(members).toEqual([owner, stay, joiner].sort())
     const sync = (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).map((r) => (r.fields as { userId: { v: string } }).userId.v)
-    expect(sync).toEqual([joiner])
+    expect(sync.sort()).toEqual([leaver, joiner].sort())
   })
 })

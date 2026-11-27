@@ -8,10 +8,10 @@ import type { Db } from '../../db/index.ts'
 import { schema } from '../../db/index.ts'
 import type { KeycloakAdmin } from '../../keycloak/admin.ts'
 import { ORG_ROLES, type RoleKey } from '../../plugins/permissions.ts'
-import { isLockTimeout, lockPushOrder } from '../../db/locks.ts'
+import { isLockTimeout, lockOrgWorkspaces } from '../../db/locks.ts'
 import { forgetAccounts } from '../../plugins/identity.ts'
 import { forgetMemberships } from './roles.ts'
-import { OwnerLockBusy, purgeMemberOrgData, withOwnerLock } from './service.ts'
+import { OrganizationGone, OwnerLockBusy, withOwnerLock } from './service.ts'
 
 export interface ReconcileResult {
   members: number
@@ -27,7 +27,7 @@ export interface ReconcileResult {
 export interface ReconcileOptions {
   /** The seats the organization has; null is unlimited. Without it nobody is turned away. */
   seatLimit?: (orgId: string) => Promise<number | null>
-  /** Longest wait for the organization lock and the push lock; past it the run ends with `ReconcileBusy` (nothing was changed). Without it: the request-path limit of `withOwnerLock`. */
+  /** Longest wait for each of the organization and workspace locks; past it the run ends with `ReconcileBusy` (nothing was changed). Without it: the request-path limit of `withOwnerLock`. */
   lockTimeoutMs?: number
   /** Asks for another check of this organization after `delayMs` (a failed sign-out is retried that way). */
   requeue?: (delayMs: number) => void
@@ -39,7 +39,7 @@ export interface ReconcileOptions {
   log?: (msg: string, err?: unknown) => void
 }
 
-/** The organization (or the push lock) was busy for longer than `lockTimeoutMs`: nothing was changed, the check should be tried again soon. */
+/** The organization (or its workspace) was busy for longer than `lockTimeoutMs`: nothing was changed, the check should be tried again soon. */
 export class ReconcileBusy extends Error {
   constructor() {
     super('the organization is busy')
@@ -81,16 +81,15 @@ export async function reconcileRun(db: Db, kc: KeycloakAdmin, orgId: string, opt
   try {
     return await reconcileOnce(db, kc, orgId, opts)
   } catch (err) {
+    // Not there (looked at under the organization lock): deleted, or Keycloak announced a new organization before the
+    // API stored it (it is still being created). There is nothing to compare; the creation fills the copy itself.
+    if (err instanceof OrganizationGone) return { members: 0, addedMembers: 0, removedMembers: 0, groups: 0, rejectedMembers: 0, signedOut: 0 }
     if (err instanceof OwnerLockBusy || isLockTimeout(err)) throw new ReconcileBusy()
     throw err
   }
 }
 
 async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: ReconcileOptions): Promise<ReconcileResult> {
-  // Keycloak announces a new organization before the API has stored it (it is still being created):
-  // there is nothing to compare yet, and the creation fills the copy itself.
-  const [known] = await db.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, orgId))
-  if (!known) return { members: 0, addedMembers: 0, removedMembers: 0, groups: 0, rejectedMembers: 0, signedOut: 0 }
   // Asked before the lock is taken: nothing inside it may need a second connection from the pool.
   const limit = opts.seatLimit ? await opts.seatLimit(orgId) : null
   // Keycloak is read and the mirror written under the organization lock that the routes changing members and roles
@@ -126,7 +125,11 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     const leaving = gone
     await tx.transaction(async (tx) => {
       // Pushes finish first or see the memberships gone (only taken when somebody leaves).
-      if (gone.length > 0) await lockPushOrder(tx, { timeoutMs: lockTimeoutMs })
+      if (gone.length > 0) await lockOrgWorkspaces(tx, orgId, { timeoutMs: lockTimeoutMs })
+      // Written after that lock: an audit row locks the organization's row, which a deletion holding the lock wants.
+      for (const userId of rejected) {
+        await tx.insert(schema.auditLog).values({ orgId, actorId: null, action: 'member.rejected', target: userId, detail: { reason: 'seat_limit', limit }, at: Date.now() })
+      }
       for (const { user, role } of rows) {
         const seenVersion = stored.get(user.id) ?? null
         const [written] = await tx
@@ -151,12 +154,12 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           .values({ orgId, userId: user.id, role })
           .onConflictDoUpdate({ target: [schema.kcOrgMember.orgId, schema.kcOrgMember.userId], set: { role } })
       }
-      // Only the leavers of the snapshot (which the push lock above was taken for) are removed, purged and announced.
+      // Only the leavers of the snapshot (which the workspace lock above was taken for) are removed and announced; their
+      // times stay on the server.
       // Someone who joined after the Keycloak read cannot be in the snapshot of this check: the writers that add members
       // (invitations, SCIM create, role and department changes) take the owner lock, so they come before or after this
       // whole run. The few writes that remain outside the lock are listed in the README; none of them adds or removes members.
       if (gone.length > 0) await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), inArray(schema.kcOrgMember.userId, gone)))
-      for (const userId of leaving) await purgeMemberOrgData(tx, orgId, userId)
 
       // Departments: the same ids and paths as Keycloak, with their members.
       const groupIds = departments.map((d) => d.id)
@@ -166,9 +169,10 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           .insert(schema.kcGroup)
           .values({ id: d.id, orgId, path: d.path })
           .onConflictDoUpdate({ target: schema.kcGroup.id, set: { path: d.path } })
-        await tx.delete(schema.kcGroupMember).where(eq(schema.kcGroupMember.groupId, d.id))
+        // Only what differs is written: every written row makes devices pull everything again (`sync_epoch`).
         const members = d.memberIds.filter((m) => idSet.has(m))
-        if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId })))
+        await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, d.id), members.length ? notInArray(schema.kcGroupMember.userId, members) : undefined))
+        if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId }))).onConflictDoNothing()
       }
     })
     return { users, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList }
@@ -374,7 +378,6 @@ async function turnAwayBeyondSeats(
     try {
       await kc.removeMember(orgId, u.id)
       out.add(u.id)
-      await db.insert(schema.auditLog).values({ orgId, actorId: null, action: 'member.rejected', target: u.id, detail: { reason: 'seat_limit', limit }, at: Date.now() })
     } catch {
       // Keycloak is busy: the person stays for now and the next check tries again.
       if (opts.stats) opts.stats.removeFailures++

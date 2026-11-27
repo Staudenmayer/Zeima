@@ -79,7 +79,7 @@ describe.skipIf(!(await reachable()))('membership is taken from the database, no
     expect((await invitations()).statusCode).toBe(403)
   })
 
-  it('does not let a removed member push rows that stay behind, even while their access is cached', async () => {
+  it('does not let a removed member push, even while their access is cached; what they pushed before stays', async () => {
     const { forgetMembership } = await import('../src/modules/orgs/roles.ts')
     await member(OWNER, 'owner')
     await member(LEAVER, 'member')
@@ -98,8 +98,8 @@ describe.skipIf(!(await reachable()))('membership is taken from the database, no
     const late = await push(LEAVER, 'member', [entry(id(23), LEAVER)])
     expect(late.statusCode).toBe(403)
     const rows = await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))
-    // Nothing of the removed member's pushes after the removal (or of those before it) is left.
-    expect(rows.filter((r) => [id(20), id(21), id(23)].includes(r.rowId))).toEqual([])
+    // Nothing pushed after a removal is there; the times from before are kept for auditing.
+    expect(rows.map((r) => r.rowId).filter((r) => [id(20), id(21), id(22), id(23)].includes(r)).sort()).toEqual([id(20), id(22)])
   })
 
   it('sees department changes and the end of a deleted department or organization at once, not after the cache expires', async () => {

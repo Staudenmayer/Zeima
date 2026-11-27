@@ -68,10 +68,15 @@ const MIGRATION_LOCK = 7_240_001
  */
 export async function migrateDb(db: Db) {
   await db.transaction(async (tx) => {
+    // This transaction only holds the lock and is idle for as long as the migrations take.
+    await tx.execute(sql`set local idle_in_transaction_session_timeout = 0`)
     await tx.execute(sql`select pg_advisory_xact_lock(${MIGRATION_LOCK})`)
     await migrate(db, { migrationsFolder: MIGRATIONS })
   })
 }
+
+/** How long a request's transaction may sit idle before PostgreSQL ends it. */
+export const REQUEST_IDLE_TIMEOUT = '60s'
 
 export interface Caller {
   userId: string
@@ -87,8 +92,11 @@ export function withUser<T>(db: Db, caller: Caller, fn: (tx: Db) => Promise<T>):
   const tenant = tenantPools.get(db as object)
   return (tenant ?? db).transaction(async (tx) => {
     // set_config(..., true) is local to the transaction, like SET LOCAL.
+    // A request's transaction holds locks others wait for (a push, the workspace): left idle, the server ends it.
+    // Set here, per transaction, so it holds with any server and pooler, and for nothing but the API's requests.
     await tx.execute(sql`select set_config('app.user_id', ${caller.userId}, true),
-                                set_config('app.org_ids', ${caller.orgIds.join(',')}, true)`)
+                                set_config('app.org_ids', ${caller.orgIds.join(',')}, true),
+                                set_config('idle_in_transaction_session_timeout', ${REQUEST_IDLE_TIMEOUT}, true)`)
     // On the restricted pool the connection already is `zeima_app`; otherwise step down from the owner.
     if (!tenant) await tx.execute(sql`set local role zeima_app`)
     return fn(tx as unknown as Db)

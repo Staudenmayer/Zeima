@@ -12,7 +12,7 @@ use sqlx::Row;
 
 use super::sync_groups::group_payload;
 use super::sync_ids::{canonical_for, canonical_of_local, reference_out, remember, REFERENCES};
-use crate::sync::{merge, Actor, Change, Op, Outcome, RowState};
+use crate::sync::{merge, Actor, Change, Op, Outcome, Reason, RowState};
 use crate::{Core, Result};
 
 /// Tables the server accepts (`server/src/modules/sync/routes.ts`). Changes
@@ -65,6 +65,8 @@ pub struct Outbox {
     pub changes: Vec<Change>,
     /// Log rows covered by the batch (including ones that needed no change).
     seqs: Vec<i64>,
+    /// The log row each of `changes` came from.
+    sources: Vec<i64>,
 }
 
 impl Outbox {
@@ -91,6 +93,48 @@ async fn load_state(
     text.as_deref().map(parse_state).transpose()
 }
 
+/// The held changes of one local row, oldest first, as `(op, hlc, payload as it would be sent)`.
+async fn held_changes(
+    conn: &mut sqlx::SqliteConnection,
+    table: &str,
+    local_id: &str,
+) -> Result<Vec<(String, String, Value)>> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT op, hlc, payload FROM change_log \
+         WHERE pushed_at IS NULL AND held_for IS NOT NULL AND table_name = ? AND row_id = ? ORDER BY seq",
+    )
+    .bind(table)
+    .bind(local_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (op, hlc, text) in rows {
+        let mut payload: Value = match text {
+            Some(text) if op != "delete" => serde_json::from_str(&text)?,
+            _ => Value::Null,
+        };
+        wire_payload(conn, table, &mut payload).await?;
+        out.push((op, hlc, payload));
+    }
+    Ok(out)
+}
+
+/// A logged payload as the server knows it: references by canonical id, grouped fields together.
+async fn wire_payload(conn: &mut sqlx::SqliteConnection, table: &str, payload: &mut Value) -> Result<()> {
+    for (owner, field, target) in REFERENCES {
+        if *owner != table {
+            continue;
+        }
+        if let Some(Value::String(local)) = payload.get(*field).cloned() {
+            let canonical = reference_out(conn, target, &local).await?;
+            payload[*field] = Value::String(canonical);
+        }
+    }
+    // Fields that must change together travel as one (sync_groups.rs).
+    group_payload(table, payload);
+    Ok(())
+}
+
 /// The fields of `payload` that differ from what the server has.
 /// Whether a field names this device's own workspace or user (see
 /// `LOCAL_FIELDS`). In a shared workspace the user is the account and is sent.
@@ -114,16 +158,49 @@ fn changed_fields(payload: &Value, state: Option<&RowState>, shared: bool) -> BT
         .collect()
 }
 
+/// How long a change the server asked to send later waits.
+const RETRY_LATER_MS: i64 = 10 * 60_000;
+
+/// Which log rows (`c`) may be sent now (one parameter: the time): not held for another account, not waiting (nor an
+/// earlier change of the row), and not a change to a row that only exists because of such a held one (the server has never had it; sending the later change alone would make half a row).
+macro_rules! sendable_sql {
+    () => {
+        "c.pushed_at IS NULL AND c.held_for IS NULL AND NOT EXISTS (SELECT 1 FROM change_log d \
+         WHERE d.pushed_at IS NULL AND d.retry_at > ? AND d.table_name = c.table_name AND d.row_id = c.row_id) \
+         AND NOT (EXISTS (SELECT 1 FROM change_log h \
+         WHERE h.pushed_at IS NULL AND h.held_for IS NOT NULL AND h.table_name = c.table_name AND h.row_id = c.row_id) \
+         AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = c.table_name AND s.row_id = coalesce( \
+         (SELECT a.canonical_id FROM sync_alias a WHERE a.table_name = c.table_name AND a.local_id = c.row_id), c.row_id)))"
+    };
+}
+
+/// Changes of one workspace that have not been sent and are the current account's (held ones are never discarded).
+pub(crate) async fn unsent_changes(conn: &mut sqlx::SqliteConnection, workspace_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM change_log WHERE pushed_at IS NULL AND held_for IS NULL AND workspace_id IS ? \
+         AND table_name IN (",
+        synced_tables_sql!(),
+        ")"
+    ))
+    .bind(workspace_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 impl Core {
     /// The next batch of unpushed changes, oldest first. Call
     /// [`Core::sync_mark_pushed`] with the server's answers.
     pub async fn sync_outbox(&self, limit: i64) -> Result<Outbox> {
         let rows = sqlx::query(concat!(
-            "SELECT seq, table_name, row_id, op, hlc, payload FROM change_log \
-             WHERE pushed_at IS NULL AND workspace_id IS ? AND table_name IN (",
+            "SELECT seq, table_name, row_id, op, hlc, payload, EXISTS (SELECT 1 FROM sync_pruned p \
+             WHERE p.table_name = c.table_name AND p.row_id = c.row_id) AS pruned \
+             FROM change_log c WHERE ",
+            sendable_sql!(),
+            " AND workspace_id IS ? AND table_name IN (",
             synced_tables_sql!(),
             ") ORDER BY seq LIMIT ?"
         ))
+        .bind(self.now_ms())
         .bind(&self.ctx().workspace_id)
         .bind(limit)
         .fetch_all(self.pool())
@@ -141,6 +218,11 @@ impl Core {
             let hlc: String = row.get("hlc");
             let payload: Option<String> = row.get("payload");
             outbox.seqs.push(seq);
+            // A row the account may no longer see: nothing done to it here goes out.
+            if row.get::<bool, _>("pruned") {
+                continue;
+            }
+            let local_id = row_id.clone();
 
             // The server knows rows that every device creates for itself by a
             // canonical id (sync_ids.rs); other rows by their own.
@@ -157,22 +239,23 @@ impl Core {
                 remember(&mut conn, &table, &row_id, &canonical).await?;
                 canonical
             };
-            for (owner, field, target) in REFERENCES {
-                if *owner != table {
-                    continue;
-                }
-                if let Some(Value::String(local)) = payload.get(*field).cloned() {
-                    let canonical = reference_out(&mut conn, target, &local).await?;
-                    payload[*field] = Value::String(canonical);
-                }
-            }
-
-            // Fields that must change together travel as one (sync_groups.rs).
-            group_payload(&table, &mut payload);
+            wire_payload(&mut conn, &table, &mut payload).await?;
 
             let key = (table.clone(), row_id.clone());
             if !working.contains_key(&key) {
-                let known = load_state(&mut conn, &table, &row_id).await?;
+                let mut known = load_state(&mut conn, &table, &row_id).await?;
+                // A held change of another account shows in this device's row, and so in the whole-row payload of a
+                // later change: taken as known here, it is not sent as part of that one.
+                for (op, hlc, payload) in held_changes(&mut conn, &table, &local_id).await? {
+                    let change = Change {
+                        table: table.clone(),
+                        row_id: row_id.clone(),
+                        op: if op == "delete" { Op::Delete } else { Op::Upsert },
+                        fields: changed_fields(&payload, known.as_ref(), self.ctx().shared),
+                        hlc,
+                    };
+                    known = Some(merge(known.as_ref(), &change, Actor { manager: true }).0);
+                }
                 working.insert(key.clone(), known);
             }
             let known = working.get_mut(&key).expect("just inserted");
@@ -202,6 +285,7 @@ impl Core {
             let (next, _) = merge(known.as_ref(), &change, Actor { manager: true });
             *known = Some(next);
             outbox.changes.push(change);
+            outbox.sources.push(seq);
         }
         Ok(outbox)
     }
@@ -211,10 +295,13 @@ impl Core {
     /// would otherwise stay in the count forever.
     pub async fn sync_pending(&self) -> Result<i64> {
         Ok(sqlx::query_scalar(concat!(
-            "SELECT count(*) FROM change_log WHERE pushed_at IS NULL AND table_name IN (",
+            "SELECT count(*) FROM change_log c WHERE ",
+            sendable_sql!(),
+            " AND table_name IN (",
             synced_tables_sql!(),
             ")"
         ))
+        .bind(self.now_ms())
         .fetch_one(self.pool())
         .await?)
     }
@@ -222,7 +309,8 @@ impl Core {
     /// Records the server's answer: marks the batch pushed and remembers the
     /// new server state of each row. `results` has one entry per change in
     /// the batch; a rejected change is not remembered (the server did not
-    /// take it) but is not retried either: it would be refused again.
+    /// take it) but is not retried either: it would be refused again. The exception is `rate_limited`: that change
+    /// stays in the outbox and is offered again later.
     pub async fn sync_mark_pushed(&self, outbox: &Outbox, results: &[Outcome]) -> Result<()> {
         if results.len() != outbox.changes.len() {
             return Err(crate::Error::validation(
@@ -231,7 +319,20 @@ impl Core {
             ));
         }
         let mut tx = self.pool().begin().await?;
-        for (change, outcome) in outbox.changes.iter().zip(results) {
+        let mut waiting = Vec::new();
+        for ((change, outcome), source) in outbox.changes.iter().zip(results).zip(&outbox.sources) {
+            if let Outcome::Rejected {
+                reason: Reason::RateLimited,
+            } = outcome
+            {
+                sqlx::query("UPDATE change_log SET retry_at = ? WHERE seq = ?")
+                    .bind(self.now_ms() + RETRY_LATER_MS)
+                    .bind(source)
+                    .execute(&mut *tx)
+                    .await?;
+                waiting.push(*source);
+                continue;
+            }
             if let Outcome::Rejected { reason } = outcome {
                 // The person should hear that the server did not take it.
                 sqlx::query(
@@ -259,7 +360,7 @@ impl Core {
             .await?;
         }
         let now = self.now_ms();
-        for seq in &outbox.seqs {
+        for seq in outbox.seqs.iter().filter(|s| !waiting.contains(s)) {
             sqlx::query("UPDATE change_log SET pushed_at = ? WHERE seq = ?")
                 .bind(now)
                 .bind(seq)

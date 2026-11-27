@@ -3,8 +3,8 @@
 //
 // Two kinds, and which one a budget is matters once there are several API replicas:
 //  - `Quota`: counts in this process's memory (a window that starts at the key's first spend). Each replica has its
-//    own, so the cluster-wide cap is the limit times the replicas. Right for per-minute anti-flood budgets; the
-//    configuration setting RATE_LIMIT_REPLICA_DIVISOR divides their limits (`perReplica`).
+//    own, so the cluster-wide cap is the limit times the replicas. Right for per-minute anti-flood budgets; their
+//    limits are divided by the number of live replicas (`perReplica`, plugins/heartbeat.ts).
 //  - `SharedQuota`: counts in the table `quota_counter`, one atomic statement on the database clock, so the budget
 //    holds across every replica. For the long-window budgets (a day of pushed bytes) and the single sign-on changes.
 
@@ -23,11 +23,12 @@ export const perReplica = (max: number, divisor = 1, floor = 1) => Math.max(floo
 
 export class Quota {
   private readonly buckets = new Map<string, { used: number; resetAt: number }>()
-  private readonly max: number
+  private readonly max: () => number
   private readonly windowMs: number
 
-  constructor(max: number, windowMs = 60_000) {
-    this.max = max
+  /** `max` as a function is asked at every spend: a limit divided among replicas changes with their number. */
+  constructor(max: number | (() => number), windowMs = 60_000) {
+    this.max = typeof max === 'function' ? max : () => max
     this.windowMs = windowMs
   }
 
@@ -39,7 +40,7 @@ export class Quota {
       this.buckets.set(key, bucket)
       if (this.buckets.size > 10_000) this.sweep(now)
     }
-    if (bucket.used + cost > this.max) return false
+    if (bucket.used + cost > this.max()) return false
     bucket.used += cost
     return true
   }
@@ -88,7 +89,7 @@ export class SharedQuota {
   private readonly max: number
   private readonly windowSec: number
 
-  constructor(db: Db, name: string, max: number, windowSec: number, options: { failOpen?: boolean; log?: Pick<FastifyBaseLogger, 'warn'>; localMax?: number } = {}) {
+  constructor(db: Db, name: string, max: number, windowSec: number, options: { failOpen?: boolean; log?: Pick<FastifyBaseLogger, 'warn'>; localMax?: number | (() => number) } = {}) {
     this.db = db
     this.name = name
     this.max = max

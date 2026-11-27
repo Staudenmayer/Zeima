@@ -16,6 +16,15 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- if .Values.postgres.enabled }}{{ .Release.Name }}-postgres{{ else }}{{ required "externalDatabase.host is required when postgres.enabled is false" .Values.externalDatabase.host }}{{ end -}}
 {{- end -}}
 
+{{- /* Where the migration Job connects: past a pooler, when there is one. */ -}}
+{{- define "zeima.directDbHost" -}}
+{{- if and (not .Values.postgres.enabled) .Values.externalDatabase.directHost }}{{ .Values.externalDatabase.directHost }}{{ else }}{{ include "zeima.dbHost" . }}{{ end -}}
+{{- end -}}
+
+{{- define "zeima.directDbPort" -}}
+{{- if and (not .Values.postgres.enabled) .Values.externalDatabase.directPort }}{{ .Values.externalDatabase.directPort }}{{ else }}{{ .Values.externalDatabase.port }}{{ end -}}
+{{- end -}}
+
 {{- define "zeima.apiImage" -}}
 {{ .Values.api.image.repository }}:{{ .Values.api.image.tag | default .Chart.AppVersion }}
 {{- end -}}
@@ -39,8 +48,4 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- /* "true" when the API copies migrate when they start: the Job is switched off, or this is a first install that the Job cannot serve. */ -}}
 {{- define "zeima.migrateInApi" -}}
 {{- if or (not .Values.api.migrationJob.enabled) (and .Release.IsInstall (not (include "zeima.migrateOnInstall" .))) }}true{{ else }}false{{ end -}}
-{{- end -}}
-
-{{- define "zeima.divisor" -}}
-{{- .Values.api.rateLimitReplicaDivisor | default .Values.api.replicas | int -}}
 {{- end -}}

@@ -1,6 +1,6 @@
 // Graceful shutdown (SIGTERM / SIGINT), in the order a rolling update needs:
-//   1. draining: /readyz answers 503 so the load balancer stops sending new work, and the reconcile workers and timers
-//      stop claiming (what runs goes on);
+//   1. draining: /readyz answers 503 so the load balancer stops sending new work, the reconcile workers and timers
+//      stop claiming (what runs goes on), and the replica's heartbeat row is deleted;
 //   2. over the drain window, WebSockets are closed with 1012 at random moments (devices reconnect elsewhere, spread out);
 //   3. HTTP is closed (app.close drains in-flight requests, then its onClose hooks run: the bus connection is unlistened and closed).
 //      A request on the organization lock waits up to 5 s and one on Keycloak up to 10 s, so this is bounded in practice;
@@ -32,6 +32,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export async function gracefulShutdown(app: FastifyInstance, options: ShutdownOptions): Promise<void> {
   app.lifecycle.draining = true
   options.stopTimers?.()
+  // The others take over this replica's share of the rate limits. Not awaited: a slow database must not delay the
+  // drain (app.close waits for it).
+  void app.replicas?.leave()
   const { drainMs } = options
   if (drainMs > 0) {
     // Close the sockets within the first 80% of the window, leaving the rest for them to reconnect elsewhere.

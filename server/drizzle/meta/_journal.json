@@ -141,6 +141,20 @@
       "when": 1795260192132,
       "tag": "0019_quota_counter",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795789601692,
+      "tag": "0020_sync_scaling",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1795792618094,
+      "tag": "0021_sync_resync",
+      "breakpoints": true
     }
   ]
 }

@@ -31,7 +31,7 @@ spec:
       initContainers:
         - name: wait-for-database
           image: {{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag }}
-          command: ["sh", "-c", "until pg_isready -h {{ include "zeima.dbHost" . }} -p {{ .Values.externalDatabase.port }}; do echo waiting for the database; sleep 2; done"]
+          command: ["sh", "-c", "until pg_isready -h {{ include "zeima.directDbHost" . }} -p {{ include "zeima.directDbPort" . }}; do echo waiting for the database; sleep 2; done"]
           resources:
             requests: { cpu: 10m, memory: 16Mi }
       containers:
@@ -41,10 +41,11 @@ spec:
           command: ["node", "server/src/migrate.ts"]
           env:
             - { name: NODE_ENV, value: production }
+            - { name: DB_PREPARE, value: {{ ne (toString .Values.api.dbPrepare) "false" | quote }} }
             - name: POSTGRES_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: postgres-password } }
             - name: DATABASE_URL
-              value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s:%v/%s" .Values.externalDatabase.api.user (include "zeima.dbHost" .) .Values.externalDatabase.port .Values.externalDatabase.api.database | quote }}
+              value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s:%v/%s" .Values.externalDatabase.api.user (include "zeima.directDbHost" .) (include "zeima.directDbPort" .) .Values.externalDatabase.api.database | quote }}
             - name: APP_DATABASE_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: app-db-password } }
           resources:

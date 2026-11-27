@@ -402,6 +402,12 @@ async function limited<T extends { workspaceId: string; table: string; fields: R
   let departments = known.get(owner)
   if (!departments) {
     departments = await departmentsOf(db, orgId, owner)
+    // The times of someone who has left are kept, but nobody knows any more which department's rules covered them: the
+    // strictest of all of them does, so leaving never shows more of a person than before.
+    if (departments.length === 0) {
+      const member = await db.select({ id: schema.kcOrgMember.userId }).from(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, owner)))
+      if (member.length === 0) departments = rows.flatMap((r) => (r.groupPath === null ? [] : [r.groupPath]))
+    }
     known.set(owner, departments)
   }
   const { managerVisibility } = effective(rows, departments)

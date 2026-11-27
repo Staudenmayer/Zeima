@@ -285,16 +285,15 @@ describe.skipIf(!(await reachable()))('provisioning', () => {
       sync: (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).map((r) => (r.fields as { userId: { v: string } }).userId.v).sort(),
     })
 
-    it('deletes a person\'s data in the organization when SCIM removes them', async () => {
+    it('keeps a person\'s times in the organization when SCIM removes them', async () => {
       const person = id(66)
       await db.db.insert(schema.kcUser).values({ id: person, email: 'p66@acme.example', displayName: 'P' }).onConflictDoNothing()
       await db.db.insert(schema.kcOrgMember).values({ orgId: ORG, userId: person, role: 'member' })
       const { orgWs, personalWs } = await seedData(person, ADMIN)
       expect((await scim('DELETE', `/Users/${person}`)).statusCode).toBe(204)
       const org = await rowsOf(orgWs)
-      expect(org.entries).toEqual([ADMIN])
-      expect(org.pauses).toEqual([ADMIN])
-      expect(org.sync).toEqual([ADMIN])
+      const both = [ADMIN, person].sort()
+      expect(org).toEqual({ entries: both, pauses: both, sync: both })
       expect((await rowsOf(personalWs)).entries).toEqual([person])
       for (const t of [schema.pause, schema.timeEntry, schema.syncRow]) await db.db.delete(t)
       await db.db.delete(schema.workspace)
@@ -391,7 +390,7 @@ describe.skipIf(!(await reachable()))('provisioning', () => {
       await reconcileOrganization(db.db, kc, ORG)
       expect((await db.db.select().from(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, ORG), eq(schema.kcOrgMember.userId, person)))).length).toBe(0)
       expect(await retainedOf(orgWs)).toEqual([...RETAINED].sort())
-      expect((await rowsOf(orgWs)).entries).toEqual([ADMIN])
+      expect((await rowsOf(orgWs)).entries).toEqual([ADMIN, person].sort())
       await lockedOut(person, orgWs, stale)
       for (const t of [schema.pause, schema.timeEntry, schema.syncRow]) await db.db.delete(t)
       await db.db.delete(schema.workspace)

@@ -1030,7 +1030,7 @@ const de: typeof en = {
     reactivate: 'Konto reaktivieren',
     remove: 'Aus der Organisation entfernen',
     removeConfirm: '{name} aus der Organisation entfernen?',
-    removeHint: 'Konto und persönliche Daten bleiben. Der Zugriff endet, und die Kopie der Organisationsdaten wird von den Geräten gelöscht. Die Organisation behält ihre Datensätze auf dem Server, außer Zeiteinträgen und Pausen der Person, die gelöscht werden.',
+    removeHint: 'Konto und persönliche Daten bleiben. Der Zugriff endet, und die Kopie der Organisationsdaten wird von den Geräten entfernt, samt noch nicht synchronisierten Änderungen. Die Organisation behält ihre Datensätze auf dem Server zur Nachprüfung, auch die Zeiteinträge und Pausen der Person.',
     noInvitations: 'Keine offenen Einladungen.',
     withdraw: 'Einladung zurückziehen',
     invitationHint: 'Die Rolle gilt, sobald sich die Person mit der eingeladenen Adresse anmeldet. Eine offene Einladung belegt einen Platz.',

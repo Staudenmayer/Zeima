@@ -88,7 +88,12 @@ spec:
             - { name: INTERNAL_PORT, value: "3001" }
             - { name: RUN_MIGRATIONS_ON_START, value: {{ include "zeima.migrateInApi" . | quote }} }
             - { name: SHUTDOWN_DRAIN_MS, value: {{ .Values.api.shutdownDrainMs | quote }} }
-            - { name: RATE_LIMIT_REPLICA_DIVISOR, value: {{ include "zeima.divisor" . | quote }} }
+            {{- if .Values.api.rateLimitReplicaDivisor }}
+            - { name: RATE_LIMIT_REPLICA_DIVISOR, value: {{ .Values.api.rateLimitReplicaDivisor | int | quote }} }
+            {{- end }}
+            {{- /* "false" only when said so: `helm upgrade --reuse-values` from an older chart has neither value. */}}
+            - { name: SYNC_PARALLEL_PUSH, value: {{ ne (toString .Values.api.syncParallelPush) "false" | quote }} }
+            - { name: DB_PREPARE, value: {{ ne (toString .Values.api.dbPrepare) "false" | quote }} }
             - { name: DB_OWNER_POOL_MAX, value: {{ .Values.api.dbOwnerPoolMax | quote }} }
             - { name: DB_TENANT_POOL_MAX, value: {{ .Values.api.dbTenantPoolMax | quote }} }
             {{- if .Values.api.busDatabaseUrlSecretKey }}
@@ -103,6 +108,10 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: postgres-password } }
             - name: DATABASE_URL
               value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s:%v/%s" .Values.externalDatabase.api.user (include "zeima.dbHost" .) .Values.externalDatabase.port .Values.externalDatabase.api.database | quote }}
+            {{- if and (not .Values.postgres.enabled) .Values.externalDatabase.directHost (not .Values.api.busDatabaseUrl) (not .Values.api.busDatabaseUrlSecretKey) }}
+            - name: BUS_DATABASE_URL
+              value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s:%v/%s" .Values.externalDatabase.api.user (include "zeima.directDbHost" .) (include "zeima.directDbPort" .) .Values.externalDatabase.api.database | quote }}
+            {{- end }}
             - name: APP_DATABASE_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: app-db-password } }
             - { name: KEYCLOAK_URL, value: {{ required "idUrl is required" .Values.idUrl | quote }} }

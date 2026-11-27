@@ -90,6 +90,8 @@ pub enum Reason {
     ClockAhead,
     /// The workspace holds as much as the server allows; nothing new is accepted.
     WorkspaceFull,
+    /// Too many changes of this kind for now (switching who sees a project): kept, and sent again later.
+    RateLimited,
 }
 
 impl Reason {
@@ -105,6 +107,7 @@ impl Reason {
             Reason::PolicyTags => "The organization's rules ask for tags on every entry.",
             Reason::RoomTaken => "The room is booked at that time. Pick another room or time.",
             Reason::ClockAhead => "This device's clock is ahead of the server's. Correct the date and time, then change it again.",
+            Reason::RateLimited => "Too many changes of this kind for now. It will be sent again later.",
             Reason::WorkspaceFull => "This workspace is full: the server accepts no new records. Delete old ones or ask your administrator.",
         }
     }

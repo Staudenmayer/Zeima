@@ -15,6 +15,7 @@ mod policies;
 mod projects;
 mod rooms;
 mod sync_apply;
+mod sync_feed;
 mod sync_groups;
 mod sync_ids;
 mod sync_outbox;
@@ -30,6 +31,9 @@ pub use meetings::{Meeting, MeetingInput, MeetingOccurrence, MeetingResponse, Rs
 pub use policies::ACCOUNT_GROUPS_KEY;
 pub use rooms::Room;
 pub use sync_apply::{ApplyReport, FieldView, RemoteRow, SyncConflict};
+pub(crate) use sync_feed::forget_epoch;
+pub use sync_feed::{Feed, FeedWorkspaces, PullPage, SyncAccount, SYNC_WORKSPACE_KEY};
+pub(crate) use sync_outbox::unsent_changes;
 pub use sync_outbox::{Outbox, BATCH as SYNC_BATCH, SYNCED_TABLES};
 pub use team::{IdTotal, TeamMember};
 pub(crate) use work::invalidate_entry_days;

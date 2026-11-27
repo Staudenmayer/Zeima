@@ -64,3 +64,13 @@ describe('MIN_CLIENT_VERSION', () => {
     expect(() => loadConfig({ MIN_CLIENT_VERSION: 'new' })).toThrow(ConfigError)
   })
 })
+
+describe('settings for scaling out', () => {
+  it('pushes in parallel and uses prepared statements unless told not to', () => {
+    expect(loadConfig({})).toMatchObject({ syncParallelPush: true, dbPrepare: true, rateLimitReplicaDivisorSet: false })
+    expect(loadConfig({ SYNC_PARALLEL_PUSH: 'false', DB_PREPARE: 'false', RATE_LIMIT_REPLICA_DIVISOR: '1' })).toMatchObject({ syncParallelPush: false, dbPrepare: false, rateLimitReplicaDivisorSet: true })
+    // Empty (as compose passes a setting nobody made) counts as unset.
+    expect(loadConfig({ SYNC_PARALLEL_PUSH: '', RATE_LIMIT_REPLICA_DIVISOR: '' })).toMatchObject({ syncParallelPush: true, rateLimitReplicaDivisorSet: false })
+    expect(() => loadConfig({ SYNC_PARALLEL_PUSH: 'sometimes' })).toThrow()
+  })
+})

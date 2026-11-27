@@ -35,11 +35,21 @@ api:
     enabled: true
   # Stronger: refuse to put two copies on one node ("preferred" or "required"; "" = off). Needs as many nodes as replicas when required.
   podAntiAffinity: ""
-  # The per-minute anti-flood limits are counted in each copy: each allows 1/N of the limit. Empty = replicas.
+  # The per-minute anti-flood limits are counted in each copy: each allows 1/N of the limit. Empty (recommended): the
+  # copies count each other through the database. A number fixes N.
   rateLimitReplicaDivisor: ""
+  # Pushes into different workspaces run side by side. UPGRADING from a chart without this value: stop all old API
+  # replicas first (kubectl scale deploy/<release>-api --replicas=0), whatever this says: no rolling update from it.
+  # New installs need nothing.
+  syncParallelPush: true
+  # false when the API reaches PostgreSQL through a pooler in transaction mode (PgBouncer); then also set
+  # externalDatabase.directHost (a direct connection).
+  dbPrepare: true
   # Database connections. One copy holds: owner pool + restricted pool + 1 (LISTEN) + 1 (NOTIFY). Keycloak adds its own pool
   # (KC_DB_POOL_MAX_SIZE, default 100 in the image; see keycloak.dbPoolMax). The total must stay under PostgreSQL's
-  # max_connections minus about 10 %:  replicas x (owner + tenant + 2)  +  keycloak pool  <=  0.9 x max_connections.
+  # max_connections (postgres.maxConnections) minus about 10 %; count the extra copy of a rollout (maxSurge):
+  # (replicas + maxSurge) x (owner + tenant + 2)  +  keycloak pool  <=  0.9 x max_connections.
+  # With the 100 of the bundled database: 2 replicas (3 x 20 + 20 = 80, plus 2 of the migration Job). More need more.
   # The code defaults are 10 and 10 (fine for one copy). The owner pool serves background work, the mirror and the requests
   # that change members and roles (each holds a connection while it waits for the organization lock, up to 5 s, and
   # during its Keycloak call): 8 per copy, so a few queued requests do not starve the rest.
@@ -108,15 +118,24 @@ smtp:
 postgres:
   enabled: true
   image: { repository: docker.io/library/postgres, tag: "17@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac" }
+  # max_connections of the bundled PostgreSQL (api.dbOwnerPoolMax has the sizing rule). For 200, give it 2Gi or more.
+  maxConnections: 100
   persistence:
     size: 10Gi
     storageClassName: ""
     existingClaim: ""
+  # The chart's PostgreSQL settings are sized for this limit (shared_buffers 256MB and so on).
   resources:
     requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
 externalDatabase:
+  # One writable primary only (managed or with failover is fine; multi-primary is not supported).
   host: ""
   port: 5432
+  # PostgreSQL itself, when `host` is a pooler: for the migration Job, Keycloak and the replica bus (unless
+  # api.busDatabaseUrl is given). Empty = host and port.
+  directHost: ""
+  directPort: ""
   api: { database: zeima, user: zeima }
   keycloak: { database: keycloak, user: keycloak }
 

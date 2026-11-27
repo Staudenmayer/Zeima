@@ -268,7 +268,7 @@ export const ssoRoutes: FastifyPluginAsyncTypebox<SsoRouteOptions> = async (app,
     (changes ??= new SharedQuota(database(), SHARED_QUOTAS.ssoChanges.name, 30, SHARED_QUOTAS.ssoChanges.windowSec, {
       failOpen: true,
       log: app.log,
-      localMax: perReplica(30, config.rateLimitReplicaDivisor),
+      localMax: () => perReplica(30, app.replicas.divisor()),
     }))
 
   // Single sign-on is an enterprise feature on the cloud.
