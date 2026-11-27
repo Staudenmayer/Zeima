@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: the compose file's own interpolation is what is asserted
 import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -32,7 +33,10 @@ describe('the compose file with several API copies', () => {
     expect(api.ports).toBeUndefined()
     expect(api.stop_grace_period).toBe('60s') // drain 10 + close up to 30 + reconcile wait 5 = 55
     const env = api.environment as Record<string, string>
-    expect(env.RATE_LIMIT_REPLICA_DIVISOR).toContain('RATE_LIMIT_REPLICA_DIVISOR:-1')
+    // Empty unless the operator sets it: the copies then count each other.
+    expect(env.RATE_LIMIT_REPLICA_DIVISOR).toBe('${RATE_LIMIT_REPLICA_DIVISOR:-}')
+    expect(env.SYNC_PARALLEL_PUSH).toBe('${SYNC_PARALLEL_PUSH:-true}')
+    expect(env.DB_PREPARE).toBe('${DB_PREPARE:-true}')
     expect(env.SHUTDOWN_DRAIN_MS).toBe('10000')
     for (const [name, service] of Object.entries(compose.services)) if (name !== 'caddy') expect(service.ports, name).toBeUndefined()
     expect(compose.services.caddy!.ports).toBeDefined()
@@ -51,6 +55,40 @@ describe('the compose file with several API copies', () => {
       expect(directives, file).toMatch(/lb_try_interval \d+ms/)
       expect(caddy, file).not.toMatch(/reverse_proxy api:3000/)
     }
+  })
+
+  it('sizes the database for several copies and lets an external one be used', () => {
+    const command = compose.services.postgres!.command as string[]
+    const settings = Object.fromEntries(command.filter((c) => c.includes('=')).map((c) => [c.slice(0, c.indexOf('=')), c.slice(c.indexOf('=') + 1)]))
+    expect(settings).toEqual({
+      max_connections: '${POSTGRES_MAX_CONNECTIONS:-100}',
+      shared_buffers: '256MB',
+      work_mem: '4MB',
+      maintenance_work_mem: '64MB',
+      effective_cache_size: '512MB',
+    })
+    expect(compose.services.postgres!.shm_size).toBe('256m')
+    expect(compose.services.postgres!.mem_limit).toBe('1g')
+    // The documented budget, with the defaults: three API copies, Keycloak and the migration step leave 10 % free.
+    const pool = (service: string, name: string) => Number(/:-(\d+)\}/.exec((compose.services[service]!.environment as Record<string, string>)[name]!)![1])
+    const copy = pool('api', 'DB_OWNER_POOL_MAX') + pool('api', 'DB_TENANT_POOL_MAX') + 2
+    const used = (copies: number) => copies * copy + pool('keycloak', 'KC_DB_POOL_MAX_SIZE') + 2
+    expect(used(3)).toBeLessThanOrEqual(90)
+    expect(used(4)).toBeGreaterThan(90)
+    // No server-wide limit for idle transactions: it would hit Keycloak, whichever address it is given (KC_DB_URL).
+    expect(composeText).not.toMatch(/- idle_in_transaction_session_timeout=/)
+    const keycloak = compose.services.keycloak!.environment as Record<string, string>
+    expect(keycloak.KC_DB_POOL_MAX_SIZE).toBe('${KC_DB_POOL_MAX_SIZE:-20}')
+    expect(keycloak.KC_DB_URL).toMatch(/^\$\{KC_DB_URL:-jdbc:postgresql:/)
+    expect((api.environment as Record<string, string>).DATABASE_URL).toMatch(/^\$\{DATABASE_URL:-postgres:/)
+    expect((migrate.environment as Record<string, string>).DATABASE_URL).toMatch(/^\$\{MIGRATION_DATABASE_URL:-\$\{DATABASE_URL:-postgres:/)
+    // The override leaves the bundled database out: nothing depends on it, and the migration step can get out.
+    const text = readFileSync(join(root, 'deploy/docker-compose.external-db.yml'), 'utf8')
+    const external = parse(text.replace(/!(reset|override) ?/g, '')) as typeof compose
+    expect(external.services.postgres!.profiles).toEqual(['bundled-db'])
+    expect(text.match(/depends_on: !(reset|override)/g)).toHaveLength(3)
+    expect(external.services.migrate!.networks).toContain('default')
+    expect(Object.keys(external.services.api!.depends_on as object)).not.toContain('postgres')
   })
 
   it('sets only settings the API knows', () => {
@@ -80,7 +118,8 @@ describe.skipIf(!haveHelm)('the Helm chart with several API copies', () => {
     expect(c.readinessProbe.httpGet.path).toBe('/readyz')
     expect(c.livenessProbe.httpGet.path).toBe('/healthz')
     const env = envOf(c)
-    expect(env).toMatchObject({ SHUTDOWN_DRAIN_MS: '10000', RATE_LIMIT_REPLICA_DIVISOR: '2', DB_OWNER_POOL_MAX: '8', DB_TENANT_POOL_MAX: '10', RUN_MIGRATIONS_ON_START: 'true' }) // helm template acts like a first install
+    expect(env.RATE_LIMIT_REPLICA_DIVISOR).toBeUndefined()
+    expect(env).toMatchObject({ SYNC_PARALLEL_PUSH: 'true', DB_PREPARE: 'true', SHUTDOWN_DRAIN_MS: '10000', DB_OWNER_POOL_MAX: '8', DB_TENANT_POOL_MAX: '10', RUN_MIGRATIONS_ON_START: 'true' }) // helm template acts like a first install
     // The grace period exceeds the preStop sleep, the drain and a few seconds more.
     // preStop 10 + drain 10 + app.close() bound 30 + reconcile wait 5
     expect(pod.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(10 + Number(env.SHUTDOWN_DRAIN_MS) / 1000 + 30 + 5)
@@ -90,10 +129,10 @@ describe.skipIf(!haveHelm)('the Helm chart with several API copies', () => {
     for (const n of Object.keys(env)) expect(known.has(n) || n === 'POSTGRES_PASSWORD' || n === 'NODE_ENV', n).toBe(true)
   })
 
-  it('makes no PodDisruptionBudget for one copy, and the divisor follows the replicas', () => {
+  it('makes no PodDisruptionBudget for one copy, and fixes the divisor only when told to', () => {
     expect(find(render(['api.replicas=1']), 'PodDisruptionBudget', 'zeima-api')).toBeUndefined()
     const three = render(['api.replicas=3'])
-    expect(envOf(find(three, 'Deployment', 'zeima-api')!.spec.template.spec.containers[0]).RATE_LIMIT_REPLICA_DIVISOR).toBe('3')
+    expect(envOf(find(three, 'Deployment', 'zeima-api')!.spec.template.spec.containers[0]).RATE_LIMIT_REPLICA_DIVISOR).toBeUndefined()
     expect(find(three, 'PodDisruptionBudget', 'zeima-api')).toBeDefined()
     expect(envOf(find(render(['api.replicas=3', 'api.rateLimitReplicaDivisor=5']), 'Deployment', 'zeima-api')!.spec.template.spec.containers[0]).RATE_LIMIT_REPLICA_DIVISOR).toBe('5')
   })
@@ -116,6 +155,42 @@ describe.skipIf(!haveHelm)('the Helm chart with several API copies', () => {
     expect(job.metadata.annotations!['helm.sh/hook']).toBe('pre-install,pre-upgrade')
     // With the bundled database the Job cannot run before the first install, so there the copies migrate.
     expect(find(render(), 'Job', 'zeima-migrate')!.metadata.annotations!['helm.sh/hook']).toBe('pre-upgrade')
+  })
+
+  it('can switch parallel pushes off, and treats values missing from reused ones as the defaults', () => {
+    const apiEnv = (sets: string[]) => envOf(find(render(sets), 'Deployment', 'zeima-api')!.spec.template.spec.containers[0])
+    expect(apiEnv(['api.syncParallelPush=false']).SYNC_PARALLEL_PUSH).toBe('false')
+    expect(apiEnv(['api.syncParallelPush=null', 'api.dbPrepare=null'])).toMatchObject({ SYNC_PARALLEL_PUSH: 'true', DB_PREPARE: 'true' })
+    const database = find(render(['postgres.maxConnections=null']), 'StatefulSet', 'zeima-postgres')!
+    const settings = (c: { args: string[] }) => c.args.filter((a) => a !== '-c')
+    // The same settings as the compose file, with the memory they are sized for.
+    const container = database.spec.template.spec.containers[0]
+    expect(settings(container)).toEqual((compose.services.postgres!.command as string[]).filter((c) => c.includes('=')).map((c) => c.replace('${POSTGRES_MAX_CONNECTIONS:-100}', '100')))
+    expect(container.resources.limits.memory).toBe('1Gi')
+    expect(container.volumeMounts).toContainEqual({ name: 'shm', mountPath: '/dev/shm' })
+    expect(database.spec.template.spec.volumes).toContainEqual({ name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: '256Mi' } })
+    // The chart's defaults fit that: the replicas, the surge copy, Keycloak and the migration Job.
+    const docs = render()
+    const api = find(docs, 'Deployment', 'zeima-api')!
+    const env = apiEnv([])
+    const keycloak = envOf(find(docs, 'Deployment', 'zeima-keycloak')!.spec.template.spec.containers[0])
+    const copies = api.spec.replicas + api.spec.strategy.rollingUpdate.maxSurge
+    expect(copies * (Number(env.DB_OWNER_POOL_MAX) + Number(env.DB_TENANT_POOL_MAX) + 2) + Number(keycloak.KC_DB_POOL_MAX_SIZE) + 2).toBeLessThanOrEqual(90)
+  })
+
+  it('sends the API and Keycloak to an external database, past a pooler where a direct address is needed', () => {
+    const external = ['postgres.enabled=false', 'externalDatabase.host=pooler', 'externalDatabase.port=6432']
+    const plain = render(external)
+    const envIn = (docs: ReturnType<typeof render>, name: string) => envOf(find(docs, 'Deployment', name)!.spec.template.spec.containers[0])
+    expect(envIn(plain, 'zeima-api').DATABASE_URL).toContain('@pooler:6432/zeima')
+    expect(envIn(plain, 'zeima-api').BUS_DATABASE_URL).toBeUndefined()
+    expect(envIn(plain, 'zeima-keycloak').KC_DB_URL).toBe('jdbc:postgresql://pooler:6432/keycloak')
+    expect(find(plain, 'StatefulSet', 'zeima-postgres')).toBeUndefined()
+    const pooled = render([...external, 'externalDatabase.directHost=primary', 'externalDatabase.directPort=5432', 'api.dbPrepare=false'])
+    expect(envIn(pooled, 'zeima-api')).toMatchObject({ DB_PREPARE: 'false', BUS_DATABASE_URL: 'postgres://zeima:$(POSTGRES_PASSWORD)@primary:5432/zeima' })
+    expect(envIn(pooled, 'zeima-api').DATABASE_URL).toContain('@pooler:6432/')
+    expect(envIn(pooled, 'zeima-keycloak').KC_DB_URL).toBe('jdbc:postgresql://primary:5432/keycloak')
+    expect(envOf(find(pooled, 'Job', 'zeima-migrate')!.spec.template.spec.containers[0]).DATABASE_URL).toContain('@primary:5432/')
   })
 
   it('passes a direct bus connection from a value or a Secret key', () => {

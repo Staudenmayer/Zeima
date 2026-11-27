@@ -17,7 +17,8 @@ try {
 
 const { client, db, tenantClient } = connect(
   config.databaseUrl,
-  {},
+  // Off behind a pooler in transaction mode (DB_PREPARE).
+  { prepare: config.dbPrepare },
   config.appDatabasePassword ? tenantUrlFor(config.databaseUrl, config.appDatabasePassword) : undefined,
   { ownerMax: config.dbOwnerPoolMax, tenantMax: config.dbTenantPoolMax },
 )
@@ -31,7 +32,7 @@ if (config.runMigrationsOnStart) {
 
 // The member and department mirror is checked against Keycloak now and then, in case an event was missed: every
 // replica works through the shared queue, one of them (the lease holder) queues the organizations each interval.
-const app = await buildApp(config, { db, reconcileTiming: { autostart: true } })
+const app = await buildApp(config, { db, reconcileTiming: { autostart: true }, heartbeatTiming: { autostart: true } })
 if (!config.appDatabasePassword && config.env === 'production') {
   // Not an error (a custom setup may do without), but the weaker arrangement: requests step down from the owner's session.
   app.log.warn('APP_DATABASE_PASSWORD is not set: requests run through the owner database login with SET ROLE, which a bug in a query could undo. Set it so they use the restricted login (docs/admin-guide.md, "The database logins").')

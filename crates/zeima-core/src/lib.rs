@@ -50,6 +50,8 @@ pub use repo::{
 #[cfg(feature = "db")]
 pub use repo::{ApplyReport, FieldView, Outbox, RemoteRow, SyncConflict, SYNCED_TABLES, SYNC_BATCH};
 #[cfg(feature = "db")]
+pub use repo::{Feed, FeedWorkspaces, PullPage, SyncAccount, SYNC_WORKSPACE_KEY};
+#[cfg(feature = "db")]
 pub use repo::{IdTotal, TeamMember};
 #[cfg(feature = "db")]
 pub use repo::{

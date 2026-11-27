@@ -31,6 +31,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import type { Db } from '../db/index.ts'
 import { type ReconcileOptions, type ReconcileResult, ReconcileBusy, backoffMs, reconcileRun } from '../modules/orgs/reconcile.ts'
+import { announceOrgChanges } from '../sync/open-work.ts'
 import { HttpProblem } from './errors.ts'
 
 export interface ReconcileTiming {
@@ -42,7 +43,7 @@ export interface ReconcileTiming {
   concurrency: number
   /** How long a claim holds without being renewed. */
   claimTtlMs: number
-  /** Longest wait for the owner lock / push lock inside a run. */
+  /** Longest wait for the owner lock / workspace lock inside a run. */
   lockTimeoutMs: number
   /** Delay before a busy organization is tried again. */
   busyRetryMs: number
@@ -228,7 +229,7 @@ export interface ReconcilerStats {
   runs: number
   /** Checks that failed (Keycloak, the database) and were put back with a delay. */
   failures: number
-  /** Checks put back because the organization (or the push lock) was busy. */
+  /** Checks put back because the organization (or its workspace) was busy. */
   busy: number
   /** Organizations dropped after too many failures in a row. */
   gaveUp: number
@@ -301,6 +302,7 @@ export const reconcilerPlugin = fp(
       retryCapMs: t.retryCapMs,
       log,
       stats,
+      onWorkClosed: (id) => announceOrgChanges(app, db, id).catch((err: unknown) => log(`could not announce the changes of ${id}`, err)),
       requeue: (delayMs) => void queue.enqueue([orgId], delayMs).catch((err: unknown) => log(`could not queue ${orgId} again`, err)),
     })
 

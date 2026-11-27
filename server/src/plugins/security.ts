@@ -19,7 +19,8 @@ export const securityPlugin = fp(
       credentials: false,
     })
     await app.register(rateLimit, {
-      max: perReplica(config.rateLimitPerMinute, config.rateLimitReplicaDivisor),
+      // Asked at every request: the number of live replicas changes.
+      max: () => perReplica(config.rateLimitPerMinute, app.replicas.divisor()),
       timeWindow: '1 minute',
       // Injected test sockets have no address.
       keyGenerator: (request) => request.ip ?? 'unknown',
@@ -39,5 +40,5 @@ export const securityPlugin = fp(
       },
     })
   },
-  { name: 'security', dependencies: ['errors'] },
+  { name: 'security', dependencies: ['errors', 'heartbeat'] },
 )

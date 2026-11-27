@@ -11,8 +11,10 @@
 # and the app will not trust it until you install that CA).
 #
 # One machine, more than one API copy: `docker compose ... up -d --scale api=2` (docs/admin-guide.md, "Running more than
-# one API replica"). Caddy finds every copy by the service name and balances over the ones whose /readyz is ready; set
-# RATE_LIMIT_REPLICA_DIVISOR in deploy/.env to the same number. The API has no container_name and publishes no port, so it scales.
+# one API replica"). Caddy finds every copy by the service name and balances over the ones whose /readyz is ready; the
+# copies count each other and share the per-minute limits. The API has no container_name and publishes no port, so it scales.
+#
+# Your own PostgreSQL instead of the bundled one: add -f deploy/docker-compose.external-db.yml (docs/admin-guide.md).
 #
 # The desktop app finds everything from PUBLIC_URL (Settings → Account →
 # Server). Syncing needs a license: until an entitlement is added for your
@@ -31,6 +33,22 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # what the image's start-up needs to prepare its data folder
     mem_limit: 1g
+    # Sized for mem_limit above: 100 connections are enough for Keycloak and three API copies (docs/admin-guide.md,
+    # "Database connections"; for 200, raise mem_limit to 2g or more). No server-wide limit for idle transactions: the
+    # API sets one on its own request transactions, and Keycloak must not have one.
+    shm_size: 256m
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - effective_cache_size=512MB
     environment:
       POSTGRES_USER: zeima
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
@@ -60,9 +78,10 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set KEYCLOAK_ADMIN_PASSWORD in deploy/.env}
       KC_DB: postgres
-      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
-      KC_DB_USERNAME: keycloak
+      KC_DB_URL: ${KC_DB_URL:-jdbc:postgresql://postgres:5432/keycloak}
+      KC_DB_USERNAME: ${KC_DB_USERNAME:-keycloak}
       KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      KC_DB_POOL_MAX_SIZE: ${KC_DB_POOL_MAX_SIZE:-20}
       KC_HOSTNAME: ${ID_URL:?set ID_URL in deploy/.env}
       # TLS ends at Caddy.
       KC_HTTP_ENABLED: "true"
@@ -116,7 +135,9 @@ services:
     mem_limit: 256m
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgres://zeima:${POSTGRES_PASSWORD}@postgres:5432/zeima
+      # A direct connection to PostgreSQL, also when the API goes through a pooler.
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:-${DATABASE_URL:-postgres://zeima:${POSTGRES_PASSWORD}@postgres:5432/zeima}}
+      DB_PREPARE: ${DB_PREPARE:-true}
       APP_DATABASE_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in deploy/.env (16+ letters and digits)}
     depends_on:
       postgres:
@@ -147,15 +168,21 @@ services:
       # Keycloak's events and the metrics are served on this port only (not through Caddy).
       INTERNAL_PORT: "3001"
       PUBLIC_URL: ${PUBLIC_URL}
-      DATABASE_URL: postgres://zeima:${POSTGRES_PASSWORD}@postgres:5432/zeima
+      DATABASE_URL: ${DATABASE_URL:-postgres://zeima:${POSTGRES_PASSWORD}@postgres:5432/zeima}
+      # Behind a pooler in transaction mode: DB_PREPARE=false, and BUS_DATABASE_URL a direct connection.
+      DB_PREPARE: ${DB_PREPARE:-true}
+      BUS_DATABASE_URL: ${BUS_DATABASE_URL:-}
+      # Pushes into different workspaces run side by side. Upgrading from a release without this setting: stop all old API
+      # replicas first (`docker compose ... stop api`), whatever this says.
+      SYNC_PARALLEL_PUSH: ${SYNC_PARALLEL_PUSH:-true}
       # Requests run through a restricted login (`zeima_app`: no superuser, row-level security applies and cannot be
       # stepped out of); the API sets the login up with this password. Letters, digits and _ . ~ - only.
       APP_DATABASE_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in deploy/.env (16+ letters and digits)}
       # The `migrate` service brings the schema up to date (and sets that login up) once per `up`, before any API copy starts.
       RUN_MIGRATIONS_ON_START: "false"
       SHUTDOWN_DRAIN_MS: "10000"
-      # How many API copies share the per-minute anti-flood limits: set it to the number you run with `--scale api=N`.
-      RATE_LIMIT_REPLICA_DIVISOR: ${RATE_LIMIT_REPLICA_DIVISOR:-1}
+      # Empty: the copies count each other and share the per-minute anti-flood limits. A number fixes the share instead.
+      RATE_LIMIT_REPLICA_DIVISOR: ${RATE_LIMIT_REPLICA_DIVISOR:-}
       # Connections per copy: owner pool + restricted pool + 1 listen + 1 notify (docs/admin-guide.md, "Database connections").
       DB_OWNER_POOL_MAX: ${DB_OWNER_POOL_MAX:-10}
       DB_TENANT_POOL_MAX: ${DB_TENANT_POOL_MAX:-10}

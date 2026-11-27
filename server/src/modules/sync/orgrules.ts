@@ -15,6 +15,7 @@ import { roomIsTaken } from '../../meetings/rooms.ts'
 import { meetingShapeProblem } from '../../meetings/occurrences.ts'
 import { type Actor, can, scopeOf } from '../../plugins/authz.ts'
 import type { Change, Outcome, RowState } from '../../sync/merge.ts'
+import { orgRowId } from '../../sync/ids.ts'
 import { flatten } from '../../sync/schema.ts'
 import { departmentsOf, effective, loadPolicies, orgWorkspaceId, type PolicyRow } from './policy.ts'
 
@@ -283,7 +284,22 @@ async function checkAbsence(
 }
 
 /** Null if the change may go on to the merge; otherwise the reason it is refused. */
-export async function checkOrgWrite(
+export async function checkOrgWrite(db: Db, actor: Actor, orgId: string, change: Change, current: RowState | null): Promise<Outcome | null> {
+  return (await checkRights(db, actor, orgId, change, current)) ?? checkRowId(db, orgId, change, current)
+}
+
+/** A row every device names by itself must have the id of the workspace, person and date it is about (sync/ids.ts). */
+async function checkRowId(db: Db, orgId: string, change: Change, current: RowState | null): Promise<Outcome | null> {
+  // A delete of a row the server never had carries no fields to name it by.
+  if (change.op === 'delete' && !current) return null
+  const merged = flatten(change.table, { ...(current?.fields ?? {}), ...(change.fields ?? {}) })
+  // Whether the table's ids are derived does not depend on the workspace; most are not, and need no lookup.
+  if (orgRowId(change.table, orgId, merged) === null) return null
+  const workspace = await orgWorkspaceId(db, orgId)
+  return workspace && orgRowId(change.table, workspace, merged) === change.rowId.toLowerCase() ? null : { status: 'rejected', reason: 'forbidden_field' }
+}
+
+async function checkRights(
   db: Db,
   actor: Actor,
   orgId: string,
@@ -402,6 +418,12 @@ async function limited<T extends { workspaceId: string; table: string; fields: R
   let departments = known.get(owner)
   if (!departments) {
     departments = await departmentsOf(db, orgId, owner)
+    // The times of someone who has left are kept, but nobody knows any more which department's rules covered them: the
+    // strictest of all of them does, so leaving never shows more of a person than before.
+    if (departments.length === 0) {
+      const member = await db.select({ id: schema.kcOrgMember.userId }).from(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, owner)))
+      if (member.length === 0) departments = rows.flatMap((r) => (r.groupPath === null ? [] : [r.groupPath]))
+    }
     known.set(owner, departments)
   }
   const { managerVisibility } = effective(rows, departments)

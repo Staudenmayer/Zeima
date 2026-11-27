@@ -11,6 +11,11 @@
 //! what identifies the row (`rule`). Local ids do not change; `sync_alias`
 //! maps between the two, and references to such rows (an absence's type) are
 //! translated on the way out and in.
+//!
+//! In an organization's workspace many people have such rows, so there the id
+//! names the workspace and the person too (`org_canonical_for`). The server
+//! computes the same (`server/src/sync/ids.ts`, vectors in
+//! `packages/shared-fixtures/sync/ids.json`) and refuses any other.
 
 use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
@@ -60,6 +65,76 @@ pub fn canonical_for(table: &str, local_id: &str, fields: Option<&Map<String, Va
     Uuid::new_v5(&NAMESPACE, name.as_bytes()).to_string()
 }
 
+/// The canonical id of a row of an organization's workspace. `user` is the row's own `userId` (`None`: the
+/// organization's default); absence types are the organization's whatever is passed.
+pub fn org_canonical_for(
+    table: &str,
+    workspace_id: &str,
+    user: Option<&str>,
+    local_id: &str,
+    fields: Option<&Map<String, Value>>,
+) -> String {
+    let rule = rule(table);
+    if rule == Rule::Plain {
+        return local_id.to_string();
+    }
+    let user = match user {
+        Some(user) if table != "absence_type" && !user.is_empty() => user.to_ascii_lowercase(),
+        _ => "org".to_string(),
+    };
+    let mut name = format!("{table}:ws={}:user={user}", workspace_id.to_ascii_lowercase());
+    if let Rule::ByField(field) = rule {
+        match fields.and_then(|f| f.get(field)).and_then(Value::as_str) {
+            Some(value) if !value.is_empty() => name.push_str(&format!(":{field}={value}")),
+            _ => return local_id.to_string(),
+        }
+    }
+    Uuid::new_v5(&NAMESPACE, name.as_bytes()).to_string()
+}
+
+/// The canonical id of a local row that is about to be sent: from what the change says (`payload`), and for what
+/// it does not say (a delete says nothing) from the row itself. `org` is the shared workspace the change belongs to.
+pub async fn canonical_for_row(
+    conn: &mut SqliteConnection,
+    org: Option<&str>,
+    table: &str,
+    local_id: &str,
+    payload: Option<&Map<String, Value>>,
+) -> Result<String> {
+    let rule = rule(table);
+    if rule == Rule::Plain {
+        return Ok(local_id.to_string());
+    }
+    // The column names are fixed per table.
+    let (user_column, key_column) = match table {
+        "work_schedule" => ("user_id", "valid_from"),
+        "absence_type" => ("NULL", "key"),
+        _ => ("user_id", "NULL"),
+    };
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {user_column}, {key_column} FROM {table} WHERE id = ?"
+    )))
+    .bind(local_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (row_user, row_key) = row.unwrap_or_default();
+    let mut fields = payload.cloned().unwrap_or_default();
+    if let (Rule::ByField(field), Some(key)) = (rule, row_key) {
+        fields.entry(field).or_insert(Value::String(key));
+    }
+    Ok(match org {
+        Some(workspace) => {
+            let user = fields
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(row_user);
+            org_canonical_for(table, workspace, user.as_deref(), local_id, Some(&fields))
+        }
+        None => canonical_for(table, local_id, Some(&fields)),
+    })
+}
+
 pub async fn canonical_of_local(
     conn: &mut SqliteConnection,
     table: &str,
@@ -97,6 +172,13 @@ pub async fn remember(
     canonical_id: &str,
 ) -> Result<()> {
     if local_id == canonical_id {
+        // The row stands for itself again: an older pairing no longer holds.
+        sqlx::query("DELETE FROM sync_alias WHERE table_name = ? AND (local_id = ? OR canonical_id = ?)")
+            .bind(table)
+            .bind(local_id)
+            .bind(canonical_id)
+            .execute(&mut *conn)
+            .await?;
         return Ok(());
     }
     sqlx::query("DELETE FROM sync_alias WHERE table_name = ? AND (local_id = ? OR canonical_id = ?)")
@@ -201,6 +283,24 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn organization_ids_match_the_shared_vectors() {
+        const VECTORS: &str = include_str!("../../../../packages/shared-fixtures/sync/ids.json");
+        let file: Value = serde_json::from_str(VECTORS).expect("ids.json");
+        for vector in file["vectors"].as_array().expect("vectors") {
+            let table = vector["table"].as_str().unwrap();
+            let fields = vector["fields"].as_object();
+            let got = org_canonical_for(
+                table,
+                vector["workspaceId"].as_str().unwrap(),
+                fields.and_then(|f| f.get("userId")).and_then(Value::as_str),
+                "own",
+                fields,
+            );
+            assert_eq!(got, vector["id"].as_str().unwrap_or("own"), "{vector}");
+        }
     }
 
     #[test]

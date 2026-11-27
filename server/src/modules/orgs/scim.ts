@@ -16,7 +16,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify'
 import { Type } from 'typebox'
 import type { Config } from '../../config.ts'
 import { type Db, schema } from '../../db/index.ts'
-import { lockPushOrder } from '../../db/locks.ts'
+import { lockOrgWorkspaces } from '../../db/locks.ts'
 import type { KeycloakAdmin } from '../../keycloak/admin.ts'
 import { SECURITY } from '../../plugins/auth.ts'
 import { authorize } from '../../plugins/authz.ts'
@@ -24,7 +24,8 @@ import { HttpProblem, problems } from '../../plugins/errors.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership } from './roles.ts'
 import { signOutNow } from './reconcile.ts'
-import { audit, listMembers, type MemberRow, purgeMemberOrgData, requireSeat, seatUsage, withOwnerLock } from './service.ts'
+import { announceOrgChanges, closeOpenWork } from '../../sync/open-work.ts'
+import { audit, listMembers, type MemberRow, requireSeat, seatUsage, withOwnerLock, withOrganization } from './service.ts'
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) })
 const USER = 'urn:ietf:params:scim:schemas:core:2.0:User'
@@ -205,10 +206,12 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
       const db = database()
       if ((await view(orgId)).tokens.length >= 5) throw new HttpProblem(409, 'conflict', 'an organization can have five keys; remove one first')
       const token = `zscim_${randomBytes(32).toString('base64url')}`
-      const [row] = await db
-        .insert(schema.scimToken)
-        .values({ orgId, name: request.body.name, hash: hashToken(token), hint: token.slice(0, 10), createdBy: user.id, createdAt: Date.now() })
-        .returning({ id: schema.scimToken.id })
+      const [row] = await withOrganization(db, orgId, (tx) =>
+        tx
+          .insert(schema.scimToken)
+          .values({ orgId, name: request.body.name, hash: hashToken(token), hint: token.slice(0, 10), createdBy: user.id, createdAt: Date.now() })
+          .returning({ id: schema.scimToken.id }),
+      )
       await audit(db, { orgId, actorId: user.id, action: 'scim.token.create', target: row!.id, detail: { name: request.body.name } })
       return reply.code(201).send({ id: row!.id, token })
     },
@@ -324,17 +327,21 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
       }
 
       /**
-       * Takes the person out of Keycloak and the mirror under the organization lock (then the push lock), like the route
+       * Takes the person out of Keycloak and the mirror under the organization lock (then the workspace lock), like the route
        * that removes a member, so a check against Keycloak that read the list before the removal cannot put them back.
        */
-      const removeFromOrganization = (orgId: string, userId: string) =>
-        withOwnerLock(database(), orgId, async (tx) => {
+      const removeFromOrganization = async (orgId: string, userId: string, detail: object) => {
+        const closed = await withOwnerLock(database(), orgId, async (tx) => {
           await keycloak().removeMember(orgId, userId)
-          await lockPushOrder(tx)
+          await lockOrgWorkspaces(tx, orgId)
           await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
           await tx.execute(sql`delete from kc_group_member where user_id = ${userId} and group_id in (select id from kc_group where org_id = ${orgId})`)
-          await purgeMemberOrgData(tx, orgId, userId)
+          await audit(tx, { orgId, actorId: null, action: 'member.remove', target: userId, detail })
+          // Last before the commit: it takes the push lock.
+          return closeOpenWork(tx, orgId, [userId], app.log)
         })
+        if (closed > 0) await announceOrgChanges(app, database(), orgId)
+      }
 
       const apply = async (orgId: string, m: MemberRow, changes: Changes, key: string | undefined): Promise<'removed' | 'changed'> => {
         const db = database()
@@ -352,9 +359,8 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
         if (changes.active === false && m.active && (await belongsElsewhere(orgId, m.id))) {
           // The account is also somebody else's (another organization, or the person's own); switching it off
           // would lock them out of those too. Taking them out of this organization ends this organization's access.
-          await removeFromOrganization(orgId, m.id)
+          await removeFromOrganization(orgId, m.id, { via: 'scim', key, reason: 'deactivated, account belongs to other organizations' })
           forgetMembership(m.id)
-          await audit(db, { orgId, actorId: null, action: 'member.remove', target: m.id, detail: { via: 'scim', key, reason: 'deactivated, account belongs to other organizations' } })
           return 'removed' as const
         }
         if (changes.active === true && !m.active) {
@@ -378,13 +384,13 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
             await kc.setEnabled(m.id, active)
             await tx.update(schema.kcUser).set({ active }).where(eq(schema.kcUser.id, m.id))
             if (active) await tx.delete(schema.logoutPending).where(eq(schema.logoutPending.userId, m.id))
+            await audit(tx, { orgId, actorId: null, action: active ? 'member.reactivate' : 'member.deactivate', target: m.id, detail: { via: 'scim', key } })
           })
           forgetAccount(m.id)
           if (!active) {
             const retry = await signOutNow(db, kc, m.id, { log: (msg, err) => app.log.warn({ err }, msg) })
             if (retry !== null) await app.reconciler?.queue.enqueue([orgId], retry).catch(() => {})
           }
-          await audit(db, { orgId, actorId: null, action: active ? 'member.reactivate' : 'member.deactivate', target: m.id, detail: { via: 'scim', key } })
         }
         return 'changed'
       }
@@ -458,7 +464,7 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
         if (existing) {
           // The address already has an account that this organization did not create: it does not get pulled in
           // without the person's say. They are invited, and join when they accept.
-          const [row] = await db.insert(schema.orgInvitation).values({ orgId, email, role: 'member', createdAt: Date.now() }).onConflictDoNothing().returning({ id: schema.orgInvitation.id })
+          const [row] = await withOwnerLock(db, orgId, (tx) => tx.insert(schema.orgInvitation).values({ orgId, email, role: 'member', createdAt: Date.now() }).onConflictDoNothing().returning({ id: schema.orgInvitation.id }))
           if (row) {
             await kc.invite(orgId, email).catch(async (err: unknown) => {
               await db.delete(schema.orgInvitation).where(eq(schema.orgInvitation.id, row.id))
@@ -484,10 +490,10 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
             .values({ id: created, email, displayName, active: enabled })
             .onConflictDoUpdate({ target: schema.kcUser.id, set: { email, active: enabled, ...(displayName ? { displayName } : {}) } })
           await tx.insert(schema.kcOrgMember).values({ orgId, userId: created, role: 'member' }).onConflictDoNothing()
+          await audit(tx, { orgId, actorId: null, action: 'member.join', target: created, detail: { role: 'member', via: 'scim', key: request.scimKey } })
           return created
         })
         forgetMembership(userId)
-        await audit(db, { orgId, actorId: null, action: 'member.join', target: userId, detail: { role: 'member', via: 'scim', key: request.scimKey } })
         return reply.header('location', `${baseUrl}/Users/${userId}`).code(201).type('application/scim+json').send(toScim(await member(orgId, userId), baseUrl))
       })
 
@@ -508,10 +514,8 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
         const orgId = orgOf(request)
         const m = await member(orgId, request.params.id)
         await changeable(orgId, m)
-        const db = database()
-        await removeFromOrganization(orgId, m.id)
+        await removeFromOrganization(orgId, m.id, { via: 'scim', key: request.scimKey })
         forgetMembership(m.id)
-        await audit(db, { orgId, actorId: null, action: 'member.remove', target: m.id, detail: { via: 'scim', key: request.scimKey } })
         return reply.code(204).send(null)
       })
     },

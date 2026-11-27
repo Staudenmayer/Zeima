@@ -35,6 +35,7 @@ import { docsPlugin } from './plugins/docs.ts'
 import { errorsPlugin } from './plugins/errors.ts'
 import { metricsPlugin } from './plugins/metrics.ts'
 import { securityPlugin } from './plugins/security.ts'
+import { heartbeatPlugin, type HeartbeatTiming } from './plugins/heartbeat.ts'
 
 export interface AppOptions {
   logger?: FastifyServerOptions['logger']
@@ -64,6 +65,10 @@ export interface AppOptions {
   presenceTiming?: Partial<PresenceTiming>
   /** Timing of the reconcile queue and the nightly check (tests make them short); `autostart` starts the poll, the lease and the nightly timer (the server does). */
   reconcileTiming?: Partial<ReconcileTiming>
+  /** Timing of the replica heartbeat that divides the rate limits; `autostart` starts it (the server does). */
+  heartbeatTiming?: Partial<HeartbeatTiming>
+  /** For tests: runs in a parallel push after its rows are written and before they are numbered. */
+  syncBeforeStamp?: (workspaceId: string) => Promise<void>
 }
 
 export async function buildApp(config: Config, options: AppOptions = {}) {
@@ -92,6 +97,7 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
 
   guardInternalPaths(app, config.internalPort)
   await app.register(errorsPlugin)
+  await app.register(heartbeatPlugin, { config, db: options.db, timing: options.heartbeatTiming })
   await app.register(securityPlugin, { config })
   // Before the routes: it collects them through onRoute.
   await app.register(docsPlugin, { config })
@@ -148,13 +154,14 @@ export async function buildApp(config: Config, options: AppOptions = {}) {
   await app.register(
     async (v1) => {
       await v1.register(meRoutes)
-      await v1.register(orgRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
+      const rateDivisor = () => app.replicas.divisor()
+      await v1.register(orgRoutes, { rateDivisor })
       await v1.register(ssoRoutes, { config, ...(options.dnsTxt && { txt: options.dnsTxt }), ...(options.dnsResolver && { resolver: options.dnsResolver }), ...(options.ssoFetch && { fetchMetadata: options.ssoFetch }) })
       await v1.register(scimRoutes, { config })
       await v1.register(addonRoutes, { config })
       await v1.register(jurisdictionRoutes, { config })
       await v1.register(internalRoutes, { config })
-      await v1.register(syncRoutes, { rateDivisor: config.rateLimitReplicaDivisor })
+      await v1.register(syncRoutes, { rateDivisor, parallelPush: config.syncParallelPush, beforeStamp: options.syncBeforeStamp })
       await v1.register(licensingRoutes)
       // Offline licenses are for self-hosted installs; the cloud has billing.
       if (config.deploymentMode === 'self_hosted' || options.documentAll) await v1.register(licenseRoutes)

@@ -42,7 +42,7 @@ spec:
       initContainers:
         - name: wait-for-database
           image: {{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag }}
-          command: ["sh", "-c", "until pg_isready -h {{ include "zeima.dbHost" . }} -p {{ .Values.externalDatabase.port }}; do echo waiting for the database; sleep 2; done"]
+          command: ["sh", "-c", "until pg_isready -h {{ include "zeima.directDbHost" . }} -p {{ include "zeima.directDbPort" . }}; do echo waiting for the database; sleep 2; done"]
           resources:
             requests: { cpu: 10m, memory: 16Mi }
       containers:
@@ -55,7 +55,7 @@ spec:
             - name: KC_BOOTSTRAP_ADMIN_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ include "zeima.secretName" . }}, key: keycloak-admin-password } }
             - { name: KC_DB, value: postgres }
-            - { name: KC_DB_URL, value: {{ printf "jdbc:postgresql://%s:%v/%s" (include "zeima.dbHost" .) .Values.externalDatabase.port .Values.externalDatabase.keycloak.database | quote }} }
+            - { name: KC_DB_URL, value: {{ printf "jdbc:postgresql://%s:%v/%s" (include "zeima.directDbHost" .) (include "zeima.directDbPort" .) .Values.externalDatabase.keycloak.database | quote }} }
             - { name: KC_DB_POOL_MAX_SIZE, value: {{ .Values.keycloak.dbPoolMax | quote }} }
             - { name: KC_DB_USERNAME, value: {{ .Values.externalDatabase.keycloak.user | quote }} }
             - name: KC_DB_PASSWORD
