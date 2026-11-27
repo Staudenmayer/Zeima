@@ -92,6 +92,8 @@ pub enum Reason {
     WorkspaceFull,
     /// Too many changes of this kind for now (switching who sees a project): kept, and sent again later.
     RateLimited,
+    /// Made before the person was removed from the organization and came back.
+    BeforeJoin,
 }
 
 impl Reason {
@@ -108,6 +110,7 @@ impl Reason {
             Reason::RoomTaken => "The room is booked at that time. Pick another room or time.",
             Reason::ClockAhead => "This device's clock is ahead of the server's. Correct the date and time, then change it again.",
             Reason::RateLimited => "Too many changes of this kind for now. It will be sent again later.",
+            Reason::BeforeJoin => "This change was made before you rejoined the organization, so it was not taken. Make it again if it is still wanted.",
             Reason::WorkspaceFull => "This workspace is full: the server accepts no new records. Delete old ones or ask your administrator.",
         }
     }

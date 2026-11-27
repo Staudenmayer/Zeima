@@ -20,7 +20,8 @@ import { forgetMembership, forgetMemberships, forgetOrganizationMemberships, for
 import { lockOrgWorkspaces } from '../../db/locks.ts'
 import { freeBusy } from '../../meetings/freebusy.ts'
 import { roomBookings } from '../../meetings/rooms.ts'
-import { audit, auditEntries, avatarsOf, createOrganization, deleteOrganization, memberOf, ownerCount, pendingInvitations, requireSeat, seatUsage, sharingGroups, listMembers, withOwnerLock } from './service.ts'
+import { announceOrgChanges, closeOpenWork } from '../../sync/open-work.ts'
+import { audit, auditEntries, avatarsOf, createOrganization, deleteOrganization, memberOf, ownerCount, pendingInvitations, requireSeat, seatUsage, sharingGroups, listMembers, withOwnerLock, withOrganization, lockJob } from './service.ts'
 
 /** A role: a built-in one's name (`admin`) or the id of one the organization made. */
 const Role = Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9-]+$' })
@@ -59,6 +60,11 @@ async function outranks(db: Db, actor: Actor, orgId: string, targetRole: string)
   const target = await roleOf(db, orgId, targetRole)
   if (!target) return true
   return covers(mine.permissions, target.permissions) && !covers(target.permissions, mine.permissions)
+}
+
+/** The job description a row is about to refer to, held until the transaction ends (see `lockJob`). */
+async function requireJob(tx: Db, orgId: string, jobId: string | null | undefined) {
+  if (jobId && !(await lockJob(tx, orgId, jobId))) throw new HttpProblem(404, 'not_found', 'no such job description')
 }
 
 /** The departments and the job description must belong to the organization. */
@@ -342,7 +348,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       if (userId !== actor.user.id && !(await outranks(db, actor, orgId, target.role))) {
         throw new HttpProblem(403, 'forbidden', 'this person has the same or more permissions than you; only an owner removes them')
       }
-      await withOwnerLock(db, orgId, async (tx) => {
+      const closed = await withOwnerLock(db, orgId, async (tx) => {
         const now = await memberOf(tx, orgId, userId)
         if (now?.role === 'owner' && (await ownerCount(tx, orgId)) <= 1) {
           throw new HttpProblem(409, 'last_owner', 'an organization needs at least one owner; make someone else an owner first, or delete the organization')
@@ -353,8 +359,11 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
         await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
         await tx.execute(sql`delete from kc_group_member where user_id = ${userId} and group_id in (select id from kc_group where org_id = ${orgId})`)
         await audit(tx, { orgId, actorId: actor.user.id, action: userId === actor.user.id ? 'member.leave' : 'member.remove', target: userId })
+        // Last before the commit: it takes the push lock.
+        return closeOpenWork(tx, orgId, [userId], request.log)
       })
       forgetMembership(userId)
+      if (closed > 0) await announceOrgChanges(app, db, orgId)
       return reply.code(204).send(null)
     },
   )
@@ -424,6 +433,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       // Counting the seats and taking one is a single step: two invitations at once must not both see a free seat.
       const [row] = await withOwnerLock(db, orgId, async (tx) => {
         requireSeat(limit, await seatUsage(tx, orgId))
+        await requireJob(tx, orgId, jobId)
         return tx
           .insert(schema.orgInvitation)
           .values({ orgId, email, role, groupIds, jobId, invitedBy: actor.user.id, createdAt: Date.now() })
@@ -469,11 +479,14 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       if (groupIds?.length && scopeOf(invitingActor, 'group.manage') !== 'org') throw new HttpProblem(403, 'forbidden', 'not allowed: group.manage')
       if (request.body.jobId && scopeOf(invitingActor, 'job.edit') !== 'org') throw new HttpProblem(403, 'forbidden', 'not allowed: job.edit')
       await checkDepartmentsAndJob(db, orgId, groupIds ?? [], request.body.jobId ?? null)
-      const [row] = await db
-        .update(schema.orgInvitation)
-        .set({ ...(groupIds ? { groupIds } : {}), ...(request.body.jobId !== undefined ? { jobId: request.body.jobId } : {}) })
-        .where(and(eq(schema.orgInvitation.id, invitationId), eq(schema.orgInvitation.orgId, orgId), isNull(schema.orgInvitation.acceptedAt)))
-        .returning()
+      const [row] = await db.transaction(async (tx) => {
+        await requireJob(tx as unknown as Db, orgId, request.body.jobId)
+        return tx
+          .update(schema.orgInvitation)
+          .set({ ...(groupIds ? { groupIds } : {}), ...(request.body.jobId !== undefined ? { jobId: request.body.jobId } : {}) })
+          .where(and(eq(schema.orgInvitation.id, invitationId), eq(schema.orgInvitation.orgId, orgId), isNull(schema.orgInvitation.acceptedAt)))
+          .returning()
+      })
       if (!row) throw new HttpProblem(404, 'not_found', 'invitation not found')
       return { id: row.id, email: row.email, role: row.role as 'admin' | 'manager' | 'member', groupIds: row.groupIds, jobId: row.jobId, createdAt: row.createdAt }
     },
@@ -839,7 +852,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       authorize(actorIn({ user: request.user! }, orgId), 'job.edit', { orgId })
       const id = randomUUID()
       try {
-        await database().insert(schema.orgJob).values({ id, orgId, name: request.body.name.trim(), description: request.body.description?.trim() ?? '' })
+        await withOrganization(database(), orgId, (tx) => tx.insert(schema.orgJob).values({ id, orgId, name: request.body.name.trim(), description: request.body.description?.trim() ?? '' }))
       } catch (err) {
         if (nameTaken(err)) throw new HttpProblem(409, 'conflict', 'a job description with this name exists')
         throw err
@@ -975,11 +988,10 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       const db = database()
       if (!(await memberOf(db, orgId, userId))) throw new HttpProblem(404, 'not_found', 'not a member of this organization')
       const { jobId } = request.body
-      if (jobId) {
-        const [job] = await db.select({ id: schema.orgJob.id }).from(schema.orgJob).where(and(eq(schema.orgJob.id, jobId), eq(schema.orgJob.orgId, orgId)))
-        if (!job) throw new HttpProblem(404, 'not_found', 'no such job description')
-      }
-      await db.update(schema.kcOrgMember).set({ jobId }).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
+      await db.transaction(async (tx) => {
+        await requireJob(tx as unknown as Db, orgId, jobId)
+        await tx.update(schema.kcOrgMember).set({ jobId }).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
+      })
       return reply.code(204).send(null)
     },
   )

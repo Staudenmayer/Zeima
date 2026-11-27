@@ -41,6 +41,28 @@ export async function audit(db: Db, entry: { orgId: string; actorId: string | nu
     from organization where id = ${entry.orgId} for key share`)
 }
 
+/**
+ * Runs `work` while the organization's row is held under a share lock, like `audit`: a deletion under way is waited
+ * for, and one that comes later waits for the commit. Throws `OrganizationGone` (404) if there is none. For writers of
+ * rows that belong to an organization and do not hold its owner lock.
+ */
+export async function withOrganization<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    const found = await tx.execute(sql`select 1 from organization where id = ${orgId} for key share`)
+    if (found.length === 0) throw new OrganizationGone()
+    return work(tx as unknown as Db)
+  })
+}
+
+/**
+ * Whether the organization has this job description, holding it under a share lock until the transaction ends: a row
+ * that is about to refer to it cannot lose it in between. `tx` must be a transaction.
+ */
+export async function lockJob(tx: Db, orgId: string, jobId: string): Promise<boolean> {
+  const found = await tx.execute(sql`select 1 from org_job where id = ${jobId} and org_id = ${orgId} for key share`)
+  return found.length > 0
+}
+
 /** The workspace the organization's shared data lives in (one per organization). Throws `OrganizationGone`. */
 export async function ensureOrgWorkspace(db: Db, orgId: string, name: string): Promise<string> {
   const now = Date.now()
@@ -330,9 +352,11 @@ export async function acceptInvitations(
             .where(and(eq(schema.kcGroup.orgId, invitation.orgId), inArray(schema.kcGroup.id, invitation.groupIds)))
         : []
       for (const g of groups) await kc.addToGroup(user.id, g.id)
+      // The invitation was read before the lock: its job description may have been deleted since.
+      const jobId = invitation.jobId && (await lockJob(tx, invitation.orgId, invitation.jobId)) ? invitation.jobId : null
       await tx
         .insert(schema.kcOrgMember)
-        .values({ orgId: invitation.orgId, userId: user.id, role, jobId: invitation.jobId })
+        .values({ orgId: invitation.orgId, userId: user.id, role, jobId })
         .onConflictDoNothing()
       for (const g of groups) await tx.insert(schema.kcGroupMember).values({ groupId: g.id, userId: user.id }).onConflictDoNothing()
       await tx.update(schema.orgInvitation).set({ acceptedAt: Date.now() }).where(eq(schema.orgInvitation.id, invitation.id))

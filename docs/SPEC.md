@@ -226,6 +226,8 @@ Pauses are first-class records, not holes in entries, so auto-pause decisions ca
 **Absence** — `user_id, type_id, start_date, end_date, half_day (am|pm|null), status (requested|approved|rejected), note`
 **AbsenceType** — `name, counts_as_work (bool), affects_vacation (bool), color` (vacation, sick, comp-time/Zeitausgleich, training, business trip)
 **Holiday** — `date, name, region, source (profile|custom)`. Generated from the active country profile's holiday rules (§5.13), plus user/org custom entries.
+In organization workspaces, rows every device names itself (work settings, schedules, the country selection, built-in absence types) have ids derived from the workspace, the person (`org` for the organization's own) and the start date or key; the server refuses others (`server/src/sync/ids.ts`).
+
 **JurisdictionSelection** — `workspace_id | group_id | user_id, profile_id (e.g. "AT"), region (e.g. "AT-9"), overrides_json, valid_from`. The most specific selection wins (user → group → workspace).
 **WorkLocation** — `user_id, date, location (office|home|remote|travel|off), office_id NULL, note` (planned and actual)
 **Office** — `name, address, tz`
@@ -352,7 +354,7 @@ Delivered as first-party **addons** (§5.12), not built into the app. The addon 
 - Invite by email (Keycloak Organizations invitations), deactivate (Keycloak user disabled, data kept), SSO and LDAP through Keycloak identity providers / user federation.
 - Fine-grained permission checks, e.g. "manager may read entries of members of their groups", are a policy layer in the API: `can(actor, action, resource)`. The rule table lives in `packages/shared-fixtures/permissions.yaml` and is shared with the desktop, which uses it only to hide or show UI. The server is authoritative.
 - Per-org policies: required tags, auto-pause defaults, whether members may edit locked days, presence visibility, manager visibility (`full` default · `hide_notes` · `totals_only`).
-- **Leaving.** A person who leaves or is removed (by an administrator, SCIM or a check against Keycloak) loses all access; their app removes the organization's workspace and says how many unsent changes were discarded. **Their time entries and pauses stay on the server for auditing**, as do their other records. Those who may read everybody's entries (organization-wide) still see them; a department's managers do not, as the person is in no department any more, and the strictest department rule about what managers see applies to them. Joining again gives the person their rows back. Deleting the organization deletes everything in its workspace.
+- **Leaving.** A person who leaves or is removed (by an administrator, SCIM or a check against Keycloak) loses all access; their app removes the organization's workspace and says how many unsent changes were discarded. **Their time entries and pauses stay on the server for auditing**, as do their other records, also after their account is deleted; their name and email remain in the server's copy of the user list, and the organization running the server decides how long records are kept, as its legal obligations require. At the removal the server ends their time entry and pause still running there (at that time, or at the start if later) as a change everyone pulls; turning someone away for lack of a seat and deactivating do not. A check that finds Keycloak listing no member at all removes nobody and logs it. After a **rejoin**, changes stamped more than two minutes before it are refused (`before_join`); a first join is not restricted. Known limit: a returning member who moves older local data into the organization has it refused, too; they have to make those changes again. Those who may read everybody's entries (organization-wide) still see them; a department's managers do not, as the person is in no department any more, and the strictest department rule about what managers see applies to them. Joining again gives the person their rows back. Deleting the organization deletes everything in its workspace.
 
 ### 5.10 Online Users (Org)
 - Presence over the server WebSocket. States: `online`, `tracking` (optionally with project, if the user allows it), `in_meeting`, `away` (idle/locked), `offline`.
@@ -607,7 +609,7 @@ German and English from day one (both exist). Dates and numbers use the user loc
 ## 11. Data Ownership & Export
 - Full export of all data as JSON plus CSV at any time, in every edition.
 - Import from CSV (generic), Toggl and Clockify (later), and Timeular CSV.
-- Deleting an account deletes server data within 30 days. Local data stays with the user.
+- Local data stays with the user. Deleting an account does not delete an organization's records: they are kept for auditing (§5.9, Leaving), also after the account is deleted, and the name and email remain in the server's copy of the user list. The organization running the server decides how long records are kept, as its legal obligations require. The server does not delete a deleted account's personal workspace by itself.
 
 ## 12. Privacy (GDPR / Works Council)
 - No screenshots, keystroke logging or app/URL tracking. Idle detection only reads "seconds since last input".

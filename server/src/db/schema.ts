@@ -233,12 +233,29 @@ export const kcOrgMember = pgTable(
     role: text('role').notNull(),
     /** The job description the person has (the organization defines them). */
     jobId: uuid('job_id').references(() => orgJob.id, { onDelete: 'set null' }),
+    /**
+     * When someone who had been removed came back (database clock, unix ms; set by a trigger, 0022): changes they made
+     * before it are refused. Null for everyone who joined for the first time.
+     */
+    joinedAt: ms('joined_at'),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.userId] }),
     // Requests look up a person's memberships.
     index('kc_org_member_user').on(t.userId),
   ],
+)
+
+/** Who was removed from an organization (kept by a trigger on `kc_org_member`, 0022): tells a rejoin from a first join. Owner only. */
+export const kcOrgRemoved = pgTable(
+  'kc_org_removed',
+  {
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.userId] })],
 )
 
 /** An invitation that has been sent and not yet accepted; the role is given when the invitee signs in. */
@@ -557,6 +574,10 @@ export const syncRow = pgTable(
     index('sync_row_workspace_seq').on(t.workspaceId, t.seq),
     // The rows a push has written but not numbered yet (SYNC_PARALLEL_PUSH); empty in every committed state.
     index('sync_row_unstamped').on(t.workspaceId).where(sql`${t.seq} = 0`),
+    // Running time entries and open pauses, by person: stopped when someone is removed (sync/open-work.ts).
+    index('sync_row_open')
+      .on(t.workspaceId, sql`lower(${t.fields} -> 'userId' ->> 'v')`)
+      .where(sql`${t.tableName} IN ('time_entry', 'pause') AND (CASE WHEN ${t.fields} ? 'span' THEN ${t.fields} -> 'span' -> 'v' ->> 'endAt' ELSE ${t.fields} -> 'endAt' ->> 'v' END) IS NULL`),
   ],
 )
 

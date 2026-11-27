@@ -12,6 +12,7 @@ import { isLockTimeout, lockOrgWorkspaces } from '../../db/locks.ts'
 import { forgetAccounts } from '../../plugins/identity.ts'
 import { forgetMemberships } from './roles.ts'
 import { OrganizationGone, OwnerLockBusy, withOwnerLock } from './service.ts'
+import { closeOpenWork } from '../../sync/open-work.ts'
 
 export interface ReconcileResult {
   members: number
@@ -34,6 +35,8 @@ export interface ReconcileOptions {
   /** Delay of the first retry of a failed sign-out, and the longest delay (doubling, jittered). */
   retryBaseMs?: number
   retryCapMs?: number
+  /** After the commit of a check that stopped the timers of people it removed: their organization should pull. */
+  onWorkClosed?: (orgId: string) => Promise<void>
   /** Counters of what went wrong, for the replica's stats. */
   stats?: { logoutFailures: number; removeFailures: number }
   log?: (msg: string, err?: unknown) => void
@@ -109,6 +112,11 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     // organization) the value stored stays, and a follow-up check settles it.
     const stored = new Map<string, string>(snapshot.before.map((b) => [b.userId, b.version]))
     const [listed, roles, departments] = await Promise.all([kc.listMembers(orgId), kc.listRoleMembers(orgId), kc.listDepartments(orgId)])
+    // Nobody at all, of an organization that has members, is far more likely a fault of Keycloak (or of what it was
+    // asked) than everybody leaving: removing them would stop their timers and cut their access. Nothing is removed
+    // (no member, department or membership of one); the roles Keycloak names for members and its departments are
+    // still taken over. The ways of removing someone that name the person (the member routes, SCIM) are not affected.
+    const suspect = listed.length === 0 && memberCount > 0
     /** The `active` each listed person has after the write (the list's value, or the newer stored one when the compare failed). */
     const effective = new Map<string, boolean>()
     let staleList = false
@@ -120,10 +128,10 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
     const rows = users.map((u) => ({ user: u, role: roleOf(u.id, roles) ?? 'member' }))
 
     const ids = users.map((u) => u.id)
-    const idSet = new Set(ids)
+    const idSet = suspect ? knownBefore : new Set(ids)
     const gone = [...knownBefore].filter((id) => !idSet.has(id))
     const leaving = gone
-    await tx.transaction(async (tx) => {
+    const closed = await tx.transaction(async (tx) => {
       // Pushes finish first or see the memberships gone (only taken when somebody leaves).
       if (gone.length > 0) await lockOrgWorkspaces(tx, orgId, { timeoutMs: lockTimeoutMs })
       // Written after that lock: an audit row locks the organization's row, which a deletion holding the lock wants.
@@ -154,6 +162,12 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           .values({ orgId, userId: user.id, role })
           .onConflictDoUpdate({ target: [schema.kcOrgMember.orgId, schema.kcOrgMember.userId], set: { role } })
       }
+      if (suspect) {
+        for (const userId of knownBefore) {
+          const role = roleOf(userId, roles)
+          if (role) await tx.update(schema.kcOrgMember).set({ role }).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
+        }
+      }
       // Only the leavers of the snapshot (which the workspace lock above was taken for) are removed and announced; their
       // times stay on the server.
       // Someone who joined after the Keycloak read cannot be in the snapshot of this check: the writers that add members
@@ -163,7 +177,7 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
 
       // Departments: the same ids and paths as Keycloak, with their members.
       const groupIds = departments.map((d) => d.id)
-      await tx.delete(schema.kcGroup).where(and(eq(schema.kcGroup.orgId, orgId), groupIds.length ? notInArray(schema.kcGroup.id, groupIds) : undefined))
+      if (!suspect) await tx.delete(schema.kcGroup).where(and(eq(schema.kcGroup.orgId, orgId), groupIds.length ? notInArray(schema.kcGroup.id, groupIds) : undefined))
       for (const d of departments) {
         await tx
           .insert(schema.kcGroup)
@@ -171,14 +185,16 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
           .onConflictDoUpdate({ target: schema.kcGroup.id, set: { path: d.path } })
         // Only what differs is written: every written row makes devices pull everything again (`sync_epoch`).
         const members = d.memberIds.filter((m) => idSet.has(m))
-        await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, d.id), members.length ? notInArray(schema.kcGroupMember.userId, members) : undefined))
+        if (!suspect) await tx.delete(schema.kcGroupMember).where(and(eq(schema.kcGroupMember.groupId, d.id), members.length ? notInArray(schema.kcGroupMember.userId, members) : undefined))
         if (members.length) await tx.insert(schema.kcGroupMember).values(members.map((userId) => ({ groupId: d.id, userId }))).onConflictDoNothing()
       }
+      // Last before the commit: it takes the push lock.
+      return closeOpenWork(tx as unknown as Db, orgId, gone, { warn: (details: unknown, message?: string) => opts.log?.(message ?? 'sync', details) })
     })
-    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList }
+    return { users, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList, closed, suspect }
   }, { timeoutMs: lockTimeoutMs })
   // Announced after the commit, and only what changed: new, removed, another role, other departments.
-  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList } = done
+  const { users: listedUsers, rejected, idSet, leaving, snapshot, departments, rows, effective, staleList, closed, suspect } = done
   // The account state as stored after the write (a newer change made elsewhere wins over this check's older list).
   const users = listedUsers.map((u) => ({ ...u, enabled: effective.get(u.id) ?? u.enabled }))
   const knownNow = new Set(snapshot.before.map((b) => b.userId))
@@ -192,7 +208,12 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
   for (const { user, role } of rows) {
     if (!knownNow.has(user.id) || roleBefore.get(user.id) !== role || !sameGroups(groupsBefore.get(user.id), groupsAfter.get(user.id))) changed.add(user.id)
   }
+  if (suspect) {
+    opts.log?.(`Keycloak listed no member of ${orgId}, which has some: nobody was removed`, new Error('empty member list'))
+    for (const id of knownNow) changed.add(id)
+  }
   forgetMemberships(orgId, changed)
+  if (closed > 0) await opts.onWorkClosed?.(orgId)
   let signedOut = 0
   const accountsChanged: string[] = []
   const toSignOut = new Set<string>()
@@ -210,9 +231,9 @@ async function reconcileOnce(db: Db, kc: KeycloakAdmin, orgId: string, opts: Rec
   return {
     rejectedMembers: rejected.size,
     signedOut,
-    members: users.length,
+    members: suspect ? knownNow.size : users.length,
     addedMembers: [...now].filter((id) => !knownNow.has(id)).length,
-    removedMembers: [...knownNow].filter((id) => !now.has(id)).length,
+    removedMembers: leaving.length,
     groups: departments.length,
   }
 }

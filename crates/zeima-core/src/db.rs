@@ -100,6 +100,7 @@ impl Core {
 
     async fn init(pool: SqlitePool, clock: Arc<dyn Clock>) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
+        crate::repo::rekey_org_rows(&pool).await?;
         let device_id = match get_meta(&pool, "device_id").await? {
             Some(id) => id,
             None => {
@@ -338,8 +339,10 @@ impl Core {
             if *has_id != 0 {
                 for state in ["sync_state", "sync_conflict"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM {state} WHERE table_name = ?1 AND row_id IN (SELECT id FROM \"{table}\" WHERE workspace_id = ?2 \
-                         AND id NOT IN (SELECT row_id FROM change_log WHERE table_name = ?1 AND pushed_at IS NULL AND held_for IS NOT NULL))"
+                        "DELETE FROM {state} WHERE table_name = ?1 AND row_id IN (\
+                         SELECT coalesce((SELECT a.canonical_id FROM sync_alias a WHERE a.table_name = ?1 AND a.local_id = t.id), t.id) \
+                         FROM \"{table}\" t WHERE t.workspace_id = ?2 \
+                         AND t.id NOT IN (SELECT row_id FROM change_log WHERE table_name = ?1 AND pushed_at IS NULL AND held_for IS NOT NULL))"
                     )))
                     .bind(table)
                     .bind(workspace_id)

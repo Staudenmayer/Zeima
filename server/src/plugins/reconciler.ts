@@ -31,6 +31,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import type { Db } from '../db/index.ts'
 import { type ReconcileOptions, type ReconcileResult, ReconcileBusy, backoffMs, reconcileRun } from '../modules/orgs/reconcile.ts'
+import { announceOrgChanges } from '../sync/open-work.ts'
 import { HttpProblem } from './errors.ts'
 
 export interface ReconcileTiming {
@@ -301,6 +302,7 @@ export const reconcilerPlugin = fp(
       retryCapMs: t.retryCapMs,
       log,
       stats,
+      onWorkClosed: (id) => announceOrgChanges(app, db, id).catch((err: unknown) => log(`could not announce the changes of ${id}`, err)),
       requeue: (delayMs) => void queue.enqueue([orgId], delayMs).catch((err: unknown) => log(`could not queue ${orgId} again`, err)),
     })
 

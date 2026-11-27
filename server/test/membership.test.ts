@@ -36,7 +36,8 @@ describe.skipIf(!(await reachable()))('membership is taken from the database, no
     table: 'pause',
     rowId,
     op: 'upsert',
-    hlc: hlc(10),
+    // Made now: whoever was removed and came back sends nothing older (`before_join`).
+    hlc: hlc(Date.now()),
     fields: { userId, startAt: 1_800_000_000_000, endAt: 1_800_000_060_000 },
   })
 

@@ -92,7 +92,8 @@ export const licenseRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const db = database()
       await db.transaction(async (tx) => {
         if (orgId) {
-          const [org] = await tx.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, orgId))
+          // Under a share lock: a deletion under way is waited for, one that comes later waits for the commit.
+          const [org] = await tx.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, orgId)).for('key share')
           if (!org) throw new HttpProblem(400, 'invalid_license', 'the license is for an organization this server does not have')
         } else {
           await tx.insert(schema.kcUser).values({ id: claims.sub }).onConflictDoNothing()

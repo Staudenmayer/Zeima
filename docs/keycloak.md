@@ -128,7 +128,11 @@ provider the SCIM address (`<PUBLIC_URL>/v1/scim/v2`) and the key as secret toke
   well, it is **not** switched off (that would lock the person out of the other one):
   they are only taken out of this organization. Delete takes the person out of the
   organization (the account stays). Their time entries and pauses stay on the server for
-  auditing, also when a check finds a person gone from Keycloak. The seat limit applies to
+  auditing, also when a check finds a person gone from Keycloak (their account deleted, say;
+  the records stay after that too, with their name and email in the server's copy of the user
+  list, for as long as the organization running the server decides, as its legal obligations
+  require). A time entry or pause still running on the server ends at the removal. A check that finds
+  no member at all in an organization that has some removes nobody and logs it. The seat limit applies to
   creating people (409).
 
 ## Signing people out

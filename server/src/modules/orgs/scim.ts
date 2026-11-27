@@ -24,7 +24,8 @@ import { HttpProblem, problems } from '../../plugins/errors.ts'
 import { forgetAccount } from '../../plugins/identity.ts'
 import { forgetMembership } from './roles.ts'
 import { signOutNow } from './reconcile.ts'
-import { audit, listMembers, type MemberRow, requireSeat, seatUsage, withOwnerLock } from './service.ts'
+import { announceOrgChanges, closeOpenWork } from '../../sync/open-work.ts'
+import { audit, listMembers, type MemberRow, requireSeat, seatUsage, withOwnerLock, withOrganization } from './service.ts'
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) })
 const USER = 'urn:ietf:params:scim:schemas:core:2.0:User'
@@ -205,10 +206,12 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
       const db = database()
       if ((await view(orgId)).tokens.length >= 5) throw new HttpProblem(409, 'conflict', 'an organization can have five keys; remove one first')
       const token = `zscim_${randomBytes(32).toString('base64url')}`
-      const [row] = await db
-        .insert(schema.scimToken)
-        .values({ orgId, name: request.body.name, hash: hashToken(token), hint: token.slice(0, 10), createdBy: user.id, createdAt: Date.now() })
-        .returning({ id: schema.scimToken.id })
+      const [row] = await withOrganization(db, orgId, (tx) =>
+        tx
+          .insert(schema.scimToken)
+          .values({ orgId, name: request.body.name, hash: hashToken(token), hint: token.slice(0, 10), createdBy: user.id, createdAt: Date.now() })
+          .returning({ id: schema.scimToken.id }),
+      )
       await audit(db, { orgId, actorId: user.id, action: 'scim.token.create', target: row!.id, detail: { name: request.body.name } })
       return reply.code(201).send({ id: row!.id, token })
     },
@@ -327,14 +330,18 @@ export const scimRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async (
        * Takes the person out of Keycloak and the mirror under the organization lock (then the workspace lock), like the route
        * that removes a member, so a check against Keycloak that read the list before the removal cannot put them back.
        */
-      const removeFromOrganization = (orgId: string, userId: string, detail: object) =>
-        withOwnerLock(database(), orgId, async (tx) => {
+      const removeFromOrganization = async (orgId: string, userId: string, detail: object) => {
+        const closed = await withOwnerLock(database(), orgId, async (tx) => {
           await keycloak().removeMember(orgId, userId)
           await lockOrgWorkspaces(tx, orgId)
           await tx.delete(schema.kcOrgMember).where(and(eq(schema.kcOrgMember.orgId, orgId), eq(schema.kcOrgMember.userId, userId)))
           await tx.execute(sql`delete from kc_group_member where user_id = ${userId} and group_id in (select id from kc_group where org_id = ${orgId})`)
           await audit(tx, { orgId, actorId: null, action: 'member.remove', target: userId, detail })
+          // Last before the commit: it takes the push lock.
+          return closeOpenWork(tx, orgId, [userId], app.log)
         })
+        if (closed > 0) await announceOrgChanges(app, database(), orgId)
+      }
 
       const apply = async (orgId: string, m: MemberRow, changes: Changes, key: string | undefined): Promise<'removed' | 'changed'> => {
         const db = database()

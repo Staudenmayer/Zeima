@@ -25,7 +25,9 @@ use serde_json::Value;
 use sqlx::{Connection, Row, SqliteConnection};
 
 use super::sync_groups::{expand, group_payload};
-use super::sync_ids::{local_of_canonical, reference_in, remember, rule, Rule, REFERENCES};
+use super::sync_ids::{
+    canonical_of_local, local_of_canonical, org_canonical_for, reference_in, remember, rule, Rule, REFERENCES,
+};
 use super::sync_outbox::{is_local_field, SYNCED_TABLES};
 use crate::hlc;
 use crate::sync::{merge_state, RowState, Versioned};
@@ -587,6 +589,20 @@ impl Core {
         if let Some(local) = local_of_canonical(conn, table, canonical).await? {
             return Ok(local);
         }
+        // In a shared workspace the id names the person (and date) the row is about. Only a row whose id is the one
+        // its own fields give is looked for here; any other keeps the server's id.
+        let owner = merged.fields.get("userId").and_then(|f| f.v.as_str());
+        if self.ctx().shared && rule(table) != Rule::Plain {
+            let fields = merged
+                .fields
+                .iter()
+                .map(|(k, f)| (k.clone(), f.v.clone()))
+                .collect();
+            let expected = org_canonical_for(table, &self.ctx().workspace_id, owner, "", Some(&fields));
+            if expected != canonical {
+                return Ok(canonical.to_string());
+            }
+        }
         let by_field = match rule(table) {
             Rule::Plain => return Ok(canonical.to_string()),
             Rule::Singleton => None,
@@ -600,8 +616,10 @@ impl Core {
         if cols.contains("workspace_id") {
             sql.push_str(" AND workspace_id = ?");
         }
-        if cols.contains("user_id") && cols.not_null("user_id") {
-            sql.push_str(" AND user_id = ?");
+        // Whose row: in a shared workspace the one the row names (or nobody's), else this device's user.
+        let by_user = cols.contains("user_id") && (self.ctx().shared || cols.not_null("user_id"));
+        if by_user {
+            sql.push_str(" AND user_id IS ?");
         }
         if by_field.is_some() {
             // The column name comes from the rule table, not from the server.
@@ -615,14 +633,24 @@ impl Core {
         if cols.contains("workspace_id") {
             query = query.bind(self.ctx().workspace_id.clone());
         }
-        if cols.contains("user_id") && cols.not_null("user_id") {
-            query = query.bind(self.ctx().user_id.clone());
+        if by_user {
+            let user = if self.ctx().shared {
+                owner.map(str::to_string)
+            } else {
+                Some(self.ctx().user_id.clone())
+            };
+            query = query.bind(user);
         }
         if let Some((_, value)) = by_field {
             query = query.bind(value);
         }
         let local: Option<String> = query.fetch_optional(&mut *conn).await?;
-        Ok(local.unwrap_or_else(|| canonical.to_string()))
+        match local {
+            Some(local) => Ok(local),
+            // The local row of that id has moved on (a schedule whose start date changed here): it is not this one.
+            None if canonical_of_local(conn, table, canonical).await?.is_some() => Ok(crate::ids::new_id()),
+            None => Ok(canonical.to_string()),
+        }
     }
 
     /// Writes one row to its typed table. Returns whether anything changed.
@@ -718,6 +746,10 @@ impl Core {
                     }
                     continue;
                 }
+                // Whose they are is a column (below), not a setting.
+                if name == "userId" {
+                    continue;
+                }
                 settings.insert(name.clone(), field.v.clone());
             }
             values.push((
@@ -805,9 +837,20 @@ impl Core {
         // Rows of this user. (The country selection's user is NULL: it is the
         // workspace default.)
         // (In a shared workspace the row's own user came with it.)
+        // (In a shared workspace the row is its owner's, never this account's for lack of a better one: a row that
+        // is here keeps its owner when the owner did not change.)
         if cols.contains("user_id") && cols.not_null("user_id") && !values.iter().any(|(c, _)| c == "user_id")
         {
-            values.push(("user_id".into(), Bind::Text(self.ctx().user_id.clone())));
+            let owner = merged
+                .fields
+                .get("userId")
+                .and_then(|f| f.v.as_str())
+                .filter(|_| self.ctx().shared);
+            match owner {
+                Some(owner) => values.push(("user_id".into(), Bind::Text(owner.to_string()))),
+                None if self.ctx().shared && exists => {}
+                None => values.push(("user_id".into(), Bind::Text(self.ctx().user_id.clone()))),
+            }
         }
         // Other people's rows name users this device has not met.
         if let Some((_, Bind::Text(owner))) = values.iter().find(|(c, _)| c == "user_id") {

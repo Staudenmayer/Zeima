@@ -155,6 +155,13 @@
       "when": 1795792618094,
       "tag": "0021_sync_resync",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1795798160473,
+      "tag": "0022_ids_removal",
+      "breakpoints": true
     }
   ]
 }

@@ -7,6 +7,7 @@
   "exports": {
     "./permissions.yaml": "./permissions.yaml",
     "./sync/merge.json": "./sync/merge.json",
+    "./sync/ids.json": "./sync/ids.json",
     "./entitlement/vectors.json": "./entitlement/vectors.json",
     "./entitlement/dev-key.json": "./entitlement/dev-key.json",
     "./addons/vectors.json": "./addons/vectors.json"

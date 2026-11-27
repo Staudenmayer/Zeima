@@ -11,7 +11,9 @@ use serde_json::Value;
 use sqlx::Row;
 
 use super::sync_groups::group_payload;
-use super::sync_ids::{canonical_for, canonical_of_local, reference_out, remember, REFERENCES};
+use super::sync_ids::{
+    canonical_for_row, canonical_of_local, reference_out, remember, rule, Rule, REFERENCES,
+};
 use crate::sync::{merge, Actor, Change, Op, Outcome, Reason, RowState};
 use crate::{Core, Result};
 
@@ -67,12 +69,23 @@ pub struct Outbox {
     seqs: Vec<i64>,
     /// The log row each of `changes` came from.
     sources: Vec<i64>,
+    /// Rows that now stand for another canonical id (a schedule moved to another start date), noted once the server
+    /// has answered, so that a push that fails sends the delete of the old one again.
+    renames: Vec<Rename>,
 }
 
 impl Outbox {
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
     }
+}
+
+#[derive(Debug)]
+struct Rename {
+    table: String,
+    local_id: String,
+    canonical: String,
+    source: i64,
 }
 
 fn parse_state(text: &str) -> Result<RowState> {
@@ -217,9 +230,9 @@ impl Core {
             let op: String = row.get("op");
             let hlc: String = row.get("hlc");
             let payload: Option<String> = row.get("payload");
-            outbox.seqs.push(seq);
             // A row the account may no longer see: nothing done to it here goes out.
             if row.get::<bool, _>("pruned") {
+                outbox.seqs.push(seq);
                 continue;
             }
             let local_id = row_id.clone();
@@ -230,15 +243,82 @@ impl Core {
                 ("delete", _) | (_, None) => Value::Null,
                 (_, Some(text)) => serde_json::from_str(text)?,
             };
-            let row_id = if op == "delete" {
-                canonical_of_local(&mut conn, &table, &row_id)
-                    .await?
-                    .unwrap_or(row_id)
+            let org = self.ctx().shared.then(|| self.ctx().workspace_id.clone());
+            // The canonical id the row stood for until now, if this change moves it to another.
+            let mut left = None;
+            let row_id = if rule(&table) == Rule::Plain {
+                row_id
             } else {
-                let canonical = canonical_for(&table, &row_id, payload.as_object());
-                remember(&mut conn, &table, &row_id, &canonical).await?;
-                canonical
+                let moved = outbox
+                    .renames
+                    .iter()
+                    .rev()
+                    .find(|r| r.table == table && r.local_id == local_id)
+                    .map(|r| r.canonical.clone());
+                let before = match moved {
+                    Some(moved) => Some(moved),
+                    None => canonical_of_local(&mut conn, &table, &local_id).await?,
+                };
+                if op == "delete" {
+                    match before {
+                        Some(before) => before,
+                        None => canonical_for_row(&mut conn, org.as_deref(), &table, &local_id, None).await?,
+                    }
+                } else {
+                    let canonical =
+                        canonical_for_row(&mut conn, org.as_deref(), &table, &local_id, payload.as_object())
+                            .await?;
+                    // A row without an alias that the server knows by its own id stands for that.
+                    let before = match before {
+                        Some(before) => Some(before),
+                        None => load_state(&mut conn, &table, &local_id)
+                            .await?
+                            .map(|_| local_id.clone()),
+                    };
+                    left = before.filter(|b| *b != canonical);
+                    if left.is_none() {
+                        remember(&mut conn, &table, &local_id, &canonical).await?;
+                    }
+                    canonical
+                }
             };
+            // The old row goes first, or both would count (two schedules where one was moved).
+            let old = match &left {
+                Some(old) => {
+                    let known = match working.get(&(table.clone(), old.clone())) {
+                        Some(known) => known.clone(),
+                        None => load_state(&mut conn, &table, old).await?,
+                    };
+                    known.filter(RowState::is_live).map(|known| (old.clone(), known))
+                }
+                None => None,
+            };
+            // Both go in the same batch.
+            if old.is_some() && !outbox.seqs.is_empty() && outbox.changes.len() as i64 + 2 > limit {
+                break;
+            }
+            outbox.seqs.push(seq);
+            if left.is_some() {
+                outbox.renames.push(Rename {
+                    table: table.clone(),
+                    local_id: local_id.clone(),
+                    canonical: row_id.clone(),
+                    source: seq,
+                });
+            }
+            if let Some((old, known)) = old {
+                let change = Change {
+                    table: table.clone(),
+                    row_id: old.clone(),
+                    op: Op::Delete,
+                    hlc: hlc.clone(),
+                    fields: BTreeMap::new(),
+                };
+                let (next, _) = merge(Some(&known), &change, Actor { manager: true });
+                working.insert((table.clone(), old), Some(next));
+                outbox.changes.push(change);
+                outbox.sources.push(seq);
+            }
             wire_payload(&mut conn, &table, &mut payload).await?;
 
             let key = (table.clone(), row_id.clone());
@@ -269,7 +349,12 @@ impl Core {
                     fields: BTreeMap::new(),
                 }
             } else {
-                let fields = changed_fields(&payload, known.as_ref(), self.ctx().shared);
+                // A row every device names itself that is deleted there comes back whole: sending only what differs
+                // could send nothing, and it would stay deleted.
+                let base = known
+                    .as_ref()
+                    .filter(|s| rule(&table) == Rule::Plain || s.is_live());
+                let fields = changed_fields(&payload, base, self.ctx().shared);
                 if fields.is_empty() {
                     continue;
                 }
@@ -358,6 +443,9 @@ impl Core {
             .bind(serde_json::to_string(&next)?)
             .execute(&mut *tx)
             .await?;
+        }
+        for rename in outbox.renames.iter().filter(|r| !waiting.contains(&r.source)) {
+            remember(&mut tx, &rename.table, &rename.local_id, &rename.canonical).await?;
         }
         let now = self.now_ms();
         for seq in outbox.seqs.iter().filter(|s| !waiting.contains(s)) {

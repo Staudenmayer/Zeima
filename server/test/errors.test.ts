@@ -19,6 +19,10 @@ describe('problem responses', () => {
     app.get('/test/crash', { config: { public: 'test' }, schema: { hide: true } }, async () => {
       throw new Error('secret database detail')
     })
+    app.get('/test/gone', { config: { public: 'test' }, schema: { hide: true } }, async () => {
+      // What the driver and drizzle make of a foreign key violation.
+      throw new Error('Failed query', { cause: Object.assign(new Error('violates foreign key constraint'), { code: '23503' }) })
+    })
     await app.ready()
   })
   afterAll(() => app.close())
@@ -48,6 +52,12 @@ describe('problem responses', () => {
     const res = await app.inject({ method: 'GET', url: '/test/crash' })
     expect(res.statusCode).toBe(500)
     expect(res.json()).toEqual({ type: 'about:blank', title: 'Internal Server Error', status: 500, code: 'internal' })
+  })
+
+  it('answers a row deleted meanwhile (foreign key violation) as a conflict', async () => {
+    const res = await app.inject({ method: 'GET', url: '/test/gone' })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ code: 'conflict' })
   })
 
   it('answers unknown routes with not_found', async () => {

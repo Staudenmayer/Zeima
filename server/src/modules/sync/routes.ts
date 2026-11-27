@@ -16,7 +16,6 @@
 // the setting off it holds that lock for its whole transaction, as before.
 
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox'
-import type { FastifyBaseLogger } from 'fastify'
 import { and, asc, eq, getTableColumns, gt, inArray, sql } from 'drizzle-orm'
 import { Type } from 'typebox'
 import { callerOf, type Db, schema, withUser } from '../../db/index.ts'
@@ -32,11 +31,15 @@ import { SECURITY } from '../../plugins/auth.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
 import { perReplica, Quota, SHARED_QUOTAS, SharedQuota } from '../../plugins/quota.ts'
 import { typesAcceptable } from '../../sync/schema.ts'
+import { loadRow, rowKey, saveRow, stampRows } from '../../sync/store.ts'
 import { ensureOrgWorkspace, OrganizationGone } from '../orgs/service.ts'
 import { publishChanges } from '../../plugins/bus.ts'
 import { checkOrgWrite, visibleToCaller } from './orgrules.ts'
 import { visibilityOf } from '../orgs/roles.ts'
 import { type Change, hlcWallMs, type Json, MAX_CLOCK_AHEAD_MS, merge, type Outcome, type RowState } from '../../sync/merge.ts'
+
+/** How far before a rejoin a change may be stamped and still count: device clocks are a little off. */
+export const REJOIN_TOLERANCE_MS = 2 * 60_000
 
 /** Tables that sync, all scoped to a workspace. */
 // Keep in step with SYNCED_TABLES in crates/zeima-core/src/repo/sync_outbox.rs.
@@ -160,67 +163,6 @@ async function orBusy<T>(lock: Promise<T>): Promise<T> {
   } catch (err) {
     if (isLockTimeout(err)) throw new HttpProblem(503, 'busy', 'the server is busy; try again shortly', { 'retry-after': '2' })
     throw err
-  }
-}
-
-/**
- * Numbers the rows this push wrote with `seq = 0`, in the order of `written` (the order of their last change, which is
- * the order pull hands them out in). Call it last, right before the commit: the push lock it takes is held until then,
- * so numbers become visible in their order. Every row of `written` must have been numbered, or the push fails. Another
- * unnumbered row of the workspace (no push commits one, so something else wrote it) is numbered along with them and
- * reported: pull then hands it out, and the workspace is not stuck.
- */
-async function stampRows(tx: Tx, workspaceId: string, written: ReadonlyMap<string, readonly [table: string, rowId: string]>, log: FastifyBaseLogger) {
-  await orBusy(lockPushOrder(tx, { timeoutMs: PUSH_LOCK_TIMEOUT_MS }))
-  // MATERIALIZED: the numbers are drawn once, in order (inline, a nested loop would draw them again for every row it
-  // rescans the subquery for). The update finds the rows by `ctid`, ours and locked until the commit: a join on the
-  // key is planned from an estimate of next to no unnumbered rows and compares every row with every other.
-  const stamped = (await tx.execute(sql`
-    with ordered as materialized (
-      select r.ctid as at
-      from sync_row r
-      left join jsonb_array_elements(${JSON.stringify([...written.values()])}::jsonb) with ordinality as k(key, position)
-        on k.key ->> 0 = r.table_name and (k.key ->> 1)::uuid = r.row_id
-      where r.workspace_id = ${workspaceId} and r.seq = 0
-      order by k.position
-    ), numbered as materialized (
-      select at, nextval('sync_seq') as seq from ordered
-    )
-    update sync_row s set seq = n.seq
-    from numbered n
-    where s.ctid = n.at
-    returning s.table_name, s.row_id`)) as unknown as { table_name: string; row_id: string }[]
-  const missing = new Set(written.keys())
-  let extra = 0
-  for (const r of stamped) if (!missing.delete(rowKey(r.table_name, r.row_id))) extra++
-  if (missing.size > 0) throw new Error(`sync push: ${missing.size} of ${written.size} written rows were not numbered`)
-  if (extra > 0) log.warn({ workspaceId, rows: extra }, 'sync push: numbered rows that were committed without a number')
-}
-
-/** One row of a workspace, however its id is spelled. */
-const rowKey = (table: string, rowId: string) => `${table}|${rowId.toLowerCase()}`
-
-async function loadRow(tx: Tx, workspaceId: string, table: string, rowId: string): Promise<RowState | null> {
-  const [row] = await tx
-    .select()
-    .from(schema.syncRow)
-    .where(and(eq(schema.syncRow.workspaceId, workspaceId), eq(schema.syncRow.tableName, table), eq(schema.syncRow.rowId, rowId)))
-    .for('update')
-  return row ? { fields: row.fields as RowState['fields'], deleted: row.deleted } : null
-}
-
-/**
- * Writes a row. `unstamped` leaves its number at 0 for `stampRows` (written out on insert too: the column default would
- * take a number from the sequence); otherwise the row takes the next number now, and the caller holds the push lock.
- */
-async function saveRow(tx: Tx, workspaceId: string, table: string, rowId: string, state: RowState, exists: boolean, unstamped: boolean) {
-  if (exists) {
-    await tx
-      .update(schema.syncRow)
-      .set({ fields: state.fields, deleted: state.deleted, seq: unstamped ? 0 : sql`nextval('sync_seq')` })
-      .where(and(eq(schema.syncRow.workspaceId, workspaceId), eq(schema.syncRow.tableName, table), eq(schema.syncRow.rowId, rowId)))
-  } else {
-    await tx.insert(schema.syncRow).values({ workspaceId, tableName: table, rowId, fields: state.fields, deleted: state.deleted, ...(unstamped && { seq: 0 }) })
   }
 }
 
@@ -371,9 +313,13 @@ export const syncRoutes: FastifyPluginAsyncTypebox<SyncRoutesOptions> = async (a
         // commit (see db/locks.ts).
         if (!parallelPush) await orBusy(lockPushOrder(tx, { timeoutMs: PUSH_LOCK_TIMEOUT_MS }))
         // Membership is read again under the locks: a person removed a moment ago must not write rows that stay behind.
+        // Someone who was removed and came back: when (`before_join` below).
+        let rejoinedAt: number | null = null
         if (ws.kind === 'org' && ws.orgId) {
-          const member = await tx.execute(sql`select 1 from kc_org_member where org_id = ${ws.orgId} and user_id = ${user.id}`)
+          const member = (await tx.execute(sql`select joined_at from kc_org_member where org_id = ${ws.orgId} and user_id = ${user.id}`)) as unknown as { joined_at: string | number | null }[]
           if (member.length === 0) throw new HttpProblem(403, 'forbidden', 'you are not a member of this organization')
+          const joined = member[0]!.joined_at
+          rejoinedAt = joined === null ? null : Number(joined)
         }
         const actor = { manager: isManager(user, ws) }
         const orgActor = ws.kind === 'org' && ws.orgId ? { user, orgId: ws.orgId } : null
@@ -389,6 +335,11 @@ export const syncRoutes: FastifyPluginAsyncTypebox<SyncRoutesOptions> = async (a
           // A stamp from the far future would win every later write to its fields.
           if (hlcWallMs(change.hlc) > horizon) {
             results.push({ status: 'rejected', reason: 'clock_ahead' })
+            continue
+          }
+          // A change made before the person came back would undo what happened meanwhile (their open work was closed).
+          if (rejoinedAt !== null && hlcWallMs(change.hlc) < rejoinedAt - REJOIN_TOLERANCE_MS) {
+            results.push({ status: 'rejected', reason: 'before_join' })
             continue
           }
           if (!fieldsAcceptable(change.fields, change.table)) {
@@ -436,7 +387,7 @@ export const syncRoutes: FastifyPluginAsyncTypebox<SyncRoutesOptions> = async (a
         }
         if (parallelPush && written.size > 0) {
           await beforeStamp?.(workspaceId)
-          await stampRows(tx, workspaceId, written, request.log)
+          await orBusy(stampRows(tx, workspaceId, written, request.log, PUSH_LOCK_TIMEOUT_MS))
         }
         return { results, wsOwner: ws.ownerId, wsOrg: ws.orgId }
       }).then(async ({ results, wsOwner, wsOrg }) => {
