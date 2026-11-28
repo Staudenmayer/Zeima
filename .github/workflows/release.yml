@@ -194,6 +194,7 @@ jobs:
             addons/ics-calendar
             addons/day-digest
             addons/microsoft-calendar
+            addons/jira
       - name: Build example addons
         run: |
           bash addons/build.sh csv-export
@@ -201,6 +202,7 @@ jobs:
           bash addons/build.sh ics-calendar
           bash addons/build.sh day-digest
           bash addons/build.sh microsoft-calendar
+          bash addons/build.sh jira
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

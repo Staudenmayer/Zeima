@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import EntryFieldChips from './EntryFieldChips.vue'
 import PersonPopover from '@/components/time/PersonPopover.vue'
 import UserAvatar from '@/components/time/UserAvatar.vue'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -224,7 +225,7 @@ const { sort, sorted: sortedDepartments } = useSort(shownDepartments, {
           <li v-for="e in entries" :key="e.id" class="flex items-center gap-3 px-2 py-1.5">
             <span class="w-52 tabular-nums text-muted-foreground">{{ entryTime(e) }}</span>
             <span class="w-32 truncate">{{ projectName(e.projectId) }}</span>
-            <span class="flex-1 truncate text-muted-foreground">{{ e.note }}</span>
+            <span class="flex-1 truncate text-muted-foreground"><EntryFieldChips :fields="e.addonFields" class="mr-2" />{{ e.note }}</span>
           </li>
           <li v-if="entries.length === 0" class="px-2 py-2 text-muted-foreground">{{ $t('team.noEntries') }}</li>
         </ul>

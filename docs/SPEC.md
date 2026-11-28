@@ -214,7 +214,10 @@ A **workspace** is the ownership boundary. Free users have one local personal wo
 | `source` | `timer` \| `manual` \| `calendar` \| `meeting` \| `addon:<id>` \| `import` |
 | `source_ref` | e.g. calendar event id |
 | `locked` | true after period close (set by a manager) |
+| `addon_fields` | nullable JSON text: `"<addon id>/<field>" → { value ≤64, label ≤200, ref? ≤200 }`, at most 8; synced as the string field `addonFields`; `ref` is set by add-ons only; hidden from managers under hide-notes and totals-only visibility (a label is note-like) |
 | **TimeEntryTag** | `entry_id, tag_id` |
+
+Privacy: add-ons receive time entries of the personal workspace only. An organization's entries reach an add-on (and from there another service) only with the person's consent for that add-on and organization, bound to the server address, and then only their own linked entries with times, the add-on's fields and, if switched on, notes. Each copy of an entry drops add-on references.
 
 Invariant: at most **one running entry per user**. Overlapping entries are allowed but flagged in the UI and in reports.
 

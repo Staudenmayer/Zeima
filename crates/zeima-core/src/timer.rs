@@ -276,6 +276,7 @@ impl Core {
                 tag_ids: e.tag_ids,
                 note: e.note,
                 billable: Some(e.billable),
+                addon_fields: Some(e.addon_fields),
             },
             None => StartTimer {
                 activity_id: None,
@@ -283,6 +284,7 @@ impl Core {
                 tag_ids: vec![],
                 note: String::new(),
                 billable: None,
+                addon_fields: None,
             },
         };
         start_entry(&mut tx, start).await?;
@@ -382,6 +384,8 @@ async fn start_entry(tx: &mut WriteTx<'_>, start: StartTimer) -> Result<()> {
         billable: start.billable,
         tag_ids: start.tag_ids,
         cost_center_id: None,
+        // A started entry is a new one: it takes no references along (see `entry_fields::copied`).
+        addon_fields: start.addon_fields.map(|f| crate::entry_fields::copied(&f)),
     }
     .normalized()?;
     let entry = new_entry(tx, input, EntrySource::Timer).await?;
@@ -448,6 +452,7 @@ mod tests {
             tag_ids: vec![],
             note: String::new(),
             billable: None,
+            addon_fields: None,
         }
     }
 

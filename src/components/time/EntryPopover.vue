@@ -14,6 +14,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useTimerStore } from '@/stores/timer'
 import ActivitySelect from './ActivitySelect.vue'
 import DateInput from './DateInput.vue'
+import EntryFieldChips from './EntryFieldChips.vue'
 import ProjectSelect from './ProjectSelect.vue'
 import TagPicker from './TagPicker.vue'
 import TimeInput from './TimeInput.vue'
@@ -210,6 +211,7 @@ function act(action: 'continue' | 'duplicate' | 'split' | 'delete' | 'more') {
         </div>
         <p v-if="timeInvalid" class="text-xs text-destructive">{{ $t('entry.invalidTime') }}</p>
         <TagPicker v-model="tagIds" :project-id="projectId" />
+        <EntryFieldChips :fields="entry.addonFields" />
         <Textarea v-model="note" :placeholder="$t('entry.notePlaceholder')" rows="2" class="min-h-14 text-sm" />
 
         <label class="flex items-center gap-2 text-xs">

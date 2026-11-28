@@ -144,6 +144,7 @@ async fn shared_rows_carry_their_owner_and_arrive_on_the_other_device() {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap();

@@ -232,6 +232,7 @@ async fn main() {
                     billable: None,
                     tag_ids: tags.iter().map(|t| tid[*t].clone()).collect(),
                     cost_center_id: if i == 4 { Some(cc[1].clone()) } else { None },
+                    addon_fields: None,
                 })
                 .await
                 .unwrap();

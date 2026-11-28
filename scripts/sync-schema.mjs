@@ -18,6 +18,9 @@ const TABLES = {
   office: 'Office', room: 'Room', meeting: 'Meeting', meeting_response: 'MeetingResponse',
 }
 
+/** Fields that travel in another form than the model has them (crates/zeima-core/src/repo/sync_groups.rs). */
+const WIRE = { time_entry: { addonFields: { type: 'string', nullable: true } } }
+
 function block(name) {
   const m = new RegExp(`export type ${name} = \\{([\\s\\S]*?)\\n\\}`).exec(source)
   return m ? m[1] : null
@@ -54,6 +57,7 @@ for (const [table, type] of Object.entries(TABLES)) {
   for (const m of text.matchAll(/^\s*([A-Za-z][A-Za-z0-9]*)\??:\s*([^\n]+?),?\s*$/gm)) {
     fields[m[1]] = { type: kind(m[2]), nullable: /\|\s*null|\?:/.test(m[0]) }
   }
+  Object.assign(fields, WIRE[table])
   schema[table] = fields
 }
 const json = `${JSON.stringify(schema, null, 2)}\n`

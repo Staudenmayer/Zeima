@@ -32,6 +32,7 @@ import ActivityLabel from '@/components/time/ActivityLabel.vue'
 import DayTimeline from '@/components/time/DayTimeline.vue'
 import EntryCalendar from '@/components/time/EntryCalendar.vue'
 import AddDialog from '@/components/time/AddDialog.vue'
+import EntryFieldChips from '@/components/time/EntryFieldChips.vue'
 import EntryPopover from '@/components/time/EntryPopover.vue'
 import PageHeader from '@/components/time/PageHeader.vue'
 import ProjectDot from '@/components/time/ProjectDot.vue'
@@ -937,7 +938,7 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
             <ProjectDot :project="row.entry.projectId ? projects.byId.get(row.entry.projectId) : null" show-alias />
           </td>
           <td class="whitespace-nowrap px-3 py-1.5"><TagList :ids="row.entry.tagIds" /></td>
-          <td class="max-w-0 w-full truncate px-3 py-1.5 text-muted-foreground" :title="row.entry.note">{{ row.entry.note }}</td>
+          <td class="max-w-0 w-full truncate px-3 py-1.5 text-muted-foreground" :title="row.entry.note"><EntryFieldChips :fields="row.entry.addonFields" class="mr-2" />{{ row.entry.note }}</td>
           <td class="px-3 py-1.5" /><td class="px-3 py-1.5" />
           <td class="px-1 py-0.5" @click.stop>
             <div class="flex justify-end opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
@@ -957,7 +958,7 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
           <td class="max-w-44 px-3 py-1.5"><ActivityLabel :activity="row.o.entry.activityId ? activities.byId.get(row.o.entry.activityId) : null" /></td>
           <td class="max-w-56 px-3 py-1.5"><ProjectDot :project="row.o.entry.projectId ? projects.byId.get(row.o.entry.projectId) : null" show-alias /></td>
           <td class="whitespace-nowrap px-3 py-1.5"><TagList :ids="row.o.entry.tagIds" /></td>
-          <td class="max-w-0 w-full truncate px-3 py-1.5" :title="row.o.entry.note">{{ row.o.entry.note }}</td>
+          <td class="max-w-0 w-full truncate px-3 py-1.5" :title="row.o.entry.note"><EntryFieldChips :fields="row.o.entry.addonFields" class="mr-2" />{{ row.o.entry.note }}</td>
           <td class="px-3 py-1.5" /><td class="px-3 py-1.5" />
           <td class="px-1 py-0.5" />
         </tr>

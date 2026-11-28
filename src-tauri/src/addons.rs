@@ -20,7 +20,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 use zeima_addon_sdk as sdk;
-use zeima_core::addon::{AddonManifest, Hook, OAuthConfig, Permission, SettingType};
+use zeima_core::addon::{display_safe, AddonManifest, Hook, OAuthConfig, Permission, SettingType};
+use zeima_core::entry_fields::{self, EntryFields};
 use zeima_core::events::DomainEvent;
 use zeima_core::model::{EntryInput, EntrySource};
 use zeima_core::summary::Range;
@@ -33,7 +34,11 @@ use crate::state::AppState;
 
 /// Longest a single hook call may run.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Quick-switch suggestions must not hold up typing.
+/// Most results taken from one entry-field search.
+const MAX_FIELD_OPTIONS: usize = 20;
+/// Longest search text given to an add-on.
+const MAX_QUERY_CHARS: usize = 200;
+/// Quick-switch suggestions and entry-field searches must not hold up typing.
 const SUGGEST_TIMEOUT: Duration = Duration::from_millis(800);
 /// Timeline items are read while the timesheet loads.
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -43,6 +48,9 @@ const MAX_TIMELINE_ITEMS: usize = 500;
 const MAX_EXTERNAL_RESPONSES: usize = 300;
 /// Focusing the window syncs an addon at most this often.
 const FOCUS_PAUSE_MS: i64 = 60_000;
+/// The tick an add-on wants after an event: how long events are collected, and the pause since its last tick.
+const EVENT_TICK_DELAY_MS: i64 = 2_000;
+const EVENT_TICK_PAUSE_MS: i64 = 15_000;
 /// Longest secret key.
 const MAX_SECRET_KEY_BYTES: usize = 256;
 /// 64 KiB pages: 1024 = 64 MiB per plugin.
@@ -52,12 +60,18 @@ pub const MANIFEST_FILE: &str = "addon.toml";
 
 struct Loaded {
     manifest: AddonManifest,
+    /// The settings and permissions the plugin was loaded with.
+    record: AddonRecord,
     plugin: Arc<Mutex<Plugin>>,
 }
 
 /// Addon state of the running app.
 #[derive(Default)]
 pub struct Addons {
+    /// Add-ons that lost events and have not heard so in a tick yet.
+    lost_events: Mutex<std::collections::HashSet<String>>,
+    /// Add-ons with a tick scheduled after an event.
+    waiting_ticks: Mutex<std::collections::HashSet<String>>,
     loaded: Mutex<HashMap<String, Arc<Loaded>>>,
     /// Last error per addon, shown on the Addons page.
     errors: Mutex<HashMap<String, String>>,
@@ -67,6 +81,8 @@ pub struct Addons {
     pub tokens: Arc<TokenCache>,
     /// Running account sign-ins by addon id; sending cancels.
     sign_ins: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    /// Held while a secret setting, the address it is bound to or the add-on's files change.
+    pub secret_lock: tokio::sync::Mutex<()>,
     /// One (re)load at a time, so that none puts back older account settings.
     reloading: tokio::sync::Mutex<()>,
     /// Publishers the server's registry names (their keys are trusted next to the built-in ones).
@@ -211,6 +227,9 @@ struct HostCtx {
     oauth: Vec<AddonProvider>,
     /// Every account the manifest declares.
     oauth_declared: Vec<String>,
+    /// The manifest and settings the plugin was loaded with.
+    manifest: AddonManifest,
+    loaded_record: AddonRecord,
 }
 
 impl HostCtx {
@@ -238,8 +257,110 @@ fn convert<A: Serialize, B: DeserializeOwned>(value: A) -> Result<B, extism::Err
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
 
-/// Entries for addons, with local start and end in `tz`.
-pub fn sdk_entries(entries: Vec<zeima_core::model::TimeEntry>, tz: chrono_tz::Tz) -> Vec<sdk::Entry> {
+/// An entry as one add-on sees it: of the add-on fields only its own.
+fn sdk_entry(entry: zeima_core::model::TimeEntry, addon_id: &str) -> Result<sdk::Entry, extism::Error> {
+    let fields = convert(entry_fields::of_addon(&entry.addon_fields, addon_id))?;
+    let mut out: sdk::Entry = convert(entry)?;
+    out.fields = fields;
+    out.workspace_kind = "personal".into();
+    Ok(out)
+}
+
+/// An organization's workspace whose entries an add-on may receive, as the person agreed to for this address.
+struct OrgView {
+    core: Arc<zeima_core::Core>,
+    name: String,
+    /// The notes go along.
+    notes: bool,
+}
+
+/// The organizations whose entries the add-on may receive now, by workspace id. The consent, the address the plugin
+/// was loaded with and the one saved now must agree; the add-on's own settings are never enough.
+async fn org_views(
+    core: &Arc<zeima_core::Core>,
+    manifest: &AddonManifest,
+    loaded: &AddonRecord,
+) -> BTreeMap<String, OrgView> {
+    let none = BTreeMap::new();
+    let Some(org) = &manifest.org_entries else {
+        return none;
+    };
+    let Ok(current) = core.get_addon(&manifest.id).await else {
+        return none;
+    };
+    let granted = |p| current.granted.contains(&p) && loaded.granted.contains(&p);
+    let origin = |record| crate::addon_secrets::origin_of(manifest, record, &org.bound_to).ok();
+    let Some(origin) = origin(&current).filter(|o| origin(loaded).as_ref() == Some(o)) else {
+        return none;
+    };
+    if !granted(Permission::EntriesRead) {
+        return none;
+    }
+    let (Ok(consents), Ok(workspaces)) = (
+        core.addon_org_consents(&manifest.id).await,
+        core.workspaces().await,
+    ) else {
+        return none;
+    };
+    let on = |record: &AddonRecord| {
+        org.note_setting.as_ref().is_some_and(|key| {
+            config(manifest, &record.settings).get(key).map(String::as_str) == Some("true")
+        })
+    };
+    let setting = on(&current) && on(loaded);
+    crate::workspaces::cores_of(core)
+        .await
+        .into_iter()
+        .filter(|c| c.ctx().shared)
+        .filter_map(|c| {
+            let consent = consents.get(&c.ctx().workspace_id)?;
+            // The setting alone never sends notes: the consent must cover them too.
+            (consent.origin == origin).then_some((c, setting && consent.notes))
+        })
+        .map(|(c, notes)| {
+            let id = c.ctx().workspace_id.clone();
+            let name = workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| display_safe(&w.name))
+                .unwrap_or_default();
+            (id, OrgView { core: c, name, notes })
+        })
+        .collect()
+}
+
+/// An organization's entry with no more than the person agreed to: its times and the add-on's own fields (and the
+/// note if they turned that on).
+fn org_entry(entry: sdk::Entry, view: &OrgView) -> sdk::Entry {
+    let linked = !entry.fields.is_empty();
+    sdk::Entry {
+        id: entry.id,
+        workspace_id: entry.workspace_id,
+        workspace_kind: "organization".into(),
+        workspace_name: Some(view.name.clone()),
+        start_at: entry.start_at,
+        end_at: entry.end_at,
+        local_start: entry.local_start,
+        local_end: entry.local_end,
+        tz: entry.tz,
+        created_at: entry.created_at,
+        locked: entry.locked,
+        note: if linked && view.notes {
+            entry.note
+        } else {
+            String::new()
+        },
+        fields: entry.fields,
+        ..Default::default()
+    }
+}
+
+/// Entries for an addon, with local start and end in `tz`.
+pub fn sdk_entries(
+    entries: Vec<zeima_core::model::TimeEntry>,
+    tz: chrono_tz::Tz,
+    addon_id: &str,
+) -> Vec<sdk::Entry> {
     let local = |ms: i64| {
         chrono::DateTime::from_timestamp_millis(ms)
             .map(|d| d.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string())
@@ -248,11 +369,142 @@ pub fn sdk_entries(entries: Vec<zeima_core::model::TimeEntry>, tz: chrono_tz::Tz
         .into_iter()
         .filter_map(|e| {
             let (start, end) = (local(e.start_at), e.end_at.and_then(local));
-            let mut out: sdk::Entry = serde_json::from_value(serde_json::to_value(e).ok()?).ok()?;
+            let mut out = sdk_entry(e, addon_id).ok()?;
             out.local_start = start;
             out.local_end = end;
             Some(out)
         })
+        .collect()
+}
+
+/// What an add-on says about its entry fields (by field key) under their full names. Keys the manifest does not
+/// declare are returned as the error.
+fn namespaced(
+    manifest: &AddonManifest,
+    fields: BTreeMap<String, sdk::FieldValue>,
+) -> Result<EntryFields, String> {
+    fields
+        .into_iter()
+        .map(|(key, v)| {
+            if !manifest.entry_fields.iter().any(|f| f.key == key) {
+                return Err(key);
+            }
+            let value = entry_fields::EntryFieldValue {
+                value: v.value,
+                label: v.label,
+                reference: v.reference,
+            };
+            Ok((format!("{}/{key}", manifest.id), value))
+        })
+        .collect()
+}
+
+/// A domain event as one add-on gets it, or `None` if it is not for that add-on: an entry in it carries only the
+/// add-on's own fields (`fields`), an organization's entry only what the person agreed to.
+async fn event_for(personal: &Arc<zeima_core::Core>, addon: &Loaded, event: &DomainEvent) -> Option<String> {
+    let workspace = match event {
+        DomainEvent::EntryStarted { entry }
+        | DomainEvent::EntryStopped { entry }
+        | DomainEvent::EntryCreated { entry }
+        | DomainEvent::EntryUpdated { entry, .. } => Some(&entry.workspace_id),
+        DomainEvent::EntryDeleted { workspace_id, .. } => Some(workspace_id),
+        DomainEvent::DayClosed { .. } => None,
+    };
+    let mut view = None;
+    if let Some(workspace) = workspace.filter(|w| **w != personal.ctx().workspace_id) {
+        let found = org_views(personal, &addon.manifest, &addon.record)
+            .await
+            .remove(workspace)?;
+        // A deletion: only of the person's own entry (its tombstone says so) that has to do with the add-on.
+        if let DomainEvent::EntryDeleted { entry_id, .. } = event {
+            let own = found
+                .core
+                .deleted_entries(std::slice::from_ref(entry_id))
+                .await
+                .ok()?
+                .pop()?;
+            if !linked_to(personal, &addon.manifest.id, workspace, &own)
+                .await
+                .ok()?
+            {
+                return None;
+            }
+        }
+        view = Some(found);
+    }
+    let mut value = serde_json::to_value(event).ok()?;
+    let entry = match event {
+        DomainEvent::EntryStarted { entry }
+        | DomainEvent::EntryStopped { entry }
+        | DomainEvent::EntryCreated { entry }
+        | DomainEvent::EntryUpdated { entry, .. } => Some(entry),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // Only the person's own entries of an organization.
+        if view
+            .as_ref()
+            .is_some_and(|v| v.core.ctx().user_id != entry.user_id)
+        {
+            return None;
+        }
+        let mut seen = sdk_entry(entry.clone(), &addon.manifest.id).ok()?;
+        if let Some(view) = &view {
+            let (id, workspace) = (&addon.manifest.id, &entry.workspace_id);
+            if seen.fields.is_empty() {
+                // Only to say that a link the add-on knew of is gone.
+                if personal.addon_org_linked(id, workspace, &entry.id).await.ok()? != Some(false) {
+                    return None;
+                }
+            } else {
+                personal
+                    .set_addon_org_linked(id, workspace, &entry.id, true)
+                    .await
+                    .ok()?;
+            }
+            seen = org_entry(seen, view);
+        }
+        let seen = match view {
+            // The whole entry as before, with the add-on's fields in place of everybody's.
+            None => {
+                let mut all = serde_json::to_value(entry).ok()?;
+                let object = all.as_object_mut()?;
+                object.remove("addonFields");
+                object.insert("fields".into(), serde_json::to_value(seen.fields).ok()?);
+                object.insert("workspaceKind".into(), "personal".into());
+                all
+            }
+            Some(_) => serde_json::to_value(seen).ok()?,
+        };
+        value.as_object_mut()?.insert("entry".into(), seen);
+    }
+    serde_json::to_string(&value).ok()
+}
+
+/// Search results as the app shows them: plain text within the limits, at most [`MAX_FIELD_OPTIONS`].
+fn clean_options(options: Vec<sdk::FieldOption>) -> Vec<sdk::FieldOption> {
+    let clean = |text: &str| -> String {
+        display_safe(text)
+            .trim()
+            .chars()
+            .take(entry_fields::MAX_LABEL_CHARS)
+            .collect()
+    };
+    options
+        .into_iter()
+        .filter_map(|o| {
+            let value = display_safe(&o.value).trim().to_string();
+            if value.is_empty() || value.chars().count() > entry_fields::MAX_VALUE_CHARS {
+                return None;
+            }
+            let label = clean(&o.label);
+            Some(sdk::FieldOption {
+                label: if label.is_empty() { value.clone() } else { label },
+                detail: o.detail.map(|d| clean(&d)).filter(|d| !d.is_empty()),
+                value,
+            })
+        })
+        .take(MAX_FIELD_OPTIONS)
         .collect()
 }
 
@@ -297,13 +549,214 @@ fn zeima_list_entries(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDa
         u,
         Some(Permission::EntriesRead),
         |ctx, range: sdk::Range| {
-            let entries = block_on(ctx.core().list_entries(Range {
-                from: range.from,
-                to: range.to,
-            }))?;
-            convert::<_, Vec<sdk::Entry>>(entries)
+            block_on(entries_for(
+                ctx,
+                Range {
+                    from: range.from,
+                    to: range.to,
+                },
+            ))
         },
     )
+}
+
+/// The personal entries, and those of consented organizations that carry one of the add-on's fields.
+async fn entries_for(ctx: &HostCtx, range: Range) -> Result<Vec<sdk::Entry>, extism::Error> {
+    let mut out = ctx
+        .services
+        .core
+        .list_entries(range)
+        .await?
+        .into_iter()
+        .map(|e| sdk_entry(e, &ctx.addon_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    for view in org_views(&ctx.services.core, &ctx.manifest, &ctx.loaded_record)
+        .await
+        .values()
+    {
+        for entry in view.core.list_entries(range).await? {
+            let entry = sdk_entry(entry, &ctx.addon_id)?;
+            if !entry.fields.is_empty() {
+                ctx.services
+                    .core
+                    .set_addon_org_linked(&ctx.addon_id, &entry.workspace_id, &entry.id, true)
+                    .await?;
+                out.push(org_entry(entry, view));
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.start_at, &a.id).cmp(&(b.start_at, &b.id)));
+    Ok(out)
+}
+
+/// Most ids one `deleted_entries` call may ask about.
+const MAX_DELETED_IDS: usize = 10_000;
+
+fn zeima_deleted_entries(
+    p: &mut CurrentPlugin,
+    i: &[Val],
+    o: &mut [Val],
+    u: UserData<HostCtx>,
+) -> HostResult {
+    host(
+        p,
+        i,
+        o,
+        u,
+        Some(Permission::EntriesRead),
+        |ctx, ids: Vec<String>| {
+            if ids.len() > MAX_DELETED_IDS {
+                return Err(extism::Error::msg(format!("at most {MAX_DELETED_IDS} ids")));
+            }
+            block_on(deleted_for(ctx, &ids))
+        },
+    )
+}
+
+/// Which of `ids` are known to be deleted: tombstones of the person's own entries, in the personal workspace and in
+/// consented organizations (there only of entries the add-on was given with one of its fields). Nothing else counts
+/// as deleted.
+async fn deleted_for(ctx: &HostCtx, ids: &[String]) -> Result<Vec<sdk::DeletedEntry>, extism::Error> {
+    let found = |d: zeima_core::DeletedEntry| sdk::DeletedEntry {
+        id: d.id,
+        deleted_at: d.deleted_at,
+    };
+    let core = &ctx.services.core;
+    let mut out: Vec<_> = core.deleted_entries(ids).await?.into_iter().map(found).collect();
+    for view in org_views(core, &ctx.manifest, &ctx.loaded_record).await.values() {
+        for d in view.core.deleted_entries(ids).await? {
+            if linked_to(core, &ctx.addon_id, &view.core.ctx().workspace_id, &d).await? {
+                out.push(found(d));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn zeima_get_entries(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
+    host(
+        p,
+        i,
+        o,
+        u,
+        Some(Permission::EntriesRead),
+        |ctx, ids: Vec<String>| {
+            if ids.len() > MAX_DELETED_IDS {
+                return Err(extism::Error::msg(format!("at most {MAX_DELETED_IDS} ids")));
+            }
+            block_on(by_id(&ctx.services.core, &ctx.manifest, &ctx.loaded_record, &ids))
+        },
+    )
+}
+
+/// The entries among `ids` that exist and the add-on may read now.
+async fn by_id(
+    core: &Arc<zeima_core::Core>,
+    manifest: &AddonManifest,
+    loaded: &AddonRecord,
+    ids: &[String],
+) -> Result<Vec<sdk::Entry>, extism::Error> {
+    let addon_id = &manifest.id;
+    let views = org_views(core, manifest, loaded).await;
+    let tz = core.tz()?;
+    let mut out = Vec::new();
+    for id in ids {
+        match core.get_entry(id).await {
+            Ok(entry) => out.extend(sdk_entries(vec![entry], tz, addon_id)),
+            Err(zeima_core::Error::NotFound { .. }) => {
+                for (workspace, view) in &views {
+                    let entry = match view.core.get_entry(id).await {
+                        Ok(entry) => sdk_entry(entry, addon_id)?,
+                        Err(zeima_core::Error::NotFound { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let known = core.addon_org_linked(addon_id, workspace, id).await?;
+                    if !entry.fields.is_empty() {
+                        core.set_addon_org_linked(addon_id, workspace, id, true).await?;
+                    } else if known.is_none() {
+                        continue;
+                    }
+                    out.push(org_entry(entry, view));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the add-on has to do with a deleted entry of an organization.
+async fn linked_to(
+    personal: &zeima_core::Core,
+    addon_id: &str,
+    workspace_id: &str,
+    entry: &zeima_core::DeletedEntry,
+) -> zeima_core::Result<bool> {
+    Ok(!entry_fields::of_addon(&entry.addon_fields, addon_id).is_empty()
+        || personal
+            .addon_org_linked(addon_id, workspace_id, &entry.id)
+            .await?
+            .is_some())
+}
+
+fn zeima_set_entry_field(
+    p: &mut CurrentPlugin,
+    i: &[Val],
+    o: &mut [Val],
+    u: UserData<HostCtx>,
+) -> HostResult {
+    host(
+        p,
+        i,
+        o,
+        u,
+        Some(Permission::EntryFieldsWrite),
+        |ctx, w: sdk::EntryFieldWrite| {
+            if !ctx.manifest.entry_fields.iter().any(|f| f.key == w.field) {
+                return Err(extism::Error::msg(format!(
+                    "'{}' is not one of the entry_fields",
+                    w.field
+                )));
+            }
+            block_on(async {
+                let mut target = None;
+                if ctx.services.core.get_entry(&w.entry_id).await.is_ok() {
+                    target = Some(ctx.services.core.clone());
+                } else {
+                    for view in org_views(&ctx.services.core, &ctx.manifest, &ctx.loaded_record)
+                        .await
+                        .into_values()
+                    {
+                        // In an organization only an entry that already carries one of the add-on's fields.
+                        if view
+                            .core
+                            .get_entry(&w.entry_id)
+                            .await
+                            .is_ok_and(|e| !entry_fields::of_addon(&e.addon_fields, &ctx.addon_id).is_empty())
+                        {
+                            target = Some(view.core);
+                            break;
+                        }
+                    }
+                }
+                let core = target.ok_or_else(|| extism::Error::msg("no such entry"))?;
+                let value = w.value.map(|v| entry_fields::EntryFieldValue {
+                    value: v.value,
+                    label: v.label,
+                    reference: v.reference,
+                });
+                core.set_addon_field(&w.entry_id, &ctx.addon_id, &w.field, value)
+                    .await?;
+                Ok::<_, extism::Error>(())
+            })?;
+            (ctx.services.entries_changed)();
+            Ok(())
+        },
+    )
+}
+
+fn zeima_now(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
+    host(p, i, o, u, None, |ctx, (): ()| Ok(ctx.services.core.now_ms()))
 }
 
 fn zeima_list_projects(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
@@ -531,6 +984,8 @@ fn zeima_create_entry(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDa
         u,
         Some(Permission::EntriesWrite),
         |ctx, n: sdk::NewEntry| {
+            let fields = namespaced(&ctx.manifest, n.fields)
+                .map_err(|key| extism::Error::msg(format!("'{key}' is not one of the entry_fields")))?;
             let input = EntryInput {
                 activity_id: n.activity_id,
                 project_id: n.project_id,
@@ -541,6 +996,7 @@ fn zeima_create_entry(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDa
                 billable: n.billable,
                 tag_ids: n.tag_ids,
                 cost_center_id: n.cost_center_id,
+                addon_fields: (!fields.is_empty()).then_some(fields),
             };
             // Recorded as the addon's, so its own events are not sent back to it.
             let entry = block_on(ctx.core().create_entry_from(
@@ -549,7 +1005,7 @@ fn zeima_create_entry(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDa
                 Some(ctx.addon_id.clone()),
             ))?;
             (ctx.services.entries_changed)();
-            convert::<_, sdk::Entry>(entry)
+            sdk_entry(entry, &ctx.addon_id)
         },
     )
 }
@@ -658,6 +1114,31 @@ fn zeima_secret_set(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData
     })
 }
 
+fn zeima_setting_secret(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
+    host(p, i, o, u, None, |ctx, key: String| {
+        let Some(host_key) = crate::addon_secrets::bound_to(&ctx.manifest, &key) else {
+            return Err(extism::Error::msg(format!("no secret setting '{key}'")));
+        };
+        // The address this plugin was loaded with and the one saved now must both be the secret's: a call
+        // that started before a change of address must not get a secret entered for the new one.
+        let loaded = crate::addon_secrets::origin_of(&ctx.manifest, &ctx.loaded_record, host_key).ok();
+        let record = block_on(ctx.core().get_addon(&ctx.addon_id))?;
+        let current = crate::addon_secrets::origin_of(&ctx.manifest, &record, host_key).ok();
+        let Some(origin) = current.filter(|c| Some(c) == loaded.as_ref()) else {
+            return Ok(None);
+        };
+        let recorded = block_on(ctx.core().addon_setting_secrets(&ctx.addon_id))?;
+        crate::addon_secrets::read(
+            &ctx.services.secrets,
+            &ctx.addon_id,
+            &key,
+            recorded.get(&key).and_then(Option::as_deref),
+            &origin,
+        )
+        .map_err(extism::Error::msg)
+    })
+}
+
 fn zeima_oauth_token(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
     host(
         p,
@@ -707,11 +1188,12 @@ fn zeima_oauth_token(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDat
 // Loading and calling
 // --------------------------------------------------------------------------
 
-/// Settings as Extism config: saved values over manifest defaults.
-fn config(manifest: &AddonManifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// Settings as Extism config: saved values over manifest defaults. Secrets are never among them.
+pub(crate) fn config(manifest: &AddonManifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     manifest
         .settings
         .iter()
+        .filter(|field| field.kind != SettingType::Secret)
         .filter_map(|field| {
             let value = saved
                 .get(&field.key)
@@ -725,7 +1207,7 @@ fn config(manifest: &AddonManifest, saved: &BTreeMap<String, String>) -> BTreeMa
 
 /// Hosts from `host_settings` that the person saved with a value of their own. A manifest default is the
 /// add-on's choice, not theirs, so it never makes a host private.
-fn private_hosts(manifest: &AddonManifest, saved: &BTreeMap<String, String>) -> Vec<String> {
+pub(crate) fn private_hosts(manifest: &AddonManifest, saved: &BTreeMap<String, String>) -> Vec<String> {
     manifest
         .host_settings
         .iter()
@@ -779,9 +1261,18 @@ fn build_plugin(
         .with_timeout(CALL_TIMEOUT)
         .with_memory_max(MEMORY_PAGES)
         .with_config(settings.clone().into_iter())
-        .with_config_key("zeima.private_hosts", typed.join(","));
+        .with_config_key("zeima.private_hosts", typed.join(","))
+        // Changes whenever the add-on's settings, secrets or consents do.
+        .with_config_key("zeima.revision", record.updated_at.to_string());
+    for (what, at) in &record.switched_on {
+        let key = match what.strip_prefix("setting:") {
+            Some(setting) => format!("zeima.on_since.{setting}"),
+            None => "zeima.enabled_at".into(),
+        };
+        wasm_manifest = wasm_manifest.with_config_key(key, at.to_string());
+    }
     if record.granted.contains(&Permission::Network) {
-        let hosts = manifest.effective_hosts(&config(manifest, &record.settings));
+        let hosts = manifest.runtime_hosts(&config(manifest, &record.settings));
         wasm_manifest = wasm_manifest.with_allowed_hosts(hosts.into_iter());
     }
     let data = UserData::new(HostCtx {
@@ -795,9 +1286,13 @@ fn build_plugin(
             .filter_map(|p| AddonProvider::resolve(p, &accounts.get(&p.id).cloned().unwrap_or_default()))
             .collect(),
         oauth_declared: manifest.oauth.iter().map(|p| p.id.clone()).collect(),
+        manifest: manifest.clone(),
+        loaded_record: record.clone(),
     });
     PluginBuilder::new(wasm_manifest)
         .with_wasi(false)
+        // `Retry-After` and the like.
+        .with_http_response_headers(true)
         .with_function(
             sdk::host_fns::LIST_ENTRIES,
             [PTR],
@@ -887,11 +1382,40 @@ fn build_plugin(
             zeima_oauth_token,
         )
         .with_function(
+            sdk::host_fns::SETTING_SECRET,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_setting_secret,
+        )
+        .with_function(
+            sdk::host_fns::SET_ENTRY_FIELD,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_set_entry_field,
+        )
+        .with_function(sdk::host_fns::NOW, [PTR], [PTR], data.clone(), zeima_now)
+        .with_function(
             sdk::host_fns::LIST_WORKSPACES,
             [PTR],
             [PTR],
             data.clone(),
             zeima_list_workspaces,
+        )
+        .with_function(
+            sdk::host_fns::DELETED_ENTRIES,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_deleted_entries,
+        )
+        .with_function(
+            sdk::host_fns::GET_ENTRIES,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_get_entries,
         )
         .with_function(
             sdk::host_fns::MEETING_PEOPLE,
@@ -1032,6 +1556,7 @@ impl Addons {
             let services = HostServices::for_app(app);
             let plugin = build_plugin(&services, &dir, &manifest, record, &accounts)?;
             Ok(Loaded {
+                record: record.clone(),
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
             })
@@ -1087,32 +1612,97 @@ impl Addons {
         }
     }
 
-    /// Sends a domain event to every enabled addon that declared its hook.
-    pub async fn dispatch(&self, event: &DomainEvent) {
+    /// The enabled add-ons a domain event may concern: those that declared its hook.
+    fn interested(&self, event: &DomainEvent) -> Vec<String> {
         let hook = event.hook();
         // An addon does not get events about entries it created itself,
-        // which would invite endless loops.
-        let created_by = match event {
-            DomainEvent::EntryCreated { entry } | DomainEvent::EntryUpdated { entry } => {
-                entry.source_ref.as_deref()
+        // which would invite endless loops, nor about its own change of a field.
+        let (created_by, changed_by) = match event {
+            DomainEvent::EntryCreated { entry } => (entry.source_ref.as_deref(), None),
+            DomainEvent::EntryUpdated { entry, by_addon } => {
+                (entry.source_ref.as_deref(), by_addon.as_deref())
             }
-            _ => None,
+            _ => (None, None),
         };
-        let addons: Vec<_> = self
-            .loaded()
+        self.loaded()
             .into_iter()
             .filter(|a| a.manifest.hooks.iter().any(|h| h.as_str() == hook))
-            .filter(|a| created_by != Some(a.manifest.id.as_str()))
-            .collect();
-        if addons.is_empty() {
-            return;
-        }
-        let Ok(input) = serde_json::to_string(event) else {
-            return;
+            .map(|a| a.manifest.id.clone())
+            .filter(|id| {
+                let id = Some(id.as_str());
+                created_by != id && changed_by != id
+            })
+            .collect()
+    }
+
+    /// Hands a domain event to one add-on. An entry of an organization reaches it only as far as the person allowed
+    /// (`personal` is the personal core). Returns whether the add-on wants a tick soon.
+    async fn deliver(&self, personal: &Arc<zeima_core::Core>, id: &str, event: &DomainEvent) -> bool {
+        let Some(addon) = self.loaded().into_iter().find(|a| a.manifest.id == id) else {
+            return false;
         };
-        for addon in addons {
-            self.call(&addon, "on_event", input.clone(), CALL_TIMEOUT).await;
+        let Some(input) = event_for(personal, &addon, event).await else {
+            return false;
+        };
+        let heard = self.call(&addon, "on_event", input, CALL_TIMEOUT).await.is_some();
+        if !heard {
+            self.events_lost(id);
         }
+        if heard {
+            // It heard that the link is gone: nothing more about this entry.
+            if let DomainEvent::EntryUpdated { entry, .. } | DomainEvent::EntryStopped { entry } = event {
+                if entry.workspace_id != personal.ctx().workspace_id
+                    && entry_fields::of_addon(&entry.addon_fields, id).is_empty()
+                {
+                    if let Err(e) = personal
+                        .set_addon_org_linked(id, &entry.workspace_id, &entry.id, false)
+                        .await
+                    {
+                        eprintln!("addon {id}: {e}");
+                    }
+                }
+            }
+        }
+        addon.manifest.tick_after_events && event.hook().starts_with("entry.")
+    }
+
+    /// Hands an event to every add-on it concerns, one after the other (the app queues them, see [`start`]).
+    #[cfg(test)]
+    pub async fn dispatch(&self, personal: &Arc<zeima_core::Core>, event: &DomainEvent) {
+        for id in self.interested(event) {
+            self.deliver(personal, &id, event).await;
+        }
+    }
+
+    /// The next tick of the add-on tells it that events were lost.
+    fn events_lost(&self, id: &str) {
+        self.lost_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+    }
+
+    /// The add-ons that tick after events: they look for what they missed when events were lost.
+    fn reconciling(&self) -> Vec<String> {
+        self.loaded()
+            .into_iter()
+            .filter(|a| a.manifest.tick_after_events)
+            .map(|a| a.manifest.id.clone())
+            .collect()
+    }
+
+    /// How long to wait before the tick an add-on wants after an event; `None` while one is already waiting.
+    fn soon_after(&self, id: &str, now: i64) -> Option<Duration> {
+        let mut waiting = self.waiting_ticks.lock().unwrap_or_else(|e| e.into_inner());
+        if !waiting.insert(id.to_string()) {
+            return None;
+        }
+        let last = self.last_tick.lock().unwrap_or_else(|e| e.into_inner());
+        let rest = last
+            .get(id)
+            .map_or(0, |at| at.saturating_add(EVENT_TICK_PAUSE_MS).saturating_sub(now));
+        let wait = rest.clamp(EVENT_TICK_DELAY_MS, EVENT_TICK_PAUSE_MS);
+        Some(Duration::from_millis(wait.unsigned_abs()))
     }
 
     /// Sends an event the app raises itself (not a core domain event) to every
@@ -1258,7 +1848,14 @@ impl Addons {
             };
             if due {
                 let local = chrono::DateTime::from_timestamp_millis(now).map(|d| d.with_timezone(&tz));
+                let id = &addon.manifest.id;
+                let events_lost = self
+                    .lost_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
                 let tick = sdk::Tick {
+                    events_lost,
                     now,
                     timezone: tz.name().to_string(),
                     local_date: local
@@ -1267,7 +1864,10 @@ impl Addons {
                     local_time: local.map(|d| d.format("%H:%M").to_string()).unwrap_or_default(),
                 };
                 let input = serde_json::to_string(&tick).unwrap_or_default();
-                self.call(&addon, "on_schedule_tick", input, CALL_TIMEOUT).await;
+                let heard = self.call(&addon, "on_schedule_tick", input, CALL_TIMEOUT).await;
+                if heard.is_none() && events_lost {
+                    self.events_lost(id);
+                }
                 ran = true;
             }
         }
@@ -1340,6 +1940,67 @@ impl Addons {
         Ok(result.content)
     }
 
+    /// The entry fields of the enabled add-ons: (addon id, addon name, field), by add-on name.
+    pub fn entry_fields(&self) -> Vec<(String, String, zeima_core::addon::EntryFieldDef)> {
+        let mut addons: Vec<_> = self
+            .loaded()
+            .into_iter()
+            .filter(|a| a.manifest.hooks.contains(&Hook::EntryFieldSearch))
+            .collect();
+        addons.sort_by(|a, b| (&a.manifest.name, &a.manifest.id).cmp(&(&b.manifest.name, &b.manifest.id)));
+        addons
+            .iter()
+            .flat_map(|a| {
+                a.manifest
+                    .entry_fields
+                    .iter()
+                    .map(|f| (a.manifest.id.clone(), a.manifest.name.clone(), f.clone()))
+            })
+            .collect()
+    }
+
+    /// Searches one add-on's entry field. The error is the add-on's message (not set up is no error: it
+    /// returns nothing).
+    pub async fn field_search(
+        &self,
+        addon_id: &str,
+        field: &str,
+        query: &str,
+        project_id: Option<String>,
+    ) -> Result<Vec<sdk::FieldOption>, String> {
+        let addon = self
+            .loaded()
+            .into_iter()
+            .find(|a| {
+                a.manifest.id == addon_id
+                    && a.manifest.hooks.contains(&Hook::EntryFieldSearch)
+                    && a.manifest.entry_fields.iter().any(|f| f.key == field)
+            })
+            .ok_or_else(|| format!("addon {addon_id} is not enabled"))?;
+        let request = sdk::FieldSearchRequest {
+            field: field.into(),
+            query: query.chars().take(MAX_QUERY_CHARS).collect(),
+            project_id,
+        };
+        let input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+        let Some(json) = self
+            .call(&addon, "entry_field_search", input, SUGGEST_TIMEOUT)
+            .await
+        else {
+            let error = self.error(addon_id).unwrap_or_else(|| "search failed".into());
+            let error = error.strip_prefix("entry_field_search: ").unwrap_or(&error);
+            return Err(display_safe(error).chars().take(300).collect());
+        };
+        match serde_json::from_str::<Vec<sdk::FieldOption>>(&json) {
+            Ok(list) => Ok(clean_options(list)),
+            Err(e) => {
+                let message = format!("entry_field_search: {e}");
+                self.set_error(addon_id, Some(message.clone()));
+                Err(message)
+            }
+        }
+    }
+
     /// Quick-switch options from addons; slow or failing addons are skipped.
     pub async fn suggest(&self, query: &str) -> Vec<(String, sdk::Suggestion)> {
         let input = serde_json::to_string(&sdk::SuggestRequest { query: query.into() }).unwrap_or_default();
@@ -1353,13 +2014,68 @@ impl Addons {
                 .await
             {
                 match serde_json::from_str::<Vec<sdk::Suggestion>>(&json) {
-                    Ok(list) => out.extend(list.into_iter().take(20).map(|s| (addon.manifest.id.clone(), s))),
+                    Ok(list) => out.extend(list.into_iter().take(20).map(|mut s| {
+                        s.fields
+                            .retain(|key, _| addon.manifest.entry_fields.iter().any(|f| &f.key == key));
+                        (addon.manifest.id.clone(), s)
+                    })),
                     Err(e) => self.set_error(&addon.manifest.id, Some(format!("quickswitch_suggest: {e}"))),
                 }
             }
         }
         out
     }
+}
+
+/// Events waiting for one add-on at most.
+const EVENT_QUEUE: usize = 1_024;
+
+type Handled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type Handler = Box<dyn Fn(Arc<DomainEvent>) -> Handled + Send>;
+
+/// A queue and a worker per add-on: a slow one delays only itself, and the shared event channel is drained at once.
+#[derive(Default)]
+struct EventQueues(HashMap<String, tokio::sync::mpsc::Sender<Arc<DomainEvent>>>);
+
+impl EventQueues {
+    /// Queues an event for add-on `id`; `handler` makes its worker's function the first time. `false`: the queue
+    /// is full and the event is lost for this add-on.
+    fn push(&mut self, id: &str, event: Arc<DomainEvent>, handler: impl FnOnce() -> Handler) -> bool {
+        let queue = self.0.entry(id.to_string()).or_insert_with(|| {
+            let (queue, mut waiting) = tokio::sync::mpsc::channel(EVENT_QUEUE);
+            let handle = handler();
+            tauri::async_runtime::spawn(async move {
+                while let Some(event) = waiting.recv().await {
+                    handle(event).await;
+                }
+            });
+            queue
+        });
+        queue.try_send(event).is_ok()
+    }
+}
+
+/// Runs the tick an add-on wants after an event, shortly and not too often.
+fn tick_after_event(app: &AppHandle, id: &str) {
+    let now = app.state::<AppState>().core.now_ms();
+    let Some(wait) = app.state::<Addons>().soon_after(id, now) else {
+        return;
+    };
+    let (app, id) = (app.clone(), id.to_string());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let (state, addons) = (app.state::<AppState>(), app.state::<Addons>());
+        addons
+            .waiting_ticks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        addons.tick_soon(&id);
+        let tz = state.core.tz().unwrap_or(chrono_tz::UTC);
+        if addons.tick(state.core.now_ms(), tz).await {
+            crate::background::timeline_changed(&app);
+        }
+    });
 }
 
 /// Loads enabled addons and forwards domain events to them.
@@ -1377,11 +2093,40 @@ pub fn start(app: &AppHandle) {
             Err(err) => eprintln!("could not list addons: {err}"),
         }
         let mut events = state.core.subscribe();
+        let mut queues = EventQueues::default();
         loop {
             match events.recv().await {
-                Ok(event) => addons.dispatch(&event).await,
+                Ok(event) => {
+                    let event = Arc::new(event);
+                    for id in addons.interested(&event) {
+                        let handler = || -> Handler {
+                            let (app, id) = (app.clone(), id.clone());
+                            Box::new(move |event| {
+                                let (app, id) = (app.clone(), id.clone());
+                                Box::pin(async move {
+                                    let core = app.state::<AppState>().core.clone();
+                                    if app.state::<Addons>().deliver(&core, &id, &event).await {
+                                        tick_after_event(&app, &id);
+                                    }
+                                })
+                            })
+                        };
+                        if !queues.push(&id, event.clone(), handler) {
+                            eprintln!("addon {id} is too far behind: an event was dropped");
+                            addons.events_lost(&id);
+                            tick_after_event(&app, &id);
+                        }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     eprintln!("addons missed {n} events");
+                    // Which events, and for whom, is unknown.
+                    for addon in addons.loaded() {
+                        addons.events_lost(&addon.manifest.id);
+                    }
+                    for id in addons.reconciling() {
+                        tick_after_event(&app, &id);
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1546,6 +2291,7 @@ mod tests {
         addons.loaded.lock().unwrap().insert(
             manifest.id.clone(),
             Arc::new(Loaded {
+                record: record.clone(),
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
             }),
@@ -1673,6 +2419,668 @@ mod tests {
         assert!(error.contains("permission 'network'"), "{error}");
     }
 
+    /// Saves a secret for the add-on's current address, as `addon_secret_set` does after asking.
+    async fn save_secret(f: &Fixture, id: &str, value: &str) -> String {
+        let manifest = f.addons.manifest(id).unwrap();
+        let record = f.core.get_addon(id).await.unwrap();
+        let origin = crate::addon_secrets::origin_of(&manifest, &record, "base_url").unwrap();
+        let secrets: Secrets = f.secrets.clone();
+        crate::addon_secrets::store(&f.core, &secrets, id, "token", &origin, value)
+            .await
+            .unwrap();
+        origin
+    }
+
+    async fn searched(f: &Fixture, query: &str) -> Vec<String> {
+        f.addons
+            .field_search("dev.zeima.host-test", "ticket", query, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.value)
+            .collect()
+    }
+
+    const HOST_TEST_GRANTS: [Permission; 3] = [
+        Permission::Network,
+        Permission::EntriesRead,
+        Permission::EntriesWrite,
+    ];
+
+    async fn set_address(f: &Fixture, address: &str) {
+        let values = [("base_url".to_string(), address.to_string())].into();
+        f.core
+            .set_addon_settings("dev.zeima.host-test", &values)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_setting_secret_is_given_only_for_the_address_it_was_saved_for() {
+        let id = "dev.zeima.host-test";
+        let address = [("base_url", "https://tracker.example.com/one")];
+        let Some(f) = load_with(HOST_TEST, &HOST_TEST_GRANTS, &address).await else {
+            return;
+        };
+        assert_eq!(searched(&f, "secret").await, ["none"]);
+        let origin = save_secret(&f, id, "s3cret").await;
+        assert_eq!(origin, "https://tracker.example.com:443");
+        assert_eq!(searched(&f, "secret").await, ["s3cret"]);
+        // Only the name and the address are in the database.
+        let record = f.core.get_addon(id).await.unwrap();
+        assert!(!serde_json::to_string(&record).unwrap().contains("s3cret"));
+        assert_eq!(f.core.addon_secret_names(id).await.unwrap(), ["setting:token"]);
+        assert_eq!(
+            f.core.addon_setting_secrets(id).await.unwrap()["token"],
+            Some(origin)
+        );
+        let manifest = f.addons.manifest(id).unwrap();
+        assert!(!config(&manifest, &record.settings).contains_key("token"));
+        // A plain value under the secret's key never reaches the config either.
+        let stray = [("token".to_string(), "plain".to_string())].into();
+        assert!(!config(&manifest, &stray).contains_key("token"));
+
+        // The same server, another path: still the same address.
+        set_address(&f, "https://tracker.example.com/two").await;
+        assert_eq!(searched(&f, "secret").await, ["s3cret"]);
+        for other in [
+            "https://evil.example.com/one",
+            "http://tracker.example.com/one",
+            "https://tracker.example.com:8443/one",
+            "",
+        ] {
+            set_address(&f, other).await;
+            assert_eq!(searched(&f, "secret").await, ["none"], "{other}");
+        }
+        // Saved for the new address while this plugin still runs with the old one: not given.
+        set_address(&f, "https://evil.example.com").await;
+        save_secret(&f, id, "other").await;
+        assert_eq!(searched(&f, "secret").await, ["none"]);
+
+        set_address(&f, "https://tracker.example.com/one").await;
+        save_secret(&f, id, "s3cret").await;
+        let secrets: Secrets = f.secrets.clone();
+        crate::addon_secrets::clear(&f.core, &secrets, id, "token")
+            .await
+            .unwrap();
+        assert_eq!(searched(&f, "secret").await, ["none"]);
+        assert!(f.secrets.0.lock().unwrap().is_empty());
+        assert!(f.core.addon_secret_names(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_http_takes_a_secret_only_on_the_persons_own_network() {
+        let id = "dev.zeima.host-test";
+        let Some(f) = load(HOST_TEST, &HOST_TEST_GRANTS).await else {
+            return;
+        };
+        let manifest = f.addons.manifest(id).unwrap();
+        for (address, ok) in [
+            ("http://tracker.example.com", false),
+            ("http://8.8.8.8", false),
+            ("http://192.168.1.5:8080/jira", true),
+            ("http://jira.corp.local", true),
+            ("https://tracker.example.com", true),
+        ] {
+            set_address(&f, address).await;
+            let record = f.core.get_addon(id).await.unwrap();
+            let origin = crate::addon_secrets::origin_of(&manifest, &record, "base_url");
+            assert_eq!(origin.is_ok(), ok, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_searches_are_capped_cleaned_and_time_limited() {
+        let Some(f) = load(HOST_TEST, &HOST_TEST_GRANTS).await else {
+            return;
+        };
+        let id = "dev.zeima.host-test";
+        let fields = f.addons.entry_fields();
+        assert_eq!((fields[0].0.as_str(), fields[0].2.key.as_str()), (id, "ticket"));
+        let found = f.addons.field_search(id, "ticket", "many", None).await.unwrap();
+        assert_eq!(found.len(), MAX_FIELD_OPTIONS);
+        assert_eq!(found[0].value, "A-0");
+        assert_eq!(found[0].label, "twolines");
+        assert_eq!(found[0].detail.as_ref().unwrap().len(), 200);
+        assert!(f.addons.field_search(id, "other", "many", None).await.is_err());
+        let started = std::time::Instant::now();
+        let error = f
+            .addons
+            .field_search(id, "ticket", "slow", None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("longer than 800 ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn an_addon_reads_and_writes_only_its_own_entry_fields() {
+        let Some(f) = load(HOST_TEST, &HOST_TEST_GRANTS).await else {
+            return;
+        };
+        let project = project(&f.core).await;
+        let mut input = entry_input(&f.core, &project, "x").await;
+        let value = |v: &str| entry_fields::EntryFieldValue {
+            value: v.into(),
+            label: v.into(),
+            reference: None,
+        };
+        input.addon_fields = Some(
+            [
+                ("dev.zeima.host-test/ticket".to_string(), value("mine")),
+                ("dev.zeima.jira/issue".to_string(), value("theirs")),
+            ]
+            .into(),
+        );
+        let entry = f.core.create_entry(input).await.unwrap();
+        assert_eq!(searched(&f, "seen").await, ["ticket=mine:"]);
+        // Events carry only the add-on's own fields.
+        let event = DomainEvent::EntryCreated { entry: entry.clone() };
+        let loaded = f.addons.loaded().remove(0);
+        let sent = event_for(&f.core, &loaded, &event).await.unwrap();
+        assert!(sent.contains("mine") && !sent.contains("theirs") && !sent.contains("addonFields"));
+        let exported = sdk_entries(vec![entry.clone()], chrono_tz::UTC, "com.example.none");
+        assert!(exported[0].fields.is_empty());
+        f.core.delete_entry(&entry.id).await.unwrap();
+
+        assert_eq!(searched(&f, "create").await, ["ticket"]);
+        let created = f.core.list_entries(Range { from: 0, to: T0 }).await.unwrap();
+        let stored = &created[0].addon_fields["dev.zeima.host-test/ticket"];
+        assert_eq!(
+            (stored.value.as_str(), stored.reference.as_deref()),
+            ("T-1", Some("id-1"))
+        );
+        let error = f
+            .addons
+            .field_search("dev.zeima.host-test", "ticket", "foreign", None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("entry_fields"), "{error}");
+    }
+
+    /// The Jira package against a local stand-in: its address and token as set in the app.
+    #[tokio::test]
+    async fn the_jira_addon_searches_with_the_saved_token() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = seen.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = r#"{"sections":[{"issues":[{"key":"ABC-1","summaryText":"Fix login"}]}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let address = format!("http://127.0.0.1:{port}/jira");
+        let id = "dev.zeima.jira";
+        let Some(f) = load_with(
+            "dev.zeima.jira-1.0.0.zip",
+            &[Permission::Network],
+            &[("base_url", address.as_str())],
+        )
+        .await
+        else {
+            return;
+        };
+        // Not set up yet: nothing, and no error.
+        assert!(f
+            .addons
+            .field_search(id, "issue", "login", None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(f.addons.error(id), None);
+        save_secret(&f, id, "pat-1").await;
+        // The first call may take longer than a search is given on a slow machine; the answer is then cached.
+        let mut found = f.addons.field_search(id, "issue", "login", None).await;
+        for _ in 0..20 {
+            if found.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            found = f.addons.field_search(id, "issue", "login", None).await;
+        }
+        let found = found.unwrap();
+        assert_eq!(
+            (found[0].value.as_str(), found[0].label.as_str()),
+            ("ABC-1", "Fix login")
+        );
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.starts_with("GET /jira/rest/api/2/issue/picker?query=login&currentJQL= "),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer pat-1"),
+            "{request}"
+        );
+        let suggested = f.addons.suggest("login").await;
+        assert_eq!(suggested[0].1.fields["issue"].value, "ABC-1");
+    }
+
+    const ORG_WS: &str = "0192f000-0000-7000-8000-0000000000aa";
+
+    /// An organization "Acme" the person (alice) belongs to, with one entry carrying `fields`.
+    async fn org_entry_with(
+        f: &Fixture,
+        fields: &[(&str, &str)],
+        start: i64,
+    ) -> (zeima_core::Core, zeima_core::model::TimeEntry) {
+        f.core
+            .adopt_org_workspace(ORG_WS, "org-1", "Acme", "alice", "Alice")
+            .await
+            .unwrap();
+        f.core
+            .set_meta(crate::workspaces::ACCOUNT_USER_KEY, "alice")
+            .await
+            .unwrap();
+        let org = f.core.scoped(ORG_WS, "alice");
+        let project = project(&org).await;
+        let mut input = entry_input(&org, &project, "org secret note").await;
+        input.start_at = start;
+        input.end_at = Some(start + HOUR);
+        input.addon_fields = Some(
+            fields
+                .iter()
+                .map(|(k, v)| {
+                    let value = entry_fields::EntryFieldValue {
+                        value: v.to_string(),
+                        label: "Summary".into(),
+                        reference: None,
+                    };
+                    (k.to_string(), value)
+                })
+                .collect(),
+        );
+        let entry = org.create_entry(input).await.unwrap();
+        (org, entry)
+    }
+
+    #[tokio::test]
+    async fn add_ons_without_consent_see_nothing_of_organizations() {
+        let Some(f) = load(HOST_TEST, &HOST_TEST_GRANTS).await else {
+            return;
+        };
+        let (_, entry) = org_entry_with(&f, &[("dev.zeima.host-test/ticket", "T-9")], T0).await;
+        // It declares no [org_entries]: not even a consent row would let it in.
+        f.core
+            .set_addon_org_consent(
+                "dev.zeima.host-test",
+                ORG_WS,
+                Some(&consent("https://x.example:443", false)),
+            )
+            .await
+            .unwrap();
+        assert!(searched(&f, "seen").await.is_empty());
+        let loaded = f.addons.loaded().remove(0);
+        let event = DomainEvent::EntryCreated { entry: entry.clone() };
+        assert_eq!(event_for(&f.core, &loaded, &event).await, None);
+        let deleted = DomainEvent::EntryDeleted {
+            entry_id: entry.id,
+            workspace_id: ORG_WS.into(),
+        };
+        assert_eq!(event_for(&f.core, &loaded, &deleted).await, None);
+    }
+
+    fn consent(origin: &str, notes: bool) -> zeima_core::AddonOrgConsent {
+        zeima_core::AddonOrgConsent {
+            origin: origin.into(),
+            notes,
+        }
+    }
+
+    /// The tick the app runs soon after an event.
+    async fn sync(f: &Fixture, id: &str) {
+        f.addons.tick_soon(id);
+        f.addons.tick(T0, chrono_tz::UTC).await;
+        assert_eq!(f.addons.error(id), None);
+    }
+
+    async fn looked_up(f: &Fixture, entry: &str) -> Vec<sdk::Entry> {
+        let loaded = f.addons.loaded().remove(0);
+        by_id(&f.core, &loaded.manifest, &loaded.record, &[entry.to_string()])
+            .await
+            .unwrap()
+    }
+
+    /// A stand-in Jira Data Center; returns its address and the requests (head and body) it gets.
+    fn fake_jira() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // What was posted, as the worklog `7` is read back.
+            let mut posted = String::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        body.len() >= length
+                    });
+                    if complete || n == 0 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&data).into_owned();
+                let (status, body) = if request.starts_with("POST") {
+                    posted = request
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.to_string())
+                        .unwrap_or_default();
+                    ("201 Created", r#"{"id":"7"}"#.to_string())
+                } else if request.contains("/myself") {
+                    ("200 OK", r#"{"key":"me","name":"me"}"#.to_string())
+                } else if request.starts_with("DELETE") {
+                    ("204 No Content", String::new())
+                } else if request.contains("/worklog/7") {
+                    let mut worklog: serde_json::Value = serde_json::from_str(&posted).unwrap_or_default();
+                    worklog["id"] = "7".into();
+                    worklog["author"] = serde_json::json!({ "key": "me", "name": "me" });
+                    ("200 OK", worklog.to_string())
+                } else {
+                    ("200 OK", r#"{"total":0,"worklogs":[]}"#.to_string())
+                };
+                let _ = seen.send(request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (address, requests)
+    }
+
+    #[tokio::test]
+    async fn organization_worklogs_need_the_scope_and_the_consent() {
+        let id = "dev.zeima.jira";
+        let grants = [
+            Permission::Network,
+            Permission::EntriesRead,
+            Permission::EntryFieldsWrite,
+            Permission::Notify,
+        ];
+        for scope in ["personal", "all"] {
+            let (address, requests) = fake_jira();
+            let settings = [
+                ("base_url", address.as_str()),
+                ("worklogs", "true"),
+                ("worklog_scope", scope),
+            ];
+            let Some(f) = load_with("dev.zeima.jira-1.0.0.zip", &grants, &settings).await else {
+                return;
+            };
+            let origin = save_secret(&f, id, "pat").await;
+            let (org, entry) = org_entry_with(&f, &[("dev.zeima.jira/issue", "ABC-1")], T0).await;
+            let event = DomainEvent::EntryCreated { entry: entry.clone() };
+            let loaded = f.addons.loaded().remove(0);
+            // No consent: the add-on's setting alone is never enough.
+            assert_eq!(event_for(&f.core, &loaded, &event).await, None);
+            f.addons.dispatch(&f.core, &event).await;
+            f.addons.tick(T0, chrono_tz::UTC).await;
+            assert!(requests.try_recv().is_err());
+            // A consent for another address is none.
+            f.core
+                .set_addon_org_consent(id, ORG_WS, Some(&consent("https://elsewhere.example:443", false)))
+                .await
+                .unwrap();
+            assert_eq!(event_for(&f.core, &loaded, &event).await, None);
+            f.core
+                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
+                .await
+                .unwrap();
+            // What it gets: times and its field, no note, project or activity.
+            let sent = event_for(&f.core, &loaded, &event).await.unwrap();
+            assert!(sent.contains("ABC-1") && sent.contains("Acme"), "{sent}");
+            assert!(!sent.contains("org secret note"), "{sent}");
+            assert!(!sent.contains(entry.project_id.as_deref().unwrap()), "{sent}");
+            // Somebody else's entry of the organization never.
+            let mut theirs = entry.clone();
+            theirs.user_id = "bob".into();
+            let theirs = DomainEvent::EntryCreated { entry: theirs };
+            assert_eq!(event_for(&f.core, &loaded, &theirs).await, None);
+
+            f.addons.dispatch(&f.core, &event).await;
+            assert_eq!(f.addons.error(id), None);
+            // The event only queues: nothing is sent inside it.
+            assert!(requests.try_recv().is_err());
+            sync(&f, id).await;
+            let sent: Vec<String> = requests.try_iter().collect();
+            if scope == "personal" {
+                assert!(sent.is_empty(), "{sent:?}");
+                continue;
+            }
+            let post = sent.iter().find(|r| r.starts_with("POST")).expect("a worklog");
+            assert!(
+                post.starts_with("POST /rest/api/2/issue/ABC-1/worklog?adjustEstimate=auto "),
+                "{post}"
+            );
+            assert!(post.contains(&format!("[zeima:{}]", entry.id)), "{post}");
+            assert!(
+                post.contains("\"timeSpentSeconds\":3600") && !post.contains("secret note"),
+                "{post}"
+            );
+            let stored = org.get_entry(&entry.id).await.unwrap();
+            assert_eq!(
+                stored.addon_fields["dev.zeima.jira/issue"].reference.as_deref(),
+                Some(format!("7@{address}").as_str())
+            );
+            // Revoked: nothing more.
+            f.core.set_addon_org_consent(id, ORG_WS, None).await.unwrap();
+            f.addons
+                .dispatch(
+                    &f.core,
+                    &DomainEvent::EntryUpdated {
+                        entry: stored,
+                        by_addon: None,
+                    },
+                )
+                .await;
+            // Nor is a deletion that cannot be seen any more taken for one: the consent is gone.
+            sync(&f, id).await;
+            assert!(requests.try_recv().is_err());
+            f.core
+                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
+                .await
+                .unwrap();
+            sync(&f, id).await;
+            assert!(requests.try_iter().all(|r| r.starts_with("GET")));
+            // Deleted, and the event is lost: the tick finds the tombstone.
+            org.delete_entry(&entry.id).await.unwrap();
+            f.core.set_addon_org_consent(id, ORG_WS, None).await.unwrap();
+            sync(&f, id).await;
+            assert!(requests.try_recv().is_err(), "without consent nothing is known");
+            f.core
+                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
+                .await
+                .unwrap();
+            sync(&f, id).await;
+            let sent: Vec<String> = requests.try_iter().collect();
+            assert!(
+                sent.iter()
+                    .any(|r| r.starts_with("DELETE /rest/api/2/issue/ABC-1/worklog/7")),
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn organization_notes_need_a_consent_that_covers_them() {
+        let id = "dev.zeima.jira";
+        let settings = [("base_url", "https://jira.example.com"), ("send_note", "true")];
+        let grants = [Permission::Network, Permission::EntriesRead];
+        let Some(f) = load_with("dev.zeima.jira-1.0.0.zip", &grants, &settings).await else {
+            return;
+        };
+        let (_, entry) = org_entry_with(&f, &[("dev.zeima.jira/issue", "ABC-1")], T0).await;
+        let event = DomainEvent::EntryCreated { entry };
+        let loaded = f.addons.loaded().remove(0);
+        for notes in [false, true] {
+            f.core
+                .set_addon_org_consent(id, ORG_WS, Some(&consent("https://jira.example.com:443", notes)))
+                .await
+                .unwrap();
+            let sent = event_for(&f.core, &loaded, &event).await.unwrap();
+            assert_eq!(sent.contains("org secret note"), notes, "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unlinked_and_foreign_organization_entries_stay_unknown() {
+        let id = "dev.zeima.jira";
+        let settings = [("base_url", "https://jira.example.com")];
+        let grants = [Permission::Network, Permission::EntriesRead];
+        let Some(f) = load_with("dev.zeima.jira-1.0.0.zip", &grants, &settings).await else {
+            return;
+        };
+        let (org, plain) = org_entry_with(&f, &[], T0).await;
+        f.core
+            .set_addon_org_consent(id, ORG_WS, Some(&consent("https://jira.example.com:443", false)))
+            .await
+            .unwrap();
+        let loaded = f.addons.loaded().remove(0);
+        let updated = |entry: &zeima_core::model::TimeEntry| DomainEvent::EntryUpdated {
+            entry: entry.clone(),
+            by_addon: None,
+        };
+        let deleted = |entry_id: &str| DomainEvent::EntryDeleted {
+            entry_id: entry_id.into(),
+            workspace_id: ORG_WS.into(),
+        };
+        // Never linked: neither its changes nor its deletion.
+        assert_eq!(event_for(&f.core, &loaded, &updated(&plain)).await, None);
+        org.delete_entry(&plain.id).await.unwrap();
+        assert_eq!(event_for(&f.core, &loaded, &deleted(&plain.id)).await, None);
+        // Unknown, or somebody else's: not the person's own deletion.
+        assert_eq!(event_for(&f.core, &loaded, &deleted("nobody")).await, None);
+        let mut input = entry_input(&org, plain.project_id.as_deref().unwrap(), "n").await;
+        input.start_at = T0 + 2 * HOUR;
+        input.end_at = Some(T0 + 3 * HOUR);
+        let value = entry_fields::EntryFieldValue {
+            value: "ABC-1".into(),
+            label: "Summary".into(),
+            reference: None,
+        };
+        input.addon_fields = Some([("dev.zeima.jira/issue".to_string(), value)].into());
+        let linked = org.create_entry(input).await.unwrap();
+        assert!(event_for(&f.core, &loaded, &updated(&linked)).await.is_some());
+        assert!(looked_up(&f, &plain.id).await.is_empty());
+        assert_eq!(looked_up(&f, &linked.id).await.len(), 1);
+        // The link goes: told once.
+        let mut gone = linked.clone();
+        gone.addon_fields.clear();
+        f.addons.dispatch(&f.core, &updated(&gone)).await;
+        assert_eq!(f.addons.error(id), None);
+        assert_eq!(event_for(&f.core, &loaded, &updated(&gone)).await, None);
+        // It can still look the entry up, without the note.
+        org.set_addon_field(&linked.id, id, "issue", None).await.unwrap();
+        let found = looked_up(&f, &linked.id).await;
+        assert_eq!(
+            (found.len(), found[0].fields.len(), found[0].note.as_str()),
+            (1, 0, "")
+        );
+        let theirs = f.core.scoped(ORG_WS, "bob");
+        org.delete_entry(&linked.id).await.unwrap();
+        assert!(event_for(&f.core, &loaded, &deleted(&linked.id)).await.is_some());
+        assert!(theirs
+            .deleted_entries(std::slice::from_ref(&linked.id))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_the_allowed_host_is_not_followed() {
+        use std::io::{Read, Write};
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/stolen", elsewhere.local_addr().unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = seen.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let settings = [("base_url", address.as_str())];
+        let Some(f) = load_with("dev.zeima.jira-1.0.0.zip", &[Permission::Network], &settings).await else {
+            return;
+        };
+        let id = "dev.zeima.jira";
+        save_secret(&f, id, "pat").await;
+        let found = f.addons.field_search(id, "issue", "login", None).await;
+        assert!(found.is_err(), "{found:?}");
+        assert!(requests.recv_timeout(Duration::from_secs(5)).is_ok());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
+    }
+
+    #[test]
+    fn a_tick_after_events_waits_a_moment_and_is_not_repeated_at_once() {
+        let addons = Addons::default();
+        assert_eq!(addons.soon_after("a", T0), Some(Duration::from_secs(2)));
+        // One is waiting already: more events add none.
+        assert_eq!(addons.soon_after("a", T0), None);
+        addons.waiting_ticks.lock().unwrap().clear();
+        addons.last_tick.lock().unwrap().insert("a".into(), T0);
+        assert_eq!(addons.soon_after("a", T0 + 5_000), Some(Duration::from_secs(10)));
+        assert_eq!(addons.soon_after("b", T0), Some(Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn a_slow_add_on_delays_only_itself_and_overflows_alone() {
+        let mut queues = EventQueues::default();
+        let (done, mut got) = tokio::sync::mpsc::unbounded_channel();
+        let event = Arc::new(DomainEvent::EntryDeleted {
+            entry_id: "e".into(),
+            workspace_id: "w".into(),
+        });
+        let slow = || -> Handler { Box::new(|_| Box::pin(std::future::pending::<()>())) };
+        let mut dropped = 0;
+        for _ in 0..EVENT_QUEUE + 10 {
+            dropped += usize::from(!queues.push("slow", event.clone(), slow));
+        }
+        assert!(dropped >= 9, "{dropped}");
+        let fast = move || -> Handler {
+            Box::new(move |_| {
+                let done = done.clone();
+                Box::pin(async move {
+                    let _ = done.send(());
+                })
+            })
+        };
+        assert!(queues.push("fast", event, fast));
+        tokio::time::timeout(Duration::from_secs(5), got.recv())
+            .await
+            .expect("not held up by the slow one");
+    }
+
     /// Serves `body` for every request on a free local port; returns the
     /// address.
     fn serve_once(body: &'static str) -> String {
@@ -1772,6 +3180,7 @@ mod tests {
             billable: None,
             tag_ids: vec![],
             cost_center_id: None,
+            addon_fields: None,
         }
     }
 
@@ -1796,7 +3205,7 @@ mod tests {
                 from: range.from,
                 to: range.to,
             },
-            entries: sdk_entries(entries, chrono_tz::UTC),
+            entries: sdk_entries(entries, chrono_tz::UTC, "dev.zeima.csv-export"),
             projects: convert(f.core.list_projects(true).await.unwrap()).unwrap(),
             regional: sdk::Regional {
                 date_format: "dmy".into(),
@@ -1827,7 +3236,9 @@ mod tests {
             .await
             .unwrap();
 
-        f.addons.dispatch(&DomainEvent::EntryStopped { entry }).await;
+        f.addons
+            .dispatch(&f.core, &DomainEvent::EntryStopped { entry })
+            .await;
         assert_eq!(f.addons.error(id), None);
         let stored = f.core.addon_kv_get(id, "recent").await.unwrap().unwrap();
         assert!(stored.contains("Write docs"));
@@ -1841,7 +3252,9 @@ mod tests {
         // `notify` was not granted: the call fails and nothing is shown.
         let date = "2026-10-05".parse().unwrap();
         let day = f.core.work_days(date, date).await.unwrap().remove(0);
-        f.addons.dispatch(&DomainEvent::DayClosed { date, day }).await;
+        f.addons
+            .dispatch(&f.core, &DomainEvent::DayClosed { date, day })
+            .await;
         let error = f.addons.error(id).unwrap();
         assert!(error.contains("permission 'notify'"), "{error}");
         assert!(f.notifications.lock().unwrap().is_empty());
@@ -1864,7 +3277,9 @@ mod tests {
             .unwrap();
         let date = "2026-10-05".parse().unwrap();
         let day = f.core.work_days(date, date).await.unwrap().remove(0);
-        f.addons.dispatch(&DomainEvent::DayClosed { date, day }).await;
+        f.addons
+            .dispatch(&f.core, &DomainEvent::DayClosed { date, day })
+            .await;
         assert_eq!(f.addons.error("dev.zeima.recent-notes"), None);
         let shown = f.notifications.lock().unwrap().clone();
         assert_eq!(

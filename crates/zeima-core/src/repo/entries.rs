@@ -9,6 +9,7 @@ use super::{
     resolve_cost_center, soft_delete, validate_entry_tags,
 };
 use crate::db::{Core, WriteTx};
+use crate::entry_fields::{self, EntryFieldValue, EntryFields, MAX_FIELDS};
 use crate::events::DomainEvent;
 use crate::model::{BulkResult, EntryInput, EntryPatch, EntrySource, Tag, TimeEntry};
 use crate::report::{build_report, Report, ReportQuery};
@@ -16,11 +17,21 @@ use crate::summary::{summarize, Range, Summary};
 use crate::{Error, Result};
 
 /// Live tag ids are aggregated into a comma-separated column.
+/// A tombstone of a time entry ([`Core::deleted_entries`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeletedEntry {
+    pub id: String,
+    /// Unix ms.
+    pub deleted_at: i64,
+    /// The add-on fields it had.
+    pub addon_fields: EntryFields,
+}
+
 macro_rules! select {
     () => {
         "SELECT e.id, e.workspace_id, e.user_id, e.activity_id, e.project_id, e.start_at, e.end_at,
     e.tz, e.note, e.billable, e.source, e.source_ref, e.locked, e.cost_center_id,
-    e.created_at, e.updated_at,
+    e.addon_fields, e.created_at, e.updated_at,
     (SELECT group_concat(et.tag_id) FROM time_entry_tag et
        JOIN tag t ON t.id = et.tag_id AND t.deleted_at IS NULL
       WHERE et.entry_id = e.id) AS tag_ids
@@ -50,6 +61,10 @@ fn from_row(r: &SqliteRow) -> Result<TimeEntry> {
         locked: r.try_get("locked")?,
         tag_ids,
         cost_center_id: r.try_get("cost_center_id")?,
+        addon_fields: r
+            .try_get::<Option<String>, _>("addon_fields")?
+            .map(|t| entry_fields::from_text(&t))
+            .unwrap_or_default(),
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })
@@ -188,6 +203,74 @@ impl Core {
         Ok(entry)
     }
 
+    /// Of `ids`, the person's entries of this workspace that were deleted: those with a tombstone. An id that is
+    /// merely not here (another workspace, not synced, removed with its workspace) is never listed.
+    pub async fn deleted_entries(&self, ids: &[String]) -> Result<Vec<DeletedEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, deleted_at, addon_fields FROM time_entry
+             WHERE workspace_id = ? AND user_id = ? AND deleted_at IS NOT NULL
+               AND id IN (SELECT value FROM json_each(?))
+             ORDER BY id",
+        )
+        .bind(&self.ctx().workspace_id)
+        .bind(&self.ctx().user_id)
+        .bind(serde_json::to_string(ids)?)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(DeletedEntry {
+                    id: r.try_get("id")?,
+                    deleted_at: r.try_get("deleted_at")?,
+                    addon_fields: r
+                        .try_get::<Option<String>, _>("addon_fields")?
+                        .map(|t| entry_fields::from_text(&t))
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// Sets (or removes) one add-on's field on an entry, as that add-on: only `<addon_id>/<field>` changes, the
+    /// reference is taken as given, and the add-on gets no event about it. Locked entries are refused.
+    pub async fn set_addon_field(
+        &self,
+        id: &str,
+        addon_id: &str,
+        field: &str,
+        value: Option<EntryFieldValue>,
+    ) -> Result<TimeEntry> {
+        let key = format!("{addon_id}/{field}");
+        if !entry_fields::is_entry_key(&key) {
+            return Err(Error::validation("field", "is not an add-on field"));
+        }
+        let mut tx = self.begin().await?;
+        let user = tx.ctx().user_id.clone();
+        let ws = tx.ctx().workspace_id.clone();
+        let existing = fetch_entry(tx.conn(), &ws, &user, id).await?;
+        ensure_unlocked(&existing)?;
+        let mut fields = existing.addon_fields.clone();
+        match value {
+            Some(value) => fields.insert(key, value),
+            None => fields.remove(&key),
+        };
+        let fields = entry_fields::check(fields)?;
+        if fields == existing.addon_fields {
+            return Ok(existing);
+        }
+        let entry = write_entry_row(
+            &mut tx,
+            TimeEntry {
+                addon_fields: fields,
+                ..existing
+            },
+            Some(addon_id.to_string()),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(entry)
+    }
+
     /// Applies `patch` to the given entries in one transaction. Locked
     /// entries are skipped; any other problem rolls everything back.
     pub async fn bulk_update_entries(&self, ids: &[String], patch: EntryPatch) -> Result<BulkResult> {
@@ -250,6 +333,7 @@ impl Core {
                 note: e.note.clone(),
                 billable: Some(patch.billable.unwrap_or(e.billable)),
                 tag_ids,
+                addon_fields: None,
             }
             .normalized()?;
             update_in(&mut tx, e, input, false).await?;
@@ -317,11 +401,29 @@ impl Core {
         }
         entries.sort_by_key(|e| (e.start_at, e.id.clone()));
         let mut rest = entries.into_iter();
-        let first = rest.next().expect("at least two entries");
+        let mut first = rest.next().expect("at least two entries");
+        // Without fields in the input, the combined entry keeps the earliest entry's and takes what the others add.
+        let mut combined: EntryFields = first.addon_fields.clone();
         for e in rest {
             soft_delete(&mut tx, "time_entry", &e.id).await?;
             invalidate_entry_days(&mut tx, e.start_at, e.end_at).await?;
+            // References name something made for the deleted entry: not carried over.
+            for (key, value) in entry_fields::copied(&e.addon_fields) {
+                if combined.len() < MAX_FIELDS {
+                    combined.entry(key).or_insert(value);
+                }
+            }
         }
+        // References of fields the input keeps come from whichever entry had them.
+        let input_fields = input
+            .addon_fields
+            .clone()
+            .map(|f| entry_fields::keep_references(f, &combined));
+        first.addon_fields = combined;
+        let input = EntryInput {
+            addon_fields: input_fields,
+            ..input
+        };
         if input.end_at.is_none() {
             return Err(Error::validation("endAt", "a combined entry needs an end"));
         }
@@ -355,6 +457,7 @@ impl Core {
         let s = tx.stamp();
         let second = TimeEntry {
             id: crate::ids::new_id(),
+            addon_fields: entry_fields::copied(&second_template.addon_fields),
             start_at: at,
             created_at: s.now,
             updated_at: s.now,
@@ -377,6 +480,7 @@ impl Core {
         let s = tx.stamp();
         let copy = TimeEntry {
             id: crate::ids::new_id(),
+            addon_fields: entry_fields::copied(&existing.addon_fields),
             start_at: end,
             end_at: Some(end + (end - existing.start_at)),
             source: EntrySource::Manual,
@@ -425,7 +529,12 @@ async fn update_in(
         input.start_at,
     )
     .await?;
+    let addon_fields = match input.addon_fields {
+        Some(new) => entry_fields::keep_references(new, &existing.addon_fields),
+        None => existing.addon_fields.clone(),
+    };
     let entry = TimeEntry {
+        addon_fields,
         activity_id: input.activity_id,
         project_id: input.project_id,
         start_at: input.start_at,
@@ -494,6 +603,7 @@ pub(crate) async fn new_entry(
         locked: false,
         tag_ids: input.tag_ids,
         cost_center_id,
+        addon_fields: input.addon_fields.unwrap_or_default(),
         created_at: now,
         updated_at: now,
     })
@@ -503,9 +613,9 @@ pub(crate) async fn insert_entry(tx: &mut WriteTx<'_>, e: &TimeEntry) -> Result<
     let s = tx.stamp();
     let inserted = sqlx::query(
         "INSERT INTO time_entry (id, workspace_id, user_id, activity_id, project_id, start_at, end_at, tz,
-            note, billable, source, source_ref, locked, cost_center_id, created_at, updated_at, hlc,
-            origin_device)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            note, billable, source, source_ref, locked, cost_center_id, addon_fields, created_at, updated_at,
+            hlc, origin_device)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&e.id)
     .bind(&e.workspace_id)
@@ -521,6 +631,7 @@ pub(crate) async fn insert_entry(tx: &mut WriteTx<'_>, e: &TimeEntry) -> Result<
     .bind(&e.source_ref)
     .bind(e.locked)
     .bind(&e.cost_center_id)
+    .bind(entry_fields::to_text(&e.addon_fields))
     .bind(e.created_at)
     .bind(e.updated_at)
     .bind(&s.hlc)
@@ -538,7 +649,15 @@ pub(crate) async fn insert_entry(tx: &mut WriteTx<'_>, e: &TimeEntry) -> Result<
 
 /// Writes all mutable fields of an existing entry and returns it with the
 /// new `updated_at`.
-pub(crate) async fn update_entry_row(tx: &mut WriteTx<'_>, mut e: TimeEntry) -> Result<TimeEntry> {
+pub(crate) async fn update_entry_row(tx: &mut WriteTx<'_>, e: TimeEntry) -> Result<TimeEntry> {
+    write_entry_row(tx, e, None).await
+}
+
+async fn write_entry_row(
+    tx: &mut WriteTx<'_>,
+    mut e: TimeEntry,
+    by_addon: Option<String>,
+) -> Result<TimeEntry> {
     let ws = tx.ctx().workspace_id.clone();
     let old: Option<(i64, Option<i64>)> = sqlx::query_as(
         "SELECT start_at, end_at FROM time_entry WHERE id = ? AND user_id = ? AND workspace_id = ?",
@@ -556,7 +675,7 @@ pub(crate) async fn update_entry_row(tx: &mut WriteTx<'_>, mut e: TimeEntry) -> 
     e.updated_at = s.now;
     let updated = sqlx::query(
         "UPDATE time_entry SET activity_id = ?, project_id = ?, start_at = ?, end_at = ?, tz = ?, note = ?,
-            billable = ?, locked = ?, cost_center_id = ?, updated_at = ?, hlc = ?, origin_device = ?
+            billable = ?, locked = ?, cost_center_id = ?, addon_fields = ?, updated_at = ?, hlc = ?, origin_device = ?
          WHERE id = ? AND user_id = ? AND workspace_id = ?",
     )
     .bind(&e.activity_id)
@@ -568,6 +687,7 @@ pub(crate) async fn update_entry_row(tx: &mut WriteTx<'_>, mut e: TimeEntry) -> 
     .bind(e.billable)
     .bind(e.locked)
     .bind(&e.cost_center_id)
+    .bind(entry_fields::to_text(&e.addon_fields))
     .bind(e.updated_at)
     .bind(&s.hlc)
     .bind(&s.device)
@@ -589,7 +709,10 @@ pub(crate) async fn update_entry_row(tx: &mut WriteTx<'_>, mut e: TimeEntry) -> 
         .await?;
     write_tags(tx.conn(), &e.id, &e.tag_ids).await?;
     tx.log_upsert("time_entry", &e.id, &s, &e).await?;
-    tx.emit(DomainEvent::EntryUpdated { entry: e.clone() });
+    tx.emit(DomainEvent::EntryUpdated {
+        entry: e.clone(),
+        by_addon,
+    });
     Ok(e)
 }
 

@@ -191,6 +191,7 @@ impl Core {
                 billable: Some(e.billable),
                 tag_ids,
                 cost_center_id: None,
+                addon_fields: None,
             };
             match self.create_entry(input).await {
                 Ok(_) => report.created_entries += 1,

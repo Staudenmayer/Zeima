@@ -312,6 +312,7 @@ fn entry_input(start: i64, end: i64) -> EntryInput {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     }
 }
 
@@ -408,6 +409,7 @@ fn start(activity: Option<String>, note: &str) -> zeima_core::model::StartTimer 
         tag_ids: vec![],
         note: note.into(),
         billable: None,
+        addon_fields: None,
     }
 }
 

@@ -131,6 +131,26 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
       expect(await results(ANNA, [upsert('time_entry', id(23), 10, { startAt: 1 })])).toEqual([{ status: 'rejected', reason: 'forbidden' }])
     })
 
+    it('keep add-on fields to the entry\'s owner', async () => {
+      const E = id(24)
+      const stored = async () => {
+        const [row] = await db.db.select().from(schema.syncRow).where(and(eq(schema.syncRow.workspaceId, ws), eq(schema.syncRow.rowId, E)))
+        return row!.fields as Record<string, { v: unknown }>
+      }
+      expect(await results(ANNA, [upsert('time_entry', E, 10, { userId: ANNA, startAt: 5, endAt: 6, addonFields: 'mine' })])).toEqual([{ status: 'applied' }])
+      for (const [who, h] of [[MANAGER, 20], [ADMIN, 21], [OWNER, 22]] as const) {
+        // The correction goes through; the add-on fields in it do not.
+        expect(await results(who, [upsert('time_entry', E, h, { note: `by ${h}`, addonFields: 'forged' })])).toEqual([{ status: 'applied' }])
+        expect([(await stored()).note!.v, (await stored()).addonFields!.v]).toEqual([`by ${h}`, 'mine'])
+        await results(who, [upsert('time_entry', E, h + 10, { addonFields: null })])
+        expect((await stored()).addonFields!.v).toBe('mine')
+      }
+      expect(await results(ANNA, [upsert('time_entry', E, 50, { addonFields: 'changed' })])).toEqual([{ status: 'applied' }])
+      expect((await stored()).addonFields!.v).toBe('changed')
+      // The tests that follow list what people see.
+      await db.db.delete(schema.syncRow).where(and(eq(schema.syncRow.workspaceId, ws), eq(schema.syncRow.rowId, E)))
+    })
+
     it('are corrected by managers of their people, owners and admins (entry.write_locked)', async () => {
       expect(await results(MANAGER, [upsert('time_entry', E_ANNA, 30, { note: 'fixed' })])).toEqual([{ status: 'applied' }])
       expect(await results(MANAGER, [upsert('time_entry', E_BEN, 30, { note: 'not my team' })])).toEqual([{ status: 'rejected', reason: 'forbidden' }])
@@ -205,7 +225,7 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
   describe('policies', () => {
     const POL = id(70), POL_DEV = id(71)
     const E1 = id(72), E2 = id(73)
-    const entry = (userId: string, extra: Record<string, unknown> = {}) => ({ userId, startAt: 1_000, endAt: 2_000, note: 'secret', projectId: id(10), tagIds: [id(11)], activityId: id(13), locked: false, ...extra })
+    const entry = (userId: string, extra: Record<string, unknown> = {}) => ({ userId, startAt: 1_000, endAt: 2_000, note: 'secret', projectId: id(10), tagIds: [id(11)], activityId: id(13), addonFields: '{"com.example.tracker/issue":{"value":"ABC-1","label":"Secret project","ref":null}}', locked: false, ...extra })
 
     it('are set by people with the right and read by everyone', async () => {
       expect(await results(ANNA, [upsert('org_policy', POL, 600, { groupPath: null, requireProject: true })])).toEqual([{ status: 'rejected', reason: 'forbidden' }])
@@ -234,11 +254,15 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
       await results(ADMIN, [upsert('org_policy', POL_DEV, 630, { managerVisibility: 'hide_notes' })])
       expect((await seen(MANAGER))!.note!.v).toBe('')
       expect((await seen(MANAGER))!.projectId!.v).toBe(id(10))
+      expect((await seen(MANAGER))!.addonFields!.v, 'a field label carries an issue title').toBeNull()
+      expect((await seen(ANNA))!.addonFields!.v).toContain('Secret project')
       expect((await seen(ANNA))!.note!.v, 'the person still sees their own').toBe('secret')
       await results(ADMIN, [upsert('org_policy', POL_DEV, 640, { managerVisibility: 'totals_only' })])
       const totals = (await seen(MANAGER))!
       expect([totals.note!.v, totals.projectId!.v, totals.tagIds!.v]).toEqual(['', null, []])
       expect(totals.startAt!.v).toBe(1_000)
+      expect(totals.addonFields!.v, 'add-on fields name the work, like the project').toBeNull()
+      expect((await seen(ANNA))!.addonFields!.v).toContain('ABC-1')
     })
 
     it('can hide who is online', async () => {

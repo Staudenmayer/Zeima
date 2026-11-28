@@ -1,0 +1,77 @@
+# Links time entries to Jira issues (Jira Cloud and Data Center). Everything is set up in the app.
+id = "dev.zeima.jira"
+name = "Jira"
+version = "1.0.0"
+author = "Zeima"
+description = "Search Jira issues in the entry dialog and the quick switch, link them to your time entries and, if you turn it on, send the time as worklogs. Works with Jira Cloud (API token) and Jira Data Center (personal access token). Set the address and token in the add-on settings after installing."
+min_app_version = "1.0.0"
+wasm = "jira.wasm"
+permissions = ["network", "entries:read", "entries:fields", "notify"]
+host_settings = ["base_url"]
+hooks = ["entry_field.search", "quickswitch.suggest", "schedule.tick", "entry.created", "entry.stopped", "entry.updated", "entry.deleted"]
+# The tick empties the search cache (so a result is at most this old) and sends waiting worklogs; entry events only
+# queue them, so it also runs soon after those.
+schedule_minutes = 5
+tick_after_events = true
+
+[[entry_fields]]
+key = "issue"
+label = "Jira issue"
+placeholder = "Issue key or words from the summary"
+
+[[settings]]
+key = "base_url"
+label = "Jira address"
+type = "text"
+required = true
+description = "For example https://example.atlassian.net or https://tools.example.com/jira"
+
+[[settings]]
+key = "deployment"
+label = "Kind of Jira"
+type = "select"
+default = "auto"
+options = [
+  { value = "auto", label = "Automatic (Cloud for atlassian.net)" },
+  { value = "cloud", label = "Cloud" },
+  { value = "datacenter", label = "Data Center / Server" },
+]
+
+[[settings]]
+key = "email"
+label = "Account email (Cloud only)"
+type = "text"
+
+[[settings]]
+key = "token"
+label = "API token or personal access token"
+type = "secret"
+bound_to = "base_url"
+description = "Cloud: an API token of your Atlassian account. Data Center: a personal access token."
+
+[[settings]]
+key = "worklogs"
+label = "Send time entries to Jira as worklogs"
+type = "boolean"
+default = "false"
+description = "Stopped entries with a Jira issue, from the moment you turn this on. Changes and deletions made on this device are passed on."
+
+[[settings]]
+key = "worklog_scope"
+label = "Which entries are sent"
+type = "select"
+default = "personal"
+options = [
+  { value = "personal", label = "Personal workspace only" },
+  { value = "all", label = "Also organizations you allow below" },
+]
+
+[[settings]]
+key = "send_note"
+label = "Send the entry's note with the worklog"
+type = "boolean"
+default = "false"
+
+[org_entries]
+bound_to = "base_url"
+note_setting = "send_note"

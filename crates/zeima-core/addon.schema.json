@@ -18,6 +18,14 @@
       "type": "string",
       "default": ""
     },
+    "entry_fields": {
+      "description": "Fields on time entries, searched through `entry_field.search` (at most 2).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/EntryFieldDef"
+      }
+    },
     "export_formats": {
       "description": "Formats offered in the report export menu (`report.export`).",
       "type": "array",
@@ -71,6 +79,18 @@
         "$ref": "#/$defs/OAuthProvider"
       }
     },
+    "org_entries": {
+      "description": "The add-on can ask for time entries of organizations: those carrying one of its fields, per organization,\nafter the person agrees.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OrgEntries"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "permissions": {
       "type": "array",
       "default": [],
@@ -98,6 +118,11 @@
     },
     "sync_on_focus": {
       "description": "Also run `schedule.tick` when the app's window gets the focus (at most\nonce a minute).",
+      "type": "boolean",
+      "default": false
+    },
+    "tick_after_events": {
+      "description": "Also run `schedule.tick` soon after an entry event was delivered (a few seconds later, not more often than\nevery few seconds) and after events were lost.",
       "type": "boolean",
       "default": false
     },
@@ -131,6 +156,31 @@
           "type": "string",
           "const": "token"
         }
+      ]
+    },
+    "EntryFieldDef": {
+      "description": "A field the add-on adds to time entries; its values come from the `entry_field.search` hook.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Letters, digits and `_`; unique within the add-on.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "label"
       ]
     },
     "ExportFormatDef": {
@@ -203,6 +253,11 @@
           "description": "Answers participants gave elsewhere, shown beside a meeting.",
           "type": "string",
           "const": "meeting.responses"
+        },
+        {
+          "description": "Search behind the add-on's `entry_fields` in the entry dialog.",
+          "type": "string",
+          "const": "entry_field.search"
         }
       ]
     },
@@ -312,6 +367,28 @@
         "token_url"
       ]
     },
+    "OrgEntries": {
+      "description": "`[org_entries]`: what an organization consent is bound to.",
+      "type": "object",
+      "properties": {
+        "bound_to": {
+          "description": "The `host_settings` key of the server the entries are sent to; changing its address revokes consents.",
+          "type": "string"
+        },
+        "note_setting": {
+          "description": "A boolean setting; while it is `true` the entries carry their notes, otherwise they never do.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bound_to"
+      ]
+    },
     "Permission": {
       "description": "What an addon may do. The user grants all requested permissions when\ninstalling; host functions check them on every call.",
       "oneOf": [
@@ -332,6 +409,11 @@
           "description": "Create time entries.",
           "type": "string",
           "const": "entries:write"
+        },
+        {
+          "description": "Set the add-on's own `entry_fields` on existing time entries.",
+          "type": "string",
+          "const": "entries:fields"
         },
         {
           "description": "Read the activities (what kind of work an entry is).",
@@ -379,6 +461,14 @@
       "description": "One field of the addon's settings form. Values reach the addon as\nExtism config strings under `key` (booleans as `true`/`false`).",
       "type": "object",
       "properties": {
+        "bound_to": {
+          "description": "For `secret` fields (required there): the `host_settings` key whose address the secret is saved for.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "default": {
           "description": "Default value as text.",
           "type": [
@@ -456,6 +546,11 @@
           "description": "Text shown masked in the form.",
           "type": "string",
           "const": "password"
+        },
+        {
+          "description": "Kept in the OS keychain and bound to the address in `bound_to`; entered through its own form control,\nnever part of the settings or the add-on's config (`host::setting_secret`).",
+          "type": "string",
+          "const": "secret"
         }
       ]
     },

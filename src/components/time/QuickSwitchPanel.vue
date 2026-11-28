@@ -6,6 +6,7 @@ import { History, Pause, Play, Plus, Puzzle, Search, Square, X } from '@lucide/v
 import { commands, type Activity, type EntryInput, type Project, type RecentActivity, type Tag } from '@/bindings'
 import { Button } from '@/components/ui/button'
 import { nextColor } from '@/lib/colors'
+import type { EntryFields } from '@/lib/entryFields'
 import { call, errorMessage } from '@/lib/ipc'
 import { formatClock } from '@/lib/time'
 import { isExact, parseQuery, rank, removeTokens, resolve, type Token } from '@/lib/quickswitch'
@@ -42,6 +43,8 @@ const project = ref<Project | null>(null)
 const tagIds = ref<string[]>([])
 /** Note taken over from an addon suggestion. */
 const note = ref('')
+/** Add-on field values taken over from a suggestion. */
+const addonFields = ref<EntryFields>({})
 const recent = ref<RecentActivity[]>([])
 const recentProjectIds = ref<string[]>([])
 /** `@x` / `#x` words already in the running entry's note: note text, not picks. */
@@ -53,7 +56,7 @@ type Option =
   | { kind: 'project'; key: string; project: Project }
   | { kind: 'tag'; key: string; tag: Tag }
   | { kind: 'create'; key: string; what: 'activity' | 'project' | 'tag'; name: string }
-  | { kind: 'addon'; key: string; label: string; detail: string | null; activityId: string | null; projectId: string | null; tagIds: string[]; note: string }
+  | { kind: 'addon'; key: string; label: string; detail: string | null; activityId: string | null; projectId: string | null; tagIds: string[]; note: string; addonFields: EntryFields }
 
 interface Section {
   title: string | null
@@ -95,6 +98,7 @@ watch(() => parsed.value.text, (q) => {
       projectId: s.projectId,
       tagIds: s.tagIds,
       note: s.note,
+      addonFields: s.addonFields,
     }))
   }, 150)
 }, { immediate: true })
@@ -261,6 +265,7 @@ async function reset() {
   project.value = null
   tagIds.value = []
   note.value = ''
+  addonFields.value = {}
   // Editing starts from the current note.
   query.value = timer.running?.note ?? ''
   noteWords.value = new Set(query.value.split(/\s+/).filter((w) => /^[@#]./.test(w)))
@@ -286,9 +291,9 @@ watch(editing, () => void reset())
  * Starts tracking and stays open: the panel switches to editing the new
  * entry (see the `editing` watcher), so note and tags can follow right away.
  */
-async function start(activityId: string, projectId: string | null, tagList: string[], text: string) {
+async function start(activityId: string, projectId: string | null, tagList: string[], text: string, fields: EntryFields = addonFields.value) {
   try {
-    await timer.start({ activityId, projectId, tagIds: tagList, note: text, billable: null })
+    await timer.start({ activityId, projectId, tagIds: tagList, note: text, billable: null, addonFields: fields })
   } catch (err) {
     toast.error(errorMessage(err))
   }
@@ -353,11 +358,12 @@ async function choose(option: Option | undefined) {
     case 'create':
       return create(option.what, option.name)
     case 'addon': {
-      if (option.activityId) return start(option.activityId, option.projectId, option.tagIds, option.note)
+      if (option.activityId) return start(option.activityId, option.projectId, option.tagIds, option.note, option.addonFields)
       // No activity from the addon: keep its values and let the user pick one.
       project.value = option.projectId ? (projects.byId.get(option.projectId) ?? null) : null
       tagIds.value = tagsFor(option.tagIds, project.value?.id ?? null)
       note.value = option.note
+      addonFields.value = option.addonFields
       query.value = ''
       toast.info(t('quickswitch.pickActivity'))
       return

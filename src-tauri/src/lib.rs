@@ -1,5 +1,6 @@
 mod account;
 mod activity;
+mod addon_secrets;
 mod addons;
 mod approvals;
 mod background;
@@ -157,6 +158,13 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands_addons::addon_oauth_config,
             commands_addons::addon_oauth_configure,
             commands_addons::addon_oauth_reset,
+            commands_addons::addon_secret_set,
+            commands_addons::addon_secret_clear,
+            commands_addons::addon_entry_fields,
+            commands_addons::addon_field_search,
+            commands_addons::addon_org_access,
+            commands_addons::addon_org_allow,
+            commands_addons::addon_org_revoke,
             commands_addons::addon_timeline,
             commands_addons::addon_meeting_responses,
             account::account_status,

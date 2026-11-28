@@ -202,6 +202,7 @@ pub(crate) async fn soft_delete(tx: &mut WriteTx<'_>, table: &'static str, id: &
     if table == "time_entry" {
         tx.emit(crate::events::DomainEvent::EntryDeleted {
             entry_id: id.to_string(),
+            workspace_id: ws.clone(),
         });
     }
     tx.log_delete(table, id, &s).await

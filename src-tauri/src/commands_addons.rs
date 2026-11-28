@@ -13,8 +13,9 @@ use tauri_plugin_dialog::DialogExt;
 use zeima_addon_sdk as sdk;
 use zeima_core::addon::{AddonManifest, OAuthConfig, OAuthProvider, SettingType};
 use zeima_core::addon_sig::SignatureCheck;
+use zeima_core::entry_fields::{EntryFieldValue, EntryFields};
 use zeima_core::report::ReportQuery;
-use zeima_core::{AddonRecord, Core};
+use zeima_core::{AddonOrgConsent, AddonRecord, Core};
 
 use crate::addons::{addons_dir, read_manifest, Addons, HostServices, MANIFEST_FILE};
 use crate::commands::{CmdError, CmdResult};
@@ -42,6 +43,66 @@ pub struct AddonInfo {
     pub signature: SignatureCheck,
     /// Why an organization the person belongs to does not let it run (and it is not running).
     pub blocked: Option<String>,
+    /// The `secret` settings; the values are never sent here.
+    pub secrets: Vec<AddonSecretStatus>,
+}
+
+/// Whether a secret setting has a value for the address in effect.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonSecretStatus {
+    pub key: String,
+    /// The host it is saved for; `None` while nothing usable is saved.
+    pub saved_for: Option<String>,
+}
+
+/// `host` or `host:port` of an origin, the default port left out.
+fn display_host(origin: &str) -> String {
+    let (default, rest) = match origin.strip_prefix("https://") {
+        Some(rest) => (":443", rest),
+        None => (":80", origin.strip_prefix("http://").unwrap_or(origin)),
+    };
+    rest.strip_suffix(default).unwrap_or(rest).to_string()
+}
+
+async fn secret_status(
+    core: &Core,
+    manifest: &AddonManifest,
+    record: &AddonRecord,
+) -> Vec<AddonSecretStatus> {
+    let recorded = core.addon_setting_secrets(&record.id).await.unwrap_or_default();
+    crate::addon_secrets::origins(manifest, record)
+        .into_iter()
+        .map(|(key, origin)| {
+            let saved = recorded.get(&key).cloned().flatten();
+            AddonSecretStatus {
+                saved_for: saved
+                    .filter(|s| Some(s) == origin.as_ref())
+                    .map(|s| display_host(&s)),
+                key,
+            }
+        })
+        .collect()
+}
+
+/// Forgets the secrets saved for an address that is no longer the one in effect.
+async fn drop_stale_secrets(
+    core: &Core,
+    secrets: &Secrets,
+    manifest: &AddonManifest,
+    record: &AddonRecord,
+) -> CmdResult<()> {
+    let current = crate::addon_secrets::origins(manifest, record);
+    for (key, saved) in core.addon_setting_secrets(&record.id).await? {
+        let keep = saved.is_some() && current.get(&key) == Some(&saved);
+        // A field that is no secret any more keeps its entry until uninstall: nothing reads it.
+        if !keep && current.contains_key(&key) {
+            if let Err(e) = crate::addon_secrets::clear(core, secrets, &record.id, &key).await {
+                eprintln!("addon {}: {e}", record.id);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A package the user picked, before installing.
@@ -113,7 +174,12 @@ async fn info(app: &AppHandle, addons: &Addons, record: AddonRecord) -> AddonInf
             p.resolve(&config).is_err()
         })
     });
+    let secrets = match &manifest {
+        Some(m) => secret_status(core, m, &record).await,
+        None => Vec::new(),
+    };
     AddonInfo {
+        secrets,
         needs_setup,
         signature,
         blocked,
@@ -244,6 +310,8 @@ fn consent_text(
             (P::EntriesRead, true) => "deine Zeiteinträge lesen",
             (P::EntriesWrite, false) => "create time entries",
             (P::EntriesWrite, true) => "Zeiteinträge anlegen",
+            (P::EntryFieldsWrite, false) => "set its own fields on your time entries",
+            (P::EntryFieldsWrite, true) => "seine eigenen Felder in deinen Zeiteinträgen setzen",
             (P::ProjectsRead, false) => "read your projects",
             (P::ProjectsRead, true) => "deine Projekte lesen",
             (P::ActivitiesRead, false) => "read your activities",
@@ -378,6 +446,36 @@ fn consent_text(
             "\n\nAccounts it can connect (sign-in data is sent to these servers):\n  • "
         });
         text.push_str(&accounts.join("\n  • "));
+    }
+    let fields: Vec<String> = manifest.entry_fields.iter().map(|f| safe(&f.label)).collect();
+    if !fields.is_empty() {
+        text.push_str(if de {
+            "\n\nEs ergänzt deine Zeiteinträge um Felder und durchsucht sie (der Suchtext geht an das Addon; die Werte werden mit den Einträgen synchronisiert):\n  • "
+        } else {
+            "\n\nIt adds fields to your time entries and searches them (what you type goes to the add-on; the values are synced with the entries):\n  • "
+        });
+        text.push_str(&fields.join("\n  • "));
+    }
+    if manifest.org_entries.is_some() {
+        text.push_str(if de {
+            "\n\nZeiteinträge deiner Organisationen, die mit seinem Feld verknüpft sind, bekommt es nur, wenn du das nach der Installation für jede Organisation einzeln erlaubst."
+        } else {
+            "\n\nIt gets time entries of your organizations that are linked in its field only if you allow that after installing, for each organization on its own."
+        });
+    }
+    let asked: Vec<String> = manifest
+        .settings
+        .iter()
+        .filter(|f| f.kind == SettingType::Secret)
+        .map(|f| safe(&f.label))
+        .collect();
+    if !asked.is_empty() {
+        text.push_str(if de {
+            "\n\nGeheimnisse, die du eingeben kannst (es darf sie an die Adresse in seinen Einstellungen senden):\n  • "
+        } else {
+            "\n\nSecrets you can enter (it may send them to the address in its settings):\n  • "
+        });
+        text.push_str(&asked.join("\n  • "));
     }
     if existing.is_some() && !added.is_empty() {
         text.push_str(if de {
@@ -568,6 +666,7 @@ pub(crate) async fn install_package(
     std::fs::write(staging.join(MANIFEST_FILE), manifest_toml(&manifest)?).map_err(io_err)?;
     crate::registry::write_signature(&staging, &signature).map_err(io_err)?;
     let old_manifest = read_manifest(&target).ok();
+    let _secrets_unchanging = addons.secret_lock.lock().await;
     addons.unload(&manifest.id);
     let _ = std::fs::remove_dir_all(&target);
     std::fs::rename(&staging, &target).map_err(io_err)?;
@@ -589,6 +688,20 @@ pub(crate) async fn install_package(
             record = state.core.set_addon_settings(&manifest.id, &kept).await?;
         }
     }
+    // A setting that became a secret keeps no plain value.
+    let mut kept = record.settings.clone();
+    kept.retain(|key, _| crate::addon_secrets::bound_to(&manifest, key).is_none());
+    if kept != record.settings {
+        record = state.core.set_addon_settings(&manifest.id, &kept).await?;
+    }
+    let services = HostServices::for_app(app);
+    drop_stale_secrets(&state.core, &services.secrets, &manifest, &record).await?;
+    // A consent was given for the declaration it was asked with.
+    let changed = old_manifest
+        .as_ref()
+        .is_some_and(|old| old.org_entries != manifest.org_entries);
+    drop_stale_consents(&state.core, &manifest, &record, changed).await?;
+    record = state.core.get_addon(&manifest.id).await?;
     addons.reload(app, &record).await;
     Ok(info(app, addons, record).await)
 }
@@ -635,8 +748,18 @@ pub async fn addon_save_settings(
     ensure_addon_id(&id)?;
     let dir = addons_dir(&app).map_err(io_err)?.join(&id);
     let manifest = read_manifest(&dir).map_err(invalid)?;
+    if let Some(key) = settings
+        .keys()
+        .find(|k| crate::addon_secrets::bound_to(&manifest, k).is_some())
+    {
+        return Err(CmdError {
+            code: "validation".into(),
+            message: "is a secret and is saved on its own".into(),
+            field: Some(key.clone()),
+        });
+    }
     let mut clean = BTreeMap::new();
-    for field in &manifest.settings {
+    for field in manifest.settings.iter().filter(|f| f.kind != SettingType::Secret) {
         let value = settings
             .get(&field.key)
             .map(|v| v.trim().to_string())
@@ -666,8 +789,20 @@ pub async fn addon_save_settings(
         }
         clean.insert(field.key.clone(), value);
     }
+    let secrets_unchanging = addons.secret_lock.lock().await;
+    let notes_were_on = notes_on(&manifest, &state.core.get_addon(&id).await?);
     let record = state.core.set_addon_settings(&id, &clean).await?;
+    let services = HostServices::for_app(&app);
+    drop_stale_secrets(&state.core, &services.secrets, &manifest, &record).await?;
+    drop_stale_consents(&state.core, &manifest, &record, false).await?;
+    if !notes_were_on && notes_on(&manifest, &record) {
+        // Not held while a question is open.
+        drop(secrets_unchanging);
+        ask_org_notes(&app, &state, &addons, &id).await?;
+    }
+    let record = state.core.get_addon(&id).await?;
     addons.reload(&app, &record).await;
+    tick_now(&app, &addons, &id);
     Ok(info(&app, &addons, record).await)
 }
 
@@ -681,6 +816,7 @@ pub async fn addon_uninstall(
     id: String,
 ) -> CmdResult<()> {
     ensure_addon_id(&id)?;
+    let _secrets_unchanging = addons.secret_lock.lock().await;
     addons.unload(&id);
     addons.cancel_sign_in(&id);
     let dir = addons_dir(&app).map_err(io_err)?.join(&id);
@@ -1212,6 +1348,499 @@ pub async fn addon_oauth_reset(
 }
 
 // --------------------------------------------------------------------------
+// Secret settings
+// --------------------------------------------------------------------------
+
+/// The words of the native question before a secret is saved: where it will be sent.
+fn secret_text(addon_name: &str, label: &str, origin: &str, de: bool) -> String {
+    use zeima_core::addon::display_safe as safe;
+    let host = display_host(origin);
+    let plain = origin.starts_with("http://");
+    let mut text = if de {
+        format!(
+            "{} — {}\n\nSpeichern und an diesen Server senden lassen:\n  • {host}",
+            safe(addon_name),
+            safe(label)
+        )
+    } else {
+        format!(
+            "{} — {}\n\nSave it and let the add-on send it to this server:\n  • {host}",
+            safe(addon_name),
+            safe(label)
+        )
+    };
+    if plain {
+        text.push_str(if de {
+            "\n\nDie Verbindung ist unverschlüsselt (http)."
+        } else {
+            "\n\nThe connection is not encrypted (http)."
+        });
+    }
+    text
+}
+
+fn secret_error(key: &str, message: &str) -> CmdError {
+    CmdError {
+        code: "validation".into(),
+        message: message.into(),
+        field: Some(key.into()),
+    }
+}
+
+/// The address a secret would be saved for, or why there is none.
+fn secret_origin(manifest: &AddonManifest, record: &AddonRecord, key: &str) -> CmdResult<String> {
+    use crate::addon_secrets::AddressProblem;
+    let host_key = crate::addon_secrets::bound_to(manifest, key)
+        .ok_or_else(|| secret_error(key, "is not a secret setting"))?;
+    crate::addon_secrets::origin_of(manifest, record, host_key).map_err(|problem| {
+        let (code, message) = match problem {
+            AddressProblem::Missing => ("addon_address_missing", "save a valid address first"),
+            AddressProblem::Insecure => (
+                "addon_address_insecure",
+                "the address must start with https:// (http only on your own network)",
+            ),
+        };
+        CmdError {
+            code: code.into(),
+            message: message.into(),
+            field: Some(key.into()),
+        }
+    })
+}
+
+/// Saves a secret setting for the address in effect, after the person confirms it. The value is not returned.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_secret_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    key: String,
+    value: String,
+) -> CmdResult<AddonInfo> {
+    ensure_addon_id(&id)?;
+    let manifest = installed_manifest(&app, &state, &id).await?;
+    let record = state.core.get_addon(&id).await?;
+    let origin = secret_origin(&manifest, &record, &key)?;
+    let value = crate::addon_secrets::check_value(&value).map_err(|m| secret_error(&key, m))?;
+    // Asked by the app itself: the address decides who receives the secret.
+    let de = state.settings().language() == "de";
+    let label = manifest
+        .settings
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.label.clone())
+        .unwrap_or_default();
+    let (title, yes, no) = if de {
+        ("Geheimnis speichern?", "Speichern", "Abbrechen")
+    } else {
+        ("Save secret?", "Save", "Cancel")
+    };
+    let text = secret_text(&manifest.name, &label, &origin, de);
+    if !ask_native(&app, title, text, yes, no).await {
+        return Err(CmdError::other("cancelled", "not saved"));
+    }
+    let _secrets_unchanging = addons.secret_lock.lock().await;
+    // While the question was open, the settings or the add-on may have changed.
+    let manifest = installed_manifest(&app, &state, &id).await?;
+    let record = state.core.get_addon(&id).await?;
+    if secret_origin(&manifest, &record, &key)? != origin {
+        return Err(secret_error(&key, "the address changed; enter it again"));
+    }
+    let services = HostServices::for_app(&app);
+    crate::addon_secrets::store(&state.core, &services.secrets, &id, &key, &origin, value)
+        .await
+        .map_err(|e| CmdError::other("keychain", e))?;
+    let record = state.core.get_addon(&record.id).await?;
+    addons.reload(&app, &record).await;
+    tick_now(&app, &addons, &id);
+    Ok(info(&app, &addons, record).await)
+}
+
+/// Forgets a secret setting.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_secret_clear(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    key: String,
+) -> CmdResult<AddonInfo> {
+    ensure_addon_id(&id)?;
+    let _secrets_unchanging = addons.secret_lock.lock().await;
+    let services = HostServices::for_app(&app);
+    crate::addon_secrets::clear(&state.core, &services.secrets, &id, &key)
+        .await
+        .map_err(|e| CmdError::other("keychain", e))?;
+    let record = state.core.get_addon(&id).await?;
+    addons.reload(&app, &record).await;
+    Ok(info(&app, &addons, record).await)
+}
+
+// --------------------------------------------------------------------------
+// Time entries of organizations (`[org_entries]`)
+// --------------------------------------------------------------------------
+
+/// Runs the add-on's `schedule.tick` right away, so that it notices what just changed.
+fn tick_now(app: &AppHandle, addons: &Addons, id: &str) {
+    addons.tick_soon(id);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let tz = state.core.tz().unwrap_or(chrono_tz::UTC);
+        if app.state::<Addons>().tick(state.core.now_ms(), tz).await {
+            crate::background::timeline_changed(&app);
+        }
+    });
+}
+
+/// Revokes the consents given for another address than the one in effect (all of them with `all`). While the note
+/// setting is off no consent covers notes: turning it on asks again.
+async fn drop_stale_consents(
+    core: &Core,
+    manifest: &AddonManifest,
+    record: &AddonRecord,
+    all: bool,
+) -> CmdResult<()> {
+    let current = manifest
+        .org_entries
+        .as_ref()
+        .and_then(|o| crate::addon_secrets::origin_of(manifest, record, &o.bound_to).ok());
+    let notes_on = notes_on(manifest, record);
+    for (workspace, consent) in core.addon_org_consents(&record.id).await? {
+        if all || current.as_ref() != Some(&consent.origin) {
+            core.set_addon_org_consent(&record.id, &workspace, None).await?;
+        } else if consent.notes && !notes_on {
+            let consent = AddonOrgConsent {
+                notes: false,
+                ..consent
+            };
+            core.set_addon_org_consent(&record.id, &workspace, Some(&consent))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the add-on's note setting is on.
+fn notes_on(manifest: &AddonManifest, record: &AddonRecord) -> bool {
+    manifest
+        .org_entries
+        .as_ref()
+        .and_then(|o| o.note_setting.as_ref())
+        .is_some_and(|key| {
+            crate::addons::config(manifest, &record.settings)
+                .get(key)
+                .map(String::as_str)
+                == Some("true")
+        })
+}
+
+/// The words of the native question after the note setting was turned on.
+fn org_notes_text(manifest: &AddonManifest, org: &str, origin: &str, de: bool) -> String {
+    use zeima_core::addon::display_safe as safe;
+    let (name, org, host) = (safe(&manifest.name), safe(org), display_host(origin));
+    if de {
+        format!("{name}\n\nAuch die Notizen der verknüpften Zeiteinträge aus {org} an {host} senden.")
+    } else {
+        format!("{name}\n\nAlso send the notes of linked time entries from {org} to {host}.")
+    }
+}
+
+/// The note setting was just turned on: asks, for each organization already allowed, whether its notes may go too.
+/// Declining keeps the consent without notes.
+async fn ask_org_notes(app: &AppHandle, state: &AppState, addons: &Addons, id: &str) -> CmdResult<()> {
+    let (manifest, record, list) = org_access_of(app, state, addons, id).await?;
+    if !notes_on(&manifest, &record) {
+        return Ok(());
+    }
+    let de = state.settings().language() == "de";
+    let (title, yes, no) = if de {
+        ("Notizen der Organisation senden?", "Erlauben", "Ohne Notizen")
+    } else {
+        ("Send organization notes?", "Allow", "Without notes")
+    };
+    let consents = state.core.addon_org_consents(id).await?;
+    for org in list.iter().filter(|o| o.blocked.is_none()) {
+        let Some(consent) = consents.get(&org.workspace_id).filter(|c| !c.notes) else {
+            continue;
+        };
+        let text = org_notes_text(&manifest, &org.name, &consent.origin, de);
+        if !ask_native(app, title, text, yes, no).await {
+            continue;
+        }
+        let _unchanging = addons.secret_lock.lock().await;
+        // While the question was open, the setting or the consent may have changed.
+        let record = state.core.get_addon(id).await?;
+        let now = state.core.addon_org_consents(id).await?;
+        if notes_on(&manifest, &record) && now.get(&org.workspace_id) == Some(consent) {
+            let consent = AddonOrgConsent {
+                notes: true,
+                ..consent.clone()
+            };
+            state
+                .core
+                .set_addon_org_consent(id, &org.workspace_id, Some(&consent))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// One organization and whether the add-on may receive its entries.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonOrgAccess {
+    pub workspace_id: String,
+    pub name: String,
+    /// The host the consent is for; `None` while there is none for the address in effect.
+    pub allowed_for: Option<String>,
+    /// Why the organization does not let the add-on in.
+    pub blocked: Option<String>,
+}
+
+/// The organizations this device knows, for an add-on that can ask for their entries (else empty).
+async fn org_access(
+    core: &Arc<Core>,
+    addons: &Addons,
+    manifest: &AddonManifest,
+    record: &AddonRecord,
+    signature: &SignatureCheck,
+) -> CmdResult<Vec<AddonOrgAccess>> {
+    let Some(org) = &manifest.org_entries else {
+        return Ok(Vec::new());
+    };
+    let current = crate::addon_secrets::origin_of(manifest, record, &org.bound_to).ok();
+    let consents = core.addon_org_consents(&record.id).await?;
+    let (_, rules) = addons.trust_snapshot();
+    let readable: BTreeSet<String> = crate::workspaces::cores_of(core)
+        .await
+        .iter()
+        .filter(|c| c.ctx().shared)
+        .map(|c| c.ctx().workspace_id.clone())
+        .collect();
+    Ok(core
+        .workspaces()
+        .await?
+        .into_iter()
+        .filter(|w| readable.contains(&w.id))
+        .map(|w| AddonOrgAccess {
+            allowed_for: consents
+                .get(&w.id)
+                .filter(|c| Some(&c.origin) == current.as_ref())
+                .map(|c| display_host(&c.origin)),
+            blocked: rules
+                .iter()
+                .filter(|r| Some(&r.org_id) == w.org_id.as_ref())
+                .find_map(|r| r.refuses(&record.id, signature)),
+            name: zeima_core::addon::display_safe(&w.name),
+            workspace_id: w.id,
+        })
+        .collect())
+}
+
+async fn org_access_of(
+    app: &AppHandle,
+    state: &AppState,
+    addons: &Addons,
+    id: &str,
+) -> CmdResult<(AddonManifest, AddonRecord, Vec<AddonOrgAccess>)> {
+    let manifest = installed_manifest(app, state, id).await?;
+    let record = state.core.get_addon(id).await?;
+    let signature = crate::registry::installed_signature(&addons_dir(app).map_err(io_err)?.join(id));
+    let list = org_access(&state.core, addons, &manifest, &record, &signature).await?;
+    Ok((manifest, record, list))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_org_access(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+) -> CmdResult<Vec<AddonOrgAccess>> {
+    ensure_addon_id(&id)?;
+    Ok(org_access_of(&app, &state, &addons, &id).await?.2)
+}
+
+/// The words of the native question before an organization's entries may go to a server.
+fn org_consent_text(manifest: &AddonManifest, org: &str, origin: &str, notes: bool, de: bool) -> String {
+    use zeima_core::addon::display_safe as safe;
+    let host = display_host(origin);
+    let org = safe(org);
+    let field = manifest
+        .entry_fields
+        .first()
+        .map(|f| safe(&f.label))
+        .unwrap_or_default();
+    let can_send = manifest
+        .org_entries
+        .as_ref()
+        .is_some_and(|o| o.note_setting.is_some());
+    let notes = match (notes, can_send, de) {
+        (true, _, false) => "Notes are sent too: you turned that on.",
+        (true, _, true) => "Notizen werden mitgesendet: Du hast das eingeschaltet.",
+        (false, true, false) => "Notes are not sent unless you turn that on.",
+        (false, true, true) => "Notizen werden nicht gesendet, solange du das nicht einschaltest.",
+        (false, false, false) => "Notes are not sent.",
+        (false, false, true) => "Notizen werden nicht gesendet.",
+    };
+    let question = if de {
+        format!("Dauer und Startzeit der Zeiteinträge aus {org}, die mit dem Feld „{field}“ verknüpft sind, an {host} senden.")
+    } else {
+        format!("Send the duration and start time of time entries from {org} that are linked to a {field} to {host}.")
+    };
+    let removal = if de {
+        "Entfernst du eine solche Verknüpfung oder löschst du einen solchen Eintrag, erfährt das Addon das ebenfalls (bei entfernter Verknüpfung mit Beginn und Ende des Eintrags)."
+    } else {
+        "If you remove such a link or delete such an entry, the add-on learns that too (for a removed link with the entry's start and end)."
+    };
+    format!("{}\n\n{question}\n\n{removal}\n\n{notes}", safe(&manifest.name))
+}
+
+/// Allows an add-on to receive one organization's entries, after the person confirms it in a native window.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_org_allow(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    workspace_id: String,
+) -> CmdResult<AddonInfo> {
+    ensure_addon_id(&id)?;
+    let ask = |manifest: &AddonManifest, record: &AddonRecord, list: &[AddonOrgAccess]| {
+        let org = list
+            .iter()
+            .find(|o| o.workspace_id == workspace_id)
+            .ok_or_else(|| invalid("unknown organization"))?;
+        if let Some(reason) = &org.blocked {
+            return Err(invalid(reason));
+        }
+        let bound = manifest
+            .org_entries
+            .as_ref()
+            .ok_or_else(|| invalid("this add-on takes no organization entries"))?;
+        let origin = crate::addon_secrets::origin_of(manifest, record, &bound.bound_to)
+            .map_err(|_| CmdError::other("addon_address_missing", "save a valid address first"))?;
+        Ok((org.name.clone(), origin, notes_on(manifest, record)))
+    };
+    let (manifest, record, list) = org_access_of(&app, &state, &addons, &id).await?;
+    let asked = ask(&manifest, &record, &list)?;
+    let de = state.settings().language() == "de";
+    let (title, yes, no) = if de {
+        ("Daten der Organisation senden?", "Erlauben", "Abbrechen")
+    } else {
+        ("Send organization data?", "Allow", "Cancel")
+    };
+    let text = org_consent_text(&manifest, &asked.0, &asked.1, asked.2, de);
+    if !ask_native(&app, title, text, yes, no).await {
+        return Err(CmdError::other("cancelled", "not allowed"));
+    }
+    let _unchanging = addons.secret_lock.lock().await;
+    // While the question was open, the settings, the add-on or the rules may have changed.
+    let (manifest, record, list) = org_access_of(&app, &state, &addons, &id).await?;
+    if ask(&manifest, &record, &list)? != asked {
+        return Err(invalid("the settings changed; try again"));
+    }
+    let consent = AddonOrgConsent {
+        origin: asked.1,
+        notes: asked.2,
+    };
+    state
+        .core
+        .set_addon_org_consent(&id, &workspace_id, Some(&consent))
+        .await?;
+    let record = state.core.get_addon(&id).await?;
+    addons.reload(&app, &record).await;
+    tick_now(&app, &addons, &id);
+    Ok(info(&app, &addons, record).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_org_revoke(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    workspace_id: String,
+) -> CmdResult<AddonInfo> {
+    ensure_addon_id(&id)?;
+    let _unchanging = addons.secret_lock.lock().await;
+    state.core.set_addon_org_consent(&id, &workspace_id, None).await?;
+    let record = state.core.get_addon(&id).await?;
+    addons.reload(&app, &record).await;
+    Ok(info(&app, &addons, record).await)
+}
+
+// --------------------------------------------------------------------------
+// Entry fields
+// --------------------------------------------------------------------------
+
+/// A field an enabled add-on adds to time entries.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonEntryField {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub key: String,
+    pub label: String,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonFieldOption {
+    pub value: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_entry_fields(addons: State<'_, Addons>) -> CmdResult<Vec<AddonEntryField>> {
+    Ok(addons
+        .entry_fields()
+        .into_iter()
+        .map(|(addon_id, addon_name, f)| AddonEntryField {
+            addon_id,
+            addon_name,
+            key: f.key,
+            label: f.label,
+            placeholder: f.placeholder,
+        })
+        .collect())
+}
+
+/// Searches one add-on's entry field (at most 20 results).
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_field_search(
+    addons: State<'_, Addons>,
+    addon_id: String,
+    field: String,
+    query: String,
+    project_id: Option<String>,
+) -> CmdResult<Vec<AddonFieldOption>> {
+    ensure_addon_id(&addon_id)?;
+    Ok(addons
+        .field_search(&addon_id, &field, &query, project_id)
+        .await
+        .map_err(|e| CmdError::other("addon", e))?
+        .into_iter()
+        .map(|o| AddonFieldOption {
+            value: o.value,
+            label: o.label,
+            detail: o.detail,
+        })
+        .collect())
+}
+
+// --------------------------------------------------------------------------
 // Timeline
 // --------------------------------------------------------------------------
 
@@ -1430,7 +2059,7 @@ pub async fn report_export_addon(
         total_ms: report.total_ms,
         billable_ms: report.billable_ms,
         rows: convert_json(to_json_value(&report.rows)),
-        entries: crate::addons::sdk_entries(report.entries.clone(), core.tz()?),
+        entries: crate::addons::sdk_entries(report.entries.clone(), core.tz()?, &addon_id),
         projects: convert_json(to_json_value(core.list_projects(true).await?)),
         tags: convert_json(to_json_value(core.list_tags().await?)),
         cost_centers: convert_json(to_json_value(core.list_cost_centers().await?)),
@@ -1469,6 +2098,8 @@ pub struct AddonSuggestion {
     pub project_id: Option<String>,
     pub tag_ids: Vec<String>,
     pub note: String,
+    /// Values for the add-on's entry fields, ready for the started entry.
+    pub addon_fields: EntryFields,
 }
 
 #[tauri::command]
@@ -1479,6 +2110,7 @@ pub async fn addon_suggest(addons: State<'_, Addons>, query: String) -> CmdResul
         .await
         .into_iter()
         .map(|(addon_id, s)| AddonSuggestion {
+            addon_fields: suggested_fields(&addon_id, s.fields),
             addon_id,
             label: s.label,
             detail: s.detail,
@@ -1488,6 +2120,23 @@ pub async fn addon_suggest(addons: State<'_, Addons>, query: String) -> CmdResul
             note: s.note,
         })
         .collect())
+}
+
+/// A suggestion's field values under their full names, within the limits.
+fn suggested_fields(addon_id: &str, fields: BTreeMap<String, sdk::FieldValue>) -> EntryFields {
+    zeima_core::entry_fields::sanitize(
+        fields
+            .into_iter()
+            .map(|(key, v)| {
+                let value = EntryFieldValue {
+                    value: v.value,
+                    label: v.label,
+                    reference: None,
+                };
+                (format!("{addon_id}/{key}"), value)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1534,6 +2183,7 @@ mod tests {
             settings: Default::default(),
             installed_at: 0,
             updated_at: 0,
+            switched_on: Default::default(),
         };
         let update = consent_text(
             &manifest,
@@ -1907,6 +2557,50 @@ mod account_race_tests {
 #[cfg(test)]
 mod id_tests {
     use super::{ensure_addon_id, provider_of, staging_dir};
+
+    #[tokio::test]
+    async fn turning_the_note_setting_off_takes_notes_out_of_the_consents() {
+        use crate::commands_addons::{drop_stale_consents, org_consent_text};
+        use std::sync::Arc;
+        use zeima_core::addon::AddonManifest;
+        use zeima_core::{AddonOrgConsent, Core};
+
+        let manifest = AddonManifest::parse(include_str!("../../addons/jira/addon.toml")).unwrap();
+        let core = Core::open_in_memory(Arc::new(zeima_core::clock::ManualClock::new(0)))
+            .await
+            .unwrap();
+        let id = manifest.id.as_str();
+        core.save_addon(id, "1.0.0", &[]).await.unwrap();
+        let agreed = AddonOrgConsent {
+            origin: "https://jira.example.com:443".into(),
+            notes: true,
+        };
+        core.set_addon_org_consent(id, "org", Some(&agreed))
+            .await
+            .unwrap();
+        for (send_note, kept) in [("true", true), ("false", false), ("true", false)] {
+            let settings = [
+                ("base_url".to_string(), "https://jira.example.com".to_string()),
+                ("send_note".to_string(), send_note.to_string()),
+            ]
+            .into();
+            let record = core.set_addon_settings(id, &settings).await.unwrap();
+            drop_stale_consents(&core, &manifest, &record, false)
+                .await
+                .unwrap();
+            // On again, the consent still says no: only the native question changes that.
+            assert_eq!(
+                core.addon_org_consents(id).await.unwrap()["org"].notes,
+                kept,
+                "{send_note}"
+            );
+        }
+        let text = org_consent_text(&manifest, "Acme", &agreed.origin, false, false);
+        assert!(
+            text.contains("linked to a Jira issue") && text.contains("delete such an entry"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn only_providers_the_manifest_declares_are_accepted() {

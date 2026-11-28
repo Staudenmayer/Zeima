@@ -22,8 +22,9 @@ mod tags;
 mod team;
 mod work;
 
-pub use addons::AddonRecord;
+pub use addons::{AddonOrgConsent, AddonRecord};
 pub use budget::BudgetStatus;
+pub use entries::DeletedEntry;
 pub use import::{ImportPreview, ImportReport};
 pub use locations::{LocationKind, LocationPattern, Office, PatternDay, WorkLocation};
 pub use meetings::{Meeting, MeetingInput, MeetingOccurrence, MeetingResponse, RsvpStatus};

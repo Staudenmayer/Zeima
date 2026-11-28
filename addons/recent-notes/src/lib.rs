@@ -80,6 +80,7 @@ pub fn quickswitch_suggest(Json(req): Json<SuggestRequest>) -> FnResult<Json<Vec
                 project_id: r.project_id,
                 tag_ids: r.tag_ids,
                 note: r.note,
+                fields: Default::default(),
             }
         })
         .collect();

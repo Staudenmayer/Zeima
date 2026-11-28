@@ -7,10 +7,25 @@ author = "Zeima"
 description = "Test fixture for secrets, OAuth tokens, timeline items and meetings."
 min_app_version = "0.1.0"
 wasm = "host_test.wasm"
-permissions = ["network", "meetings:read", "meetings:respond", "people:read", "absences:read"]
-allowed_hosts = ["api.example.com"]
-hooks = ["schedule.tick", "timeline.events", "quickswitch.suggest"]
+permissions = ["network", "meetings:read", "meetings:respond", "people:read", "absences:read", "entries:read", "entries:write"]
+host_settings = ["base_url"]
+hooks = ["schedule.tick", "timeline.events", "quickswitch.suggest", "entry_field.search"]
 schedule_minutes = 5
+
+[[entry_fields]]
+key = "ticket"
+label = "Ticket"
+
+[[settings]]
+key = "base_url"
+label = "Address"
+type = "text"
+
+[[settings]]
+key = "token"
+label = "Token"
+type = "secret"
+bound_to = "base_url"
 
 [[oauth]]
 id = "demo"

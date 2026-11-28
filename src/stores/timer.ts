@@ -44,6 +44,7 @@ export const useTimerStore = defineStore('timer', () => {
     tagIds: string[]
     note: string
     billable: boolean
+    addonFields?: StartTimer['addonFields']
   }) {
     await start({
       activityId: entry.activityId,
@@ -51,6 +52,7 @@ export const useTimerStore = defineStore('timer', () => {
       tagIds: entry.tagIds,
       note: entry.note,
       billable: entry.billable,
+      addonFields: entry.addonFields ?? null,
     })
   }
 

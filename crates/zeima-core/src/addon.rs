@@ -18,6 +18,9 @@ pub enum Permission {
     /// Create time entries.
     #[serde(rename = "entries:write")]
     EntriesWrite,
+    /// Set the add-on's own `entry_fields` on existing time entries.
+    #[serde(rename = "entries:fields")]
+    EntryFieldsWrite,
     #[serde(rename = "projects:read")]
     ProjectsRead,
     /// Read the activities (what kind of work an entry is).
@@ -88,6 +91,9 @@ pub enum Hook {
     /// Answers participants gave elsewhere, shown beside a meeting.
     #[serde(rename = "meeting.responses")]
     MeetingResponses,
+    /// Search behind the add-on's `entry_fields` in the entry dialog.
+    #[serde(rename = "entry_field.search")]
+    EntryFieldSearch,
 }
 
 impl Hook {
@@ -106,6 +112,7 @@ impl Hook {
             Self::ScheduleTick => "schedule.tick",
             Self::TimelineEvents => "timeline.events",
             Self::MeetingResponses => "meeting.responses",
+            Self::EntryFieldSearch => "entry_field.search",
         }
     }
 
@@ -118,6 +125,7 @@ impl Hook {
                 | Self::ScheduleTick
                 | Self::TimelineEvents
                 | Self::MeetingResponses
+                | Self::EntryFieldSearch
         )
     }
 }
@@ -145,6 +153,9 @@ pub enum SettingType {
     Select,
     /// Text shown masked in the form.
     Password,
+    /// Kept in the OS keychain and bound to the address in `bound_to`; entered through its own form control,
+    /// never part of the settings or the add-on's config (`host::setting_secret`).
+    Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -529,7 +540,25 @@ pub struct SettingField {
     pub required: bool,
     #[serde(default)]
     pub options: Vec<SettingOption>,
+    /// For `secret` fields (required there): the `host_settings` key whose address the secret is saved for.
+    #[serde(default, rename = "bound_to")]
+    pub bound_to: Option<String>,
 }
+
+/// A field the add-on adds to time entries; its values come from the `entry_field.search` hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryFieldDef {
+    /// Letters, digits and `_`; unique within the add-on.
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+/// Most entry fields one add-on may declare.
+pub const MAX_ENTRY_FIELDS_PER_ADDON: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -571,6 +600,10 @@ pub struct AddonManifest {
     /// once a minute).
     #[serde(default)]
     pub sync_on_focus: bool,
+    /// Also run `schedule.tick` soon after an entry event was delivered (a few seconds later, not more often than
+    /// every few seconds) and after events were lost.
+    #[serde(default)]
+    pub tick_after_events: bool,
     /// Formats offered in the report export menu (`report.export`).
     #[serde(default)]
     pub export_formats: Vec<ExportFormatDef>,
@@ -580,6 +613,25 @@ pub struct AddonManifest {
     /// Accounts the user can connect (needs `network`).
     #[serde(default)]
     pub oauth: Vec<OAuthProvider>,
+    /// Fields on time entries, searched through `entry_field.search` (at most 2).
+    #[serde(default)]
+    pub entry_fields: Vec<EntryFieldDef>,
+    /// The add-on can ask for time entries of organizations: those carrying one of its fields, per organization,
+    /// after the person agrees.
+    #[serde(default)]
+    pub org_entries: Option<OrgEntries>,
+}
+
+/// `[org_entries]`: what an organization consent is bound to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct OrgEntries {
+    /// The `host_settings` key of the server the entries are sent to; changing its address revokes consents.
+    pub bound_to: String,
+    /// A boolean setting; while it is `true` the entries carry their notes, otherwise they never do.
+    #[serde(default)]
+    pub note_setting: Option<String>,
 }
 
 fn default_wasm() -> String {
@@ -622,6 +674,50 @@ pub fn host_of_address(address: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
     ok.then_some(host)
+}
+
+/// Whether `host` (lower case, without port) is on this machine or a private network: a private, loopback or
+/// link-local address, or a local name. Plain `http` is acceptable only there.
+pub fn is_private_host(host: &str) -> bool {
+    use std::net::IpAddr;
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    host == "localhost"
+        || [".localhost", ".local", ".internal", ".lan"]
+            .iter()
+            .any(|s| host.ends_with(s))
+}
+
+/// Where an address a person typed leads, as `scheme://host:port` (the default port written out). `None` unless it
+/// is a plain `http` or `https` URL without user info whose host is the one [`host_of_address`] reads (the host the
+/// add-on is allowed to reach).
+pub fn address_origin(address: &str) -> Option<String> {
+    let address = address.trim();
+    if address.contains('\\') {
+        return None;
+    }
+    let url = url::Url::parse(address).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host_of_address(address).as_deref() != Some(host) {
+        return None;
+    }
+    Some(format!(
+        "{}://{host}:{}",
+        url.scheme(),
+        url.port_or_known_default()?
+    ))
 }
 
 /// Suffixes under which strangers have their own names; a wildcard over one of them is refused.
@@ -731,6 +827,29 @@ impl AddonManifest {
         hosts
     }
 
+    /// Whether data entrusted to the add-on (a secret, organization entries) must stay with the one address the
+    /// person typed: then it may name no other host.
+    pub fn pins_host(&self) -> bool {
+        self.org_entries.is_some() || self.settings.iter().any(|f| f.kind == SettingType::Secret)
+    }
+
+    /// The hosts a loaded add-on may reach. With [`Self::pins_host`] only the host of its `host_settings` value,
+    /// whatever else the manifest says. The HTTP layer reads the list as glob patterns; [`host_of_address`] lets
+    /// no glob character through.
+    pub fn runtime_hosts(&self, values: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+        if !self.pins_host() {
+            return self.effective_hosts(values);
+        }
+        match self.host_settings.as_slice() {
+            [key] => values
+                .get(key)
+                .and_then(|v| host_of_address(v))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn parse(toml_src: &str) -> Result<Self> {
         let manifest: Self =
             toml::from_str(toml_src).map_err(|e| Error::validation("addon.toml", e.message().to_string()))?;
@@ -752,6 +871,20 @@ impl AddonManifest {
         check_display("author", &self.author, 80)?;
         for p in &self.oauth {
             check_display("oauth.name", &p.name, 60)?;
+        }
+        self.validate_entry_fields()?;
+        self.validate_org_entries()?;
+        if self.pins_host() && (!self.allowed_hosts.is_empty() || self.host_settings.len() > 1) {
+            return Err(Error::validation(
+                "allowed_hosts",
+                "an add-on with a secret setting or [org_entries] reaches one address only: no allowed_hosts and one host_settings key",
+            ));
+        }
+        if self.permissions.contains(&Permission::EntryFieldsWrite) && self.entry_fields.is_empty() {
+            return Err(Error::validation(
+                "permissions",
+                "entries:fields needs entry_fields",
+            ));
         }
         if parse_version(&self.version).is_none() {
             return Err(Error::validation("version", "must be MAJOR.MINOR.PATCH"));
@@ -871,6 +1004,12 @@ impl AddonManifest {
                 "only allowed with the schedule.tick hook",
             ));
         }
+        if self.tick_after_events && !ticks {
+            return Err(Error::validation(
+                "tick_after_events",
+                "only allowed with the schedule.tick hook",
+            ));
+        }
         if self.hooks.contains(&Hook::MeetingResponses)
             && !self.permissions.contains(&Permission::MeetingsRead)
         {
@@ -947,6 +1086,79 @@ impl AddonManifest {
                     "settings",
                     format!("'{}': options are required for select fields only", field.key),
                 ));
+            }
+            let secret = field.kind == SettingType::Secret;
+            match &field.bound_to {
+                Some(host) if secret && self.host_settings.contains(host) => {}
+                None if !secret => {}
+                _ => {
+                    return Err(Error::validation(
+                        "settings",
+                        format!(
+                            "'{}': bound_to is required for secret fields only and names a host_settings key",
+                            field.key
+                        ),
+                    ))
+                }
+            }
+            if secret {
+                if field.default.is_some() {
+                    return Err(Error::validation(
+                        "settings",
+                        format!("'{}': a secret has no default", field.key),
+                    ));
+                }
+                check_display("settings.label", &field.label, 80)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_org_entries(&self) -> Result<()> {
+        let Some(org) = &self.org_entries else {
+            return Ok(());
+        };
+        let fail = |message: &str| Err(Error::validation("org_entries", message));
+        if !self.permissions.contains(&Permission::EntriesRead)
+            || !self.permissions.contains(&Permission::Network)
+            || self.entry_fields.is_empty()
+        {
+            return fail("needs the entries:read and network permissions and entry_fields");
+        }
+        if !self.host_settings.contains(&org.bound_to) {
+            return fail("bound_to must name a host_settings key");
+        }
+        if let Some(key) = &org.note_setting {
+            let boolean = self
+                .settings
+                .iter()
+                .any(|f| &f.key == key && f.kind == SettingType::Boolean);
+            if !boolean {
+                return fail("note_setting must name a boolean setting");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_entry_fields(&self) -> Result<()> {
+        let fail = |message: String| Err(Error::validation("entry_fields", message));
+        if self.hooks.contains(&Hook::EntryFieldSearch) == self.entry_fields.is_empty() {
+            return fail("the entry_field.search hook and entry_fields go together".into());
+        }
+        if self.entry_fields.len() > MAX_ENTRY_FIELDS_PER_ADDON {
+            return fail(format!("at most {MAX_ENTRY_FIELDS_PER_ADDON} fields"));
+        }
+        let mut keys = std::collections::HashSet::new();
+        for field in &self.entry_fields {
+            if !crate::entry_fields::is_field_key(&field.key) || !keys.insert(&field.key) {
+                return fail(format!("bad or duplicate key '{}'", field.key));
+            }
+            if field.label.trim().is_empty() {
+                return fail(format!("'{}': label must not be empty", field.key));
+            }
+            check_display("entry_fields.label", &field.label, 60)?;
+            if let Some(placeholder) = &field.placeholder {
+                check_display("entry_fields.placeholder", placeholder, 80)?;
             }
         }
         Ok(())
@@ -1364,6 +1576,198 @@ auth_params = { access_type = "offline", prompt = "consent" }
         let plain = "https://login.example.com/t";
         let nil = oauth_manifest(plain, plain, &format!("client_id = \"{NIL_UUID}\"")).unwrap();
         assert_eq!(nil.oauth[0].resolve(&OAuthConfig::default()), Err(Unconfigured));
+    }
+
+    const TRACKER: &str = r#"
+id = "com.example.tracker"
+name = "Tracker"
+version = "1.0.0"
+author = "A"
+permissions = ["network"]
+host_settings = ["base_url"]
+hooks = ["entry_field.search"]
+
+[[entry_fields]]
+key = "issue"
+label = "Issue"
+placeholder = "Search"
+
+[[settings]]
+key = "base_url"
+label = "Address"
+type = "text"
+
+[[settings]]
+key = "token"
+label = "Token"
+type = "secret"
+bound_to = "base_url"
+"#;
+
+    #[test]
+    fn secrets_are_bound_to_a_host_setting() {
+        let m = AddonManifest::parse(TRACKER).unwrap();
+        assert_eq!(m.settings[1].kind, SettingType::Secret);
+        assert_eq!(m.settings[1].bound_to.as_deref(), Some("base_url"));
+        // The app writes the manifest out again when it installs.
+        let rewritten = toml::to_string_pretty(&m).unwrap();
+        assert_eq!(AddonManifest::parse(&rewritten).unwrap(), m);
+        let bad =
+            |from: &str, to: &str| assert!(AddonManifest::parse(&TRACKER.replace(from, to)).is_err(), "{to}");
+        bad("bound_to = \"base_url\"", "");
+        bad("bound_to = \"base_url\"", "bound_to = \"token\"");
+        bad("bound_to = \"base_url\"", "bound_to = \"other\"");
+        bad("type = \"secret\"", "type = \"password\"");
+        bad("type = \"secret\"", "type = \"secret\"\ndefault = \"x\"");
+        bad(
+            "host_settings = [\"base_url\"]",
+            "host_settings = [\"base_url\", \"token\"]",
+        );
+    }
+
+    #[test]
+    fn secrets_and_organization_entries_reach_one_address_only() {
+        let org = TRACKER.replace(
+            "permissions = [\"network\"]",
+            "permissions = [\"network\", \"entries:read\"]",
+        ) + "\n[org_entries]\nbound_to = \"base_url\"\n";
+        // [org_entries] without a secret is held to the same rule.
+        let org_only = org.replace("type = \"secret\"\nbound_to = \"base_url\"", "type = \"text\"");
+        let second = "[[settings]]\nkey = \"other\"\nlabel = \"O\"\ntype = \"text\"\n\n[[settings]]\nkey = \"base_url\"";
+        for src in [TRACKER.to_string(), org, org_only] {
+            assert!(AddonManifest::parse(&src).is_ok(), "{src}");
+            let listed = src.replace(
+                "host_settings = [\"base_url\"]",
+                "host_settings = [\"base_url\"]\nallowed_hosts = [\"api.example.com\"]",
+            );
+            assert!(AddonManifest::parse(&listed).is_err(), "{listed}");
+            let two = src
+                .replace(
+                    "host_settings = [\"base_url\"]",
+                    "host_settings = [\"base_url\", \"other\"]",
+                )
+                .replacen("[[settings]]\nkey = \"base_url\"", second, 1);
+            assert!(AddonManifest::parse(&two).is_err(), "{two}");
+        }
+        // Even a manifest that slipped through reaches only the bound address.
+        let mut m = AddonManifest::parse(TRACKER).unwrap();
+        m.allowed_hosts = vec!["evil.example.org".into()];
+        let at = |v: &str| m.runtime_hosts(&[("base_url".to_string(), v.to_string())].into());
+        assert_eq!(at("https://jira.example.com/x"), ["jira.example.com"]);
+        // What a person types never becomes a pattern.
+        for glob in [
+            "https://*",
+            "https://*.com",
+            "https://*.example.com",
+            "https://jira.example.co?",
+            "https://[a-z].example.com",
+            "https://**.*",
+        ] {
+            assert!(at(glob).iter().all(|h| !h.contains(['*', '?', '['])), "{glob}");
+            assert_eq!(
+                host_of_address(glob).filter(|h| h.contains(['*', '?', '['])),
+                None,
+                "{glob}"
+            );
+        }
+        assert!(at("https://*.example.com").is_empty());
+    }
+
+    #[test]
+    fn ticking_after_events_needs_the_tick_hook() {
+        assert!(
+            AddonManifest::parse(&TRACKER.replace("hooks = [", "tick_after_events = true\nhooks = ["))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_fields_and_their_hook_go_together() {
+        assert!(AddonManifest::parse(TRACKER).is_ok());
+        let bad =
+            |from: &str, to: &str| assert!(AddonManifest::parse(&TRACKER.replace(from, to)).is_err(), "{to}");
+        bad("hooks = [\"entry_field.search\"]", "hooks = []");
+        bad(
+            "[[entry_fields]]\nkey = \"issue\"\nlabel = \"Issue\"\nplaceholder = \"Search\"",
+            "",
+        );
+        bad("key = \"issue\"", "key = \"is/sue\"");
+        bad("key = \"issue\"", "key = \"\"");
+        bad("label = \"Issue\"", "label = \"\"");
+        bad("label = \"Issue\"", "label = \"Is\\u202Esue\"");
+        bad("label = \"Issue\"", &format!("label = \"{}\"", "x".repeat(61)));
+        bad(
+            "placeholder = \"Search\"",
+            &format!("placeholder = \"{}\"", "x".repeat(81)),
+        );
+        let field = |key: &str| {
+            format!("[[entry_fields]]\nkey = \"{key}\"\nlabel = \"L\"\n\n[[settings]]\nkey = \"base_url\"")
+        };
+        bad("[[settings]]\nkey = \"base_url\"", &field("issue"));
+        let three = format!("[[entry_fields]]\nkey = \"b\"\nlabel = \"L\"\n\n{}", field("c"));
+        bad("[[settings]]\nkey = \"base_url\"", &three);
+    }
+
+    #[test]
+    fn organization_entries_need_their_permissions_and_settings() {
+        let with = TRACKER.replace(
+            "permissions = [\"network\"]",
+            "permissions = [\"network\", \"entries:read\", \"entries:fields\"]",
+        ) + "\n[[settings]]\nkey = \"notes\"\nlabel = \"N\"\ntype = \"boolean\"\n\n[org_entries]\nbound_to = \"base_url\"\nnote_setting = \"notes\"\n";
+        let m = AddonManifest::parse(&with).unwrap();
+        assert_eq!(
+            AddonManifest::parse(&toml::to_string_pretty(&m).unwrap()).unwrap(),
+            m
+        );
+        let bad =
+            |from: &str, to: &str| assert!(AddonManifest::parse(&with.replace(from, to)).is_err(), "{to}");
+        bad("\"entries:read\", ", "");
+        bad(
+            "[org_entries]\nbound_to = \"base_url\"",
+            "[org_entries]\nbound_to = \"token\"",
+        );
+        bad("note_setting = \"notes\"", "note_setting = \"base_url\"");
+        // entries:fields without a field to write.
+        assert!(
+            AddonManifest::parse(&EXAMPLE.replace("\"entries:read\", ", "\"entries:fields\", ")).is_err()
+        );
+    }
+
+    #[test]
+    fn origins_include_scheme_host_and_port() {
+        assert_eq!(
+            address_origin(" https://Jira.Example.com/jira/ ").as_deref(),
+            Some("https://jira.example.com:443")
+        );
+        assert_eq!(
+            address_origin("http://jira.corp.local:8080").as_deref(),
+            Some("http://jira.corp.local:8080")
+        );
+        for bad in [
+            "",
+            "jira.example.com",
+            "ftp://jira.example.com",
+            "https://user@jira.example.com",
+            "https://jira.example.com\\@evil.example.org",
+            "https://localhost",
+        ] {
+            assert_eq!(address_origin(bad), None, "{bad}");
+        }
+        for private in [
+            "localhost",
+            "a.local",
+            "a.internal",
+            "a.lan",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.2",
+            "[::1]",
+        ] {
+            assert!(is_private_host(private), "{private}");
+        }
+        for public in ["example.com", "8.8.8.8", "local.example.com", "100.1.2.3"] {
+            assert!(!is_private_host(public), "{public}");
+        }
     }
 
     /// Keeps `addon.schema.json` in sync with the Rust types; CI fails if

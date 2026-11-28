@@ -154,6 +154,7 @@ pub async fn check(app: &AppHandle) {
                 tag_ids: running_entry.tag_ids.clone(),
                 note: running_entry.note.clone(),
                 billable: Some(running_entry.billable),
+                addon_fields: Some(running_entry.addon_fields.clone()),
             };
             let start = StartTimer {
                 activity_id: o
@@ -169,6 +170,7 @@ pub async fn check(app: &AppHandle) {
                 },
                 note: o.meeting.title.clone(),
                 billable: Some(o.meeting.billable),
+                addon_fields: None,
             };
             // One timer at a time: one in another workspace is stopped first.
             if running_core.ctx().workspace_id != core.ctx().workspace_id
