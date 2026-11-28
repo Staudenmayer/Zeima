@@ -20,7 +20,7 @@ import { schema } from '../../db/index.ts'
 import { SECURITY } from '../../plugins/auth.ts'
 import { authorize } from '../../plugins/authz.ts'
 import { HttpProblem, problems } from '../../plugins/errors.ts'
-import { audit } from '../orgs/service.ts'
+import { audit, withOrganization } from '../orgs/service.ts'
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) })
 
@@ -183,7 +183,7 @@ export const addonRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = async 
       if (bad) throw new HttpProblem(400, 'bad_request', `"${bad}" is not an addon id (like com.example.hours)`)
       const db = database()
       const values = { orgId, mode: request.body.mode, requireSigned: request.body.requireSigned, allowed, updatedAt: Date.now() }
-      await db.insert(schema.orgAddonPolicy).values(values).onConflictDoUpdate({ target: schema.orgAddonPolicy.orgId, set: values })
+      await withOrganization(db, orgId, (tx) => tx.insert(schema.orgAddonPolicy).values(values).onConflictDoUpdate({ target: schema.orgAddonPolicy.orgId, set: values }))
       await audit(db, { orgId, actorId: user.id, action: 'addons.policy', detail: { mode: values.mode, requireSigned: values.requireSigned, allowed } })
       return view(orgId)
     },

@@ -80,6 +80,14 @@ const CLIENT_CODES: Record<number, string> = {
   429: 'rate_limited',
 }
 
+/** Whether `err` (possibly wrapped by the driver layers) is PostgreSQL's "foreign key violation" (23503). */
+function isForeignKeyViolation(err: unknown): boolean {
+  for (let e = err as { code?: unknown; cause?: unknown } | undefined, i = 0; e && i < 5; e = e.cause as typeof e, i++) {
+    if (e.code === '23503') return true
+  }
+  return false
+}
+
 export const errorsPlugin = fp(
   async (app: FastifyInstance) => {
     app.addSchema(ProblemSchema)
@@ -99,6 +107,11 @@ export const errorsPlugin = fp(
         }
       } else if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
         body = problem(error.statusCode, CLIENT_CODES[error.statusCode] ?? 'bad_request', error.message)
+      } else if (isForeignKeyViolation(error)) {
+        // Safety net: something the request refers to was deleted while it ran. Writers lock what they refer to; one
+        // that does not shows up here in the log.
+        request.log.warn({ err: error }, 'a row referred to was deleted while the request ran')
+        body = problem(409, 'conflict', 'something this refers to was changed or deleted meanwhile; reload and try again')
       } else {
         // Details of server errors stay in the log.
         request.log.error({ err: error }, 'request failed')

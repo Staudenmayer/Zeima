@@ -191,6 +191,16 @@ pub fn groups_from_token(token: &str) -> Vec<String> {
     claims.map(|c| c.groups).unwrap_or_default()
 }
 
+/// Who issued a token (its `iss`), read like [`user_from_token`].
+pub fn issuer_from_token(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("iss")?.as_str().map(String::from)
+}
+
 /// Reads who a token is for. The signature is not checked: the token came
 /// straight from the token endpoint over TLS, and the server verifies it on
 /// every API call. This is for display only.

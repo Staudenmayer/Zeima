@@ -217,8 +217,8 @@ Start with the [admin guide](docs/admin-guide.md). See also
 [cloud deployment checklist](docs/deployment-cloud.md).
 
 The API can run as several replicas sharing PostgreSQL; Keycloak stays a single
-node. With Compose, use `--scale api=2` and set `RATE_LIMIT_REPLICA_DIVISOR=2`;
-the Helm chart runs 2 replicas by default. Read the required settings in the
+node. With Compose, use `--scale api=2`; the Helm chart runs 2 replicas by
+default. Read the required settings in the
 [admin guide](docs/admin-guide.md#running-more-than-one-api-replica) or the
 [Helm guide](docs/helm.md#running-more-than-one-api-replica) first.
 

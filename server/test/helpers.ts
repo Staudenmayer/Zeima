@@ -7,7 +7,10 @@ import { type AppOptions, buildApp } from '../src/app.ts'
 import { loadConfig } from '../src/config.ts'
 import { type Db, schema } from '../src/db/index.ts'
 
-export const config = loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent', METRICS_ENABLED: 'false', MAX_EVENT_LOOP_DELAY_MS: '60000' })
+/** `SYNC_PARALLEL_PUSH=false bun run test` runs the suite with one push at a time; unset, the default (parallel). */
+const SYNC_PARALLEL_PUSH = process.env.SYNC_PARALLEL_PUSH
+
+export const config = loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent', METRICS_ENABLED: 'false', MAX_EVENT_LOOP_DELAY_MS: '60000', SYNC_PARALLEL_PUSH })
 
 const { privateKey, publicKey } = await generateKeyPair('RS256')
 const jwk = { ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' }
@@ -67,6 +70,6 @@ export async function syncMirror(db: Db, sub: string, groups: readonly string[])
  * per-person membership cache is on as in production. Several of these in one test make a multi-replica deployment.
  */
 export async function replica(database: { db: Db; url: string }, options: AppOptions = {}, env: Record<string, string> = {}) {
-  const cfg = loadConfig({ NODE_ENV: 'development', LOG_LEVEL: 'silent', METRICS_ENABLED: 'false', BUS: 'pg', DATABASE_URL: database.url, RATE_LIMIT_PER_MINUTE: '100000', MAX_EVENT_LOOP_DELAY_MS: '60000', BUS_RESYNC_SPREAD_MS: '0', BUS_RESYNC_MIN_INTERVAL_MS: '0', ...env })
+  const cfg = loadConfig({ NODE_ENV: 'development', LOG_LEVEL: 'silent', METRICS_ENABLED: 'false', BUS: 'pg', DATABASE_URL: database.url, RATE_LIMIT_PER_MINUTE: '100000', MAX_EVENT_LOOP_DELAY_MS: '60000', BUS_RESYNC_SPREAD_MS: '0', BUS_RESYNC_MIN_INTERVAL_MS: '0', SYNC_PARALLEL_PUSH, ...env })
   return buildApp(cfg, { logger: false, keys, readiness: {}, db: database.db, ...options })
 }

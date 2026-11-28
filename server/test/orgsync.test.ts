@@ -3,6 +3,7 @@
 import { and, eq, inArray } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { schema } from '../src/db/index.ts'
+import { orgRowId } from '../src/sync/ids.ts'
 import { syncMirror, testApp, token } from './helpers.ts'
 import { createTestDatabase, reachable } from './pg.ts'
 
@@ -480,16 +481,18 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
 
     it('PT3-02: schedule, entitlement and overtime corrections are set by the organization, not by the employee', async () => {
       const forbidden = [{ status: 'rejected', reason: 'forbidden' }]
+      const settings = orgRowId('work_settings', ws, { userId: ANNA })!
+      const schedule = orgRowId('work_schedule', ws, { userId: ANNA, validFrom: '2026-01-01' })!
       expect(await results(ANNA, [upsert('balance_adjustment', id(951), NOW, { userId: ANNA, date: '2026-11-01', minutes: 99999, reason: 'self' })])).toEqual(forbidden)
-      expect(await results(ANNA, [upsert('work_settings', id(952), NOW, { userId: ANNA, vacationDaysPerYear: 365 })])).toEqual(forbidden)
-      expect(await results(ANNA, [upsert('work_schedule', id(953), NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'trust', days: [] })])).toEqual(forbidden)
+      expect(await results(ANNA, [upsert('work_settings', settings, NOW, { userId: ANNA, vacationDaysPerYear: 365 })])).toEqual(forbidden)
+      expect(await results(ANNA, [upsert('work_schedule', schedule, NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'trust', days: [] })])).toEqual(forbidden)
       // The manager of a department has no say over them either; owners and admins (`member.manage`) do.
-      expect(await results(MANAGER, [upsert('work_schedule', id(953), NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'fixed', days: [] })])).toEqual(forbidden)
-      expect(await results(OWNER, [upsert('work_schedule', id(953), NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'fixed', days: [{ targetMinutes: 480 }] })])).toEqual([{ status: 'applied' }])
-      expect(await results(ADMIN, [upsert('work_settings', id(952), NOW, { userId: ANNA, vacationDaysPerYear: 30 })])).toEqual([{ status: 'applied' }])
+      expect(await results(MANAGER, [upsert('work_schedule', schedule, NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'fixed', days: [] })])).toEqual(forbidden)
+      expect(await results(OWNER, [upsert('work_schedule', schedule, NOW, { userId: ANNA, validFrom: '2026-01-01', model: 'fixed', days: [{ targetMinutes: 480 }] })])).toEqual([{ status: 'applied' }])
+      expect(await results(ADMIN, [upsert('work_settings', settings, NOW, { userId: ANNA, vacationDaysPerYear: 30 })])).toEqual([{ status: 'applied' }])
       expect(await results(OWNER, [upsert('balance_adjustment', id(954), NOW, { userId: ANNA, date: '2026-11-01', minutes: 60, reason: 'payout' })])).toEqual([{ status: 'applied' }])
       // The person sees what was set for them.
-      expect(await pulledIds(ANNA)).toEqual(expect.arrayContaining([id(952), id(953), id(954)]))
+      expect(await pulledIds(ANNA)).toEqual(expect.arrayContaining([settings, schedule, id(954)]))
     })
 
     it('PT3-03: values must have the type of their field', async () => {

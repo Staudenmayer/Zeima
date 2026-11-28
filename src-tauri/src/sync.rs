@@ -13,9 +13,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
+use tauri_plugin_notification::NotificationExt;
 use tauri_specta::Event;
-use zeima_core::sync::Outcome;
-use zeima_core::{RemoteRow, SYNC_BATCH};
+use zeima_core::sync::{Outcome, Reason};
+// `local_meta` key: `<server>|<server workspace id>` once known, for the account noted with `sync_use_account`.
+use zeima_core::SYNC_WORKSPACE_KEY as WORKSPACE_KEY;
+use zeima_core::{Feed, FeedWorkspaces, PullPage, RemoteRow, SyncAccount, SYNC_BATCH};
 
 use crate::account::{self, discover};
 use crate::commands::{CmdError, CmdResult};
@@ -23,8 +26,6 @@ use crate::events::{DataChanged, DataKind, SyncChanged};
 use crate::state::AppState;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-/// `local_meta` key: `<server>|<server workspace id>` once known.
-const WORKSPACE_KEY: &str = "sync_workspace";
 /// `local_meta` key: the `WORKSPACE_KEY` value this device has joined, i.e.
 /// decided how its data and the server's data go together.
 const JOINED_KEY: &str = "sync_joined";
@@ -170,13 +171,6 @@ struct ServerWorkspace {
     org_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct PullAnswer {
-    rows: Vec<RemoteRow>,
-    cursor: i64,
-    more: bool,
-}
-
 /// The server's id of this user's personal workspace, creating it (under the
 /// local id) if the user has none yet. Remembered per server.
 async fn server_workspace(
@@ -211,26 +205,40 @@ async fn server_workspace(
                 token.to_string(),
                 serde_json::json!({ "id": id, "name": "Personal" }),
             );
-            tauri::async_runtime::spawn_blocking(move || post_json(&url, &tok, &body))
+            let (u, t) = (url.clone(), tok.clone());
+            let answer = tauri::async_runtime::spawn_blocking(move || post_json(&u, &t, &body))
                 .await
-                .map_err(|e| e.to_string())??;
-            id
+                .map_err(|e| e.to_string())?;
+            match answer {
+                Ok(_) => id,
+                // The local id already names the workspace of another account that synced from this device.
+                Err(refused) if refused.status == Some(409) => {
+                    let id = zeima_core::ids::new_id();
+                    let body = serde_json::json!({ "id": id, "name": "Personal" });
+                    tauri::async_runtime::spawn_blocking(move || post_json(&url, &tok, &body))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                    id
+                }
+                Err(refused) => return Err(refused.into()),
+            }
         }
     };
     // A different server has its own change feed.
-    core.set_sync_cursor(0).await.map_err(|e| e.to_string())?;
+    core.sync_reset_feed().await.map_err(|e| e.to_string())?;
     core.set_meta(WORKSPACE_KEY, &format!("{server}|{id}"))
         .await
         .map_err(|e| e.to_string())?;
     Ok((id, created))
 }
 
-/// Sends everything pending. Returns how many changes were sent.
+/// Sends everything pending. Returns how many changes were sent; `refused` counts those the server did not take.
 async fn push_all(
     core: &zeima_core::Core,
     api: &str,
     token: &str,
     workspace_id: &str,
+    refused: &mut usize,
 ) -> Result<usize, HttpFailure> {
     let device_id = core.ctx().device_id.clone();
     let mut sent = 0;
@@ -259,6 +267,11 @@ async fn push_all(
                 .results
         };
         sent += outbox.changes.len();
+        // (A rate-limited one stays in the outbox.)
+        *refused += results
+            .iter()
+            .filter(|r| matches!(r, Outcome::Rejected { reason } if *reason != Reason::RateLimited))
+            .count();
         core.sync_mark_pushed(&outbox, &results)
             .await
             .map_err(|e| HttpFailure::from(e.to_string()))?;
@@ -266,56 +279,55 @@ async fn push_all(
     Ok(sent)
 }
 
-/// Brings the server's changes in. Returns how many local rows changed.
-async fn pull_all(
-    app: &AppHandle,
-    api: &str,
-    token: &str,
-    workspace_id: &str,
-    shared: &[(String, zeima_core::Core)],
-) -> Result<usize, String> {
-    let core = &app.state::<AppState>().core;
-    let mut applied = 0;
-    for _ in 0..MAX_BATCHES {
-        let cursor = core.sync_cursor().await.map_err(|e| e.to_string())?;
+/// The server, as `Core::sync_pull` asks it.
+struct ServerFeed<'a> {
+    app: &'a AppHandle,
+    api: &'a str,
+    token: &'a str,
+    personal: &'a str,
+}
+
+impl Feed for ServerFeed<'_> {
+    type Error = SyncFailure;
+
+    async fn page(&mut self, cursor: i64, epoch: Option<&str>) -> Result<PullPage, SyncFailure> {
+        // The epoch is the server's own word, in characters that need no escaping.
+        let epoch = epoch.map(|e| format!("&epoch={e}")).unwrap_or_default();
         let (url, tok) = (
-            format!("{api}/v1/sync/pull?cursor={cursor}&limit=500"),
-            token.to_string(),
+            format!("{}/v1/sync/pull?cursor={cursor}&limit=500{epoch}", self.api),
+            self.token.to_string(),
         );
         let answer = tauri::async_runtime::spawn_blocking(move || get_json(&url, &tok))
             .await
             .map_err(|e| e.to_string())??;
-        let page: PullAnswer =
-            serde_json::from_value(answer).map_err(|e| format!("the server's answer: {e}"))?;
-        // Each row goes to the workspace it belongs to; rows of workspaces
-        // this device does not know are skipped.
-        let (personal, others): (Vec<RemoteRow>, Vec<RemoteRow>) = page
-            .rows
-            .into_iter()
-            .partition(|r| r.workspace_id == workspace_id);
-        applied += core
-            .sync_apply(&personal)
-            .await
-            .map_err(|e| e.to_string())?
-            .applied;
-        for (id, scope) in shared {
-            let mine: Vec<RemoteRow> = others.iter().filter(|r| r.workspace_id == *id).cloned().collect();
-            if !mine.is_empty() {
-                applied += scope.sync_apply(&mine).await.map_err(|e| e.to_string())?.applied;
-                // Not for the first load of a new device: that is history, not news.
-                if cursor > 0 {
-                    crate::approvals::show(app, &crate::approvals::notices(&mine, &scope.ctx().user_id));
-                }
-            }
-        }
-        core.set_sync_cursor(page.cursor)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !page.more {
-            break;
-        }
+        Ok(serde_json::from_value(answer).map_err(|e| format!("the server's answer: {e}"))?)
     }
-    Ok(applied)
+
+    async fn workspaces(&mut self) -> Result<FeedWorkspaces, SyncFailure> {
+        Ok(adopt_shared_workspaces(self.app, self.api, self.token, self.personal).await?)
+    }
+
+    fn news(&mut self, workspace: &zeima_core::Core, rows: &[RemoteRow]) {
+        crate::approvals::show(
+            self.app,
+            &crate::approvals::notices(rows, &workspace.ctx().user_id),
+        );
+    }
+}
+
+/// A failed pull, as the message shown to the person.
+struct SyncFailure(String);
+
+impl From<String> for SyncFailure {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<zeima_core::Error> for SyncFailure {
+    fn from(err: zeima_core::Error) -> Self {
+        Self(err.to_string())
+    }
 }
 
 /// Takes the language, formats and time zone another device saved. Only a
@@ -427,7 +439,7 @@ fn may_drop(had_pending: bool, push: &Result<usize, HttpFailure>) -> bool {
 
 /// Removes the organizations' workspaces on this device that the server no longer lists for this account,
 /// with their data. Changes not yet sent are pushed first; a workspace whose push fails for another reason than
-/// a lost membership stays until the next sync. If the person was working in one, they are taken back to their
+/// a lost membership stays until the next sync. The person is told how many changes could not be sent and are gone. If the person was working in one, they are taken back to their
 /// personal workspace first.
 async fn drop_gone_workspaces(
     app: &AppHandle,
@@ -451,6 +463,7 @@ async fn drop_gone_workspaces(
             .get_meta(&org_owner_key(&w.id))
             .await
             .map_err(|e| e.to_string())?;
+        let mut refused = 0;
         // Unsent changes of a workspace that belongs to another server or account are dropped, never sent here.
         if had_pending && may_push_pending(recorded.as_deref(), previous_user, api, user_id) {
             if recorded.is_none() {
@@ -460,7 +473,7 @@ async fn drop_gone_workspaces(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let push = push_all(&scope, api, token, &w.id).await;
+            let push = push_all(&scope, api, token, &w.id, &mut refused).await;
             if !may_drop(true, &push) {
                 continue;
             }
@@ -468,16 +481,58 @@ async fn drop_gone_workspaces(
         if state.data().ctx().workspace_id == w.id {
             crate::workspaces::go_personal(app).await;
         }
-        removed |= state
+        if let Some(unsent) = state
             .core
-            .remove_org_workspace(&w.id)
+            .drop_org_workspace(&w.id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        {
+            removed = true;
+            tell_discarded(app, Some(&w.name), usize::try_from(unsent).unwrap_or(0) + refused);
+        }
     }
     if removed {
         crate::workspaces::workspace_changed(app).await;
     }
     Ok(())
+}
+
+/// What to say when changes were lost with an organization's workspace: title and text, or nothing if none were.
+fn discarded_notice(german: bool, workspace: Option<&str>, count: usize) -> Option<(String, String)> {
+    if count == 0 {
+        return None;
+    }
+    let workspace = workspace.unwrap_or(if german {
+        "einer Organisation"
+    } else {
+        "an organization"
+    });
+    Some(if german {
+        (
+            "Organisation entfernt".into(),
+            format!(
+                "{count} nicht gesendete Änderung(en) in „{workspace}“ wurden verworfen: Du hast keinen Zugriff mehr."
+            ),
+        )
+    } else {
+        (
+            "Organization removed".into(),
+            format!("{count} unsent change(s) in \"{workspace}\" were discarded: you no longer have access."),
+        )
+    })
+}
+
+fn tell_discarded(app: &AppHandle, workspace: Option<&str>, count: usize) {
+    let german = app.state::<AppState>().settings().language() == "de";
+    if let Some((title, body)) = discarded_notice(german, workspace, count) {
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+/// Who the sign-in token is for.
+fn syncing_user(token: &str) -> Result<account::AccountUser, String> {
+    account::user_from_token(token)
+        .ok_or_else(|| "the sign-in could not be read; sign out and sign in again".into())
 }
 
 /// The organizations' shared workspaces the server lists for this account,
@@ -487,10 +542,14 @@ async fn adopt_shared_workspaces(
     app: &AppHandle,
     api: &str,
     token: &str,
-) -> Result<Vec<(String, zeima_core::Core)>, String> {
-    let Some(user) = account::user_from_token(token) else {
-        return Ok(Vec::new());
+    personal: &str,
+) -> Result<FeedWorkspaces, String> {
+    let mut found = FeedWorkspaces {
+        personal: personal.to_string(),
+        shared: Vec::new(),
+        others: Vec::new(),
     };
+    let user = syncing_user(token)?;
     let (url, tok) = (format!("{api}/v1/workspaces"), token.to_string());
     let list = tauri::async_runtime::spawn_blocking(move || get_json(&url, &tok))
         .await
@@ -514,9 +573,15 @@ async fn adopt_shared_workspaces(
         .map_err(|e| format!("the server's answer: {e}"))?;
     // Only after a good answer: organizations the person left, or was removed from, vanish with their data.
     drop_gone_workspaces(app, api, token, &user.id, previous_user.as_deref(), &listed).await?;
-    let mut shared = Vec::new();
-    for w in listed.into_iter().filter(|w| w.kind == "org") {
-        let Some(org_id) = w.org_id.as_deref() else {
+    // Changes that waited for this account's return, of an organization it has since lost.
+    let ids: Vec<&str> = listed.iter().map(|w| w.id.as_str()).collect();
+    let orphaned = core.sync_discard_orphans(&ids).await.map_err(|e| e.to_string())?;
+    tell_discarded(app, None, orphaned);
+    for w in listed {
+        let Some(org_id) = w.org_id.as_deref().filter(|_| w.kind == "org") else {
+            if w.id != personal {
+                found.others.push(w.id);
+            }
             continue;
         };
         let name = user
@@ -530,9 +595,9 @@ async fn adopt_shared_workspaces(
         core.set_meta(&org_owner_key(&w.id), &org_owner_value(api, &user.id))
             .await
             .map_err(|e| e.to_string())?;
-        shared.push((w.id.clone(), core.scoped(&w.id, &user.id)));
+        found.shared.push((w.id.clone(), core.scoped(&w.id, &user.id)));
     }
-    Ok(shared)
+    Ok(found)
 }
 
 /// One sync: push, then pull. Returns the number of changes sent.
@@ -546,6 +611,25 @@ async fn sync_once(app: &AppHandle) -> Result<Option<usize>, String> {
         .map_err(|e| e.to_string())??;
     let api = discovery.api_url.trim_end_matches('/').to_string();
     let core = &app.state::<AppState>().core;
+    // First of all, before anything is sent or overwrites what says who was here: unsent changes of another account
+    // are held back, and after a change of account (or server) the feed starts from the beginning and the personal
+    // workspace is looked up again.
+    // Without knowing who is signed in nothing is sent (it might be somebody else's) and nothing pulled (the
+    // organizations' rows could not be placed).
+    let user = syncing_user(&token)?;
+    let previous = core
+        .get_meta(crate::workspaces::ACCOUNT_USER_KEY)
+        .await
+        .map_err(|e| e.to_string())?;
+    let issuer = account::issuer_from_token(&token).unwrap_or_default();
+    let account = SyncAccount {
+        api: &api,
+        user: &user.id,
+        issuer: &issuer,
+    };
+    core.sync_use_account(account, previous.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     if core.get_meta(JOIN_PENDING_KEY).await.ok().flatten().as_deref() == Some("1") {
         return Err(JOIN_NEEDED.into());
     }
@@ -579,20 +663,29 @@ async fn sync_once(app: &AppHandle) -> Result<Option<usize>, String> {
     }
 
     // Organizations' shared workspaces: one handle on each, acting as the account.
-    let shared = adopt_shared_workspaces(app, &api, &token).await?;
+    let found = adopt_shared_workspaces(app, &api, &token, &workspace_id).await?;
+    let shared = &found.shared;
     // The usual week sets the coming days that have no location yet.
-    for (_, scope) in &shared {
+    for (_, scope) in shared {
         if let Ok(today) = scope.today() {
             let _ = scope
                 .apply_location_pattern(today, today + chrono::Duration::days(7))
                 .await;
         }
     }
-    let mut sent = push_all(core, &api, &token, &workspace_id).await?;
-    for (id, scope) in &shared {
-        sent += push_all(scope, &api, &token, id).await?;
+    // Refusals are listed with the sync conflicts.
+    let mut refused = 0;
+    let mut sent = push_all(core, &api, &token, &workspace_id, &mut refused).await?;
+    for (id, scope) in shared {
+        sent += push_all(scope, &api, &token, id, &mut refused).await?;
     }
-    let pulled = pull_all(app, &api, &token, &workspace_id, &shared).await?;
+    let mut feed = ServerFeed {
+        app,
+        api: &api,
+        token: &token,
+        personal: &workspace_id,
+    };
+    let pulled = core.sync_pull(&mut feed, found).await.map_err(|e| e.0)?;
     if pulled > 0 {
         adopt_synced_settings(app).await;
         reload_windows(app).await;
@@ -1093,6 +1186,33 @@ mod tests {
         assert!(may_push_pending(None, Some("user-1"), a, "user-1"));
         assert!(!may_push_pending(None, Some("user-2"), a, "user-1"));
         assert!(!may_push_pending(None, None, a, "user-1"));
+    }
+
+    #[test]
+    fn a_token_that_names_nobody_is_an_error_not_an_empty_sync() {
+        for token in ["", "garbage", "a.b.c", "a.eyJpc3MiOiJ4In0.c"] {
+            assert!(
+                syncing_user(token).is_err_and(|e| e.contains("sign in again")),
+                "{token}"
+            );
+        }
+        // {"sub":"u1","iss":"https://id.example/realms/zeima"}
+        let token = "a.eyJzdWIiOiJ1MSIsImlzcyI6Imh0dHBzOi8vaWQuZXhhbXBsZS9yZWFsbXMvemVpbWEifQ.c";
+        assert_eq!(syncing_user(token).unwrap().id, "u1");
+        assert_eq!(
+            account::issuer_from_token(token).as_deref(),
+            Some("https://id.example/realms/zeima")
+        );
+    }
+
+    #[test]
+    fn discarded_changes_are_told_only_when_there_are_some() {
+        assert_eq!(discarded_notice(false, Some("Acme"), 0), None);
+        assert_eq!(discarded_notice(true, Some("Acme"), 0), None);
+        let (_, en) = discarded_notice(false, Some("Acme"), 3).unwrap();
+        assert!(en.starts_with("3 unsent change(s) in \"Acme\""));
+        let (_, de) = discarded_notice(true, Some("Acme"), 1).unwrap();
+        assert!(de.starts_with("1 nicht gesendete") && de.contains("Acme"));
     }
 
     #[test]

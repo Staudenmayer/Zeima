@@ -175,6 +175,30 @@ describe.skipIf(!(await reachable()))('billing routes', () => {
     await app.close()
   })
 
+  it('ignores an event for an organization whose deletion commits while it is handled', async () => {
+    const GONE = '00000000-0000-4000-8000-000000000501'
+    await db.db.insert(schema.organization).values({ id: GONE, name: 'Gone', createdAt: 1 })
+    await db.db.insert(schema.kcUser).values({ id: ADA, email: 'ada@example.com' }).onConflictDoNothing()
+    await db.db.insert(schema.kcOrgMember).values({ orgId: GONE, userId: ADA, role: 'owner' })
+    const app = await cloud()
+    let held!: () => void, release!: () => void
+    const deleting = new Promise<void>((r) => (held = r)), released = new Promise<void>((r) => (release = r))
+    const holder = db.db.transaction(async (tx) => {
+      await tx.delete(schema.organization).where(eq(schema.organization.id, GONE))
+      held()
+      await released
+    })
+    await deleting
+    const custom = { user_id: ADA, org_id: GONE, token: checkoutToken(SECRET, ADA, GONE) }
+    const sent = webhook(app, event('subscription_created', { variant_id: 222 }, custom, '9200')).then((r) => r)
+    await new Promise((r) => setTimeout(r, 300))
+    release()
+    await holder
+    const res = await sent
+    expect(res.json(), res.body).toEqual({ status: 'ignored', reason: 'unknown organization' })
+    await app.close()
+  })
+
   it('exists only in the cloud', async () => {
     const app = await buildApp(loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent', METRICS_ENABLED: 'false' }), { logger: false, keys, readiness: {}, db: db.db })
     expect((await app.inject({ url: '/v1/billing/plans', headers: await authed() })).statusCode).toBe(404)

@@ -104,7 +104,7 @@ describe.skipIf(!(await reachable()))('organizations', () => {
       sync: (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).map((r) => (r.fields as { userId: { v: string } }).userId.v).sort(),
     })
 
-  it('deletes a leaver\'s and a removed member\'s data in the organization, and nothing else', async () => {
+  it('keeps the times and pauses of a leaver and of a removed member, for auditing', async () => {
     await reset()
     const mine = await seedData(MEMBER, OWNER)
     // A second person, removed by an admin, has data in the same workspace.
@@ -112,12 +112,10 @@ describe.skipIf(!(await reachable()))('organizations', () => {
     const extra = await seedData(other, OWNER)
     expect(extra.orgWs).toBe(mine.orgWs)
     expect((await call('DELETE', `/v1/orgs/${ORG}/members/${MEMBER}`, MEMBER, 'member')).statusCode).toBe(204)
-    expect(await rowsOf(mine.orgWs)).toEqual({ entries: [OWNER, OWNER, MANAGER].sort(), pauses: [OWNER, OWNER, MANAGER].sort(), sync: [OWNER, OWNER, MANAGER].sort() })
+    const all = [OWNER, OWNER, MEMBER, MANAGER].sort()
+    expect(await rowsOf(mine.orgWs)).toEqual({ entries: all, pauses: all, sync: all })
     expect((await call('DELETE', `/v1/orgs/${ORG}/members/${MANAGER}`, ADMIN, 'admin')).statusCode).toBe(204)
-    const org = await rowsOf(mine.orgWs)
-    expect(org.entries).toEqual([OWNER, OWNER])
-    expect(org.pauses).toEqual([OWNER, OWNER])
-    expect(org.sync).toEqual([OWNER, OWNER])
+    expect(await rowsOf(mine.orgWs)).toEqual({ entries: all, pauses: all, sync: all })
     expect((await rowsOf(mine.personalWs)).entries).toEqual([MEMBER])
     expect((await rowsOf(extra.personalWs)).entries).toEqual([MANAGER])
   })

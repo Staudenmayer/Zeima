@@ -100,6 +100,7 @@ impl Core {
 
     async fn init(pool: SqlitePool, clock: Arc<dyn Clock>) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
+        crate::repo::rekey_org_rows(&pool).await?;
         let device_id = match get_meta(&pool, "device_id").await? {
             Some(id) => id,
             None => {
@@ -256,6 +257,15 @@ impl Core {
         let now = self.clock.now_ms();
         let hlc = format!("{now:015}-000000-server");
         let mut tx = self.pool.begin().await?;
+        let known: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM workspace WHERE id = ? AND deleted_at IS NULL")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        // A workspace new to this device: its older rows are behind the feed position.
+        if known.is_none() {
+            crate::repo::forget_epoch(&mut tx).await?;
+        }
         sqlx::query(
             "INSERT INTO workspace (id, kind, org_id, name, created_at, updated_at, hlc, origin_device)
              VALUES (?, 'org', ?, ?, ?, ?, ?, 'server')
@@ -287,17 +297,26 @@ impl Core {
 
     /// Removes an organization's shared workspace from this device, with everything in it: entries, pauses,
     /// projects, tags, every other per-workspace table, the change log and what is remembered of the server's
-    /// state for those rows. Used when the server no longer lists the workspace (the person left or was removed).
+    /// state for those rows (except changes held for another account, see `sync_use_account`). Used when the server no longer lists the workspace (the person left or was removed).
     /// Refuses the personal workspace. Returns whether a workspace was removed. All or nothing.
     pub async fn remove_org_workspace(&self, workspace_id: &str) -> Result<bool> {
+        Ok(self.drop_org_workspace(workspace_id).await?.is_some())
+    }
+
+    /// Like [`Core::remove_org_workspace`], and says how many changes that had not been sent went with it (`None`:
+    /// there was no such workspace to remove). Counted in the same transaction that deletes them.
+    pub async fn drop_org_workspace(&self, workspace_id: &str) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
         let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM workspace WHERE id = ?")
             .bind(workspace_id)
             .fetch_optional(&mut *tx)
             .await?;
         if kind.as_deref() != Some("org") {
-            return Ok(false);
+            return Ok(None);
         }
+        let unsent = crate::repo::unsent_changes(&mut tx, workspace_id).await?;
+        // Whatever is pulled next must not rely on what was seen before.
+        crate::repo::forget_epoch(&mut tx).await?;
         // Rows refer to each other (pauses to entries, entries to projects); check only at the end.
         sqlx::query("PRAGMA defer_foreign_keys = ON")
             .execute(&mut *tx)
@@ -320,7 +339,10 @@ impl Core {
             if *has_id != 0 {
                 for state in ["sync_state", "sync_conflict"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM {state} WHERE table_name = ?1 AND row_id IN (SELECT id FROM \"{table}\" WHERE workspace_id = ?2)"
+                        "DELETE FROM {state} WHERE table_name = ?1 AND row_id IN (\
+                         SELECT coalesce((SELECT a.canonical_id FROM sync_alias a WHERE a.table_name = ?1 AND a.local_id = t.id), t.id) \
+                         FROM \"{table}\" t WHERE t.workspace_id = ?2 \
+                         AND t.id NOT IN (SELECT row_id FROM change_log WHERE table_name = ?1 AND pushed_at IS NULL AND held_for IS NOT NULL))"
                     )))
                     .bind(table)
                     .bind(workspace_id)
@@ -328,7 +350,8 @@ impl Core {
                     .await?;
                 }
                 sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DELETE FROM sync_alias WHERE table_name = ?1 AND local_id IN (SELECT id FROM \"{table}\" WHERE workspace_id = ?2)"
+                    "DELETE FROM sync_alias WHERE table_name = ?1 AND local_id IN (SELECT id FROM \"{table}\" WHERE workspace_id = ?2 \
+                     AND id NOT IN (SELECT row_id FROM change_log WHERE table_name = ?1 AND pushed_at IS NULL AND held_for IS NOT NULL))"
                 )))
                 .bind(table)
                 .bind(workspace_id)
@@ -344,10 +367,13 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("DELETE FROM change_log WHERE workspace_id = ?")
-            .bind(workspace_id)
-            .execute(&mut *tx)
-            .await?;
+        // Changes held for another account wait for it; they are sent when it is back.
+        sqlx::query(
+            "DELETE FROM change_log WHERE workspace_id = ? AND (held_for IS NULL OR pushed_at IS NOT NULL)",
+        )
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM workspace WHERE id = ?")
             .bind(workspace_id)
             .execute(&mut *tx)
@@ -358,7 +384,7 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(unsent))
     }
 
     /// The workspaces on this device: the personal one and organizations'.

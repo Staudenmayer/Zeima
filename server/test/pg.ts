@@ -12,7 +12,7 @@ export async function reachable() {
   return ok
 }
 
-export async function createTestDatabase(): Promise<{ db: Db; url: string; drop: () => Promise<void> }> {
+export async function createTestDatabase(options: { migrate?: boolean } = {}): Promise<{ db: Db; url: string; drop: () => Promise<void> }> {
   const name = `zeima_test_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
   const admin = postgres(ADMIN_URL, { max: 1, onnotice: () => {} })
   await admin.unsafe(`create database ${name}`)
@@ -20,7 +20,7 @@ export async function createTestDatabase(): Promise<{ db: Db; url: string; drop:
   url.pathname = `/${name}`
   // Small pools: many test files run at once against one PostgreSQL (max_connections).
   const conn = connect(url.toString(), { onnotice: () => {}, max: 4 })
-  await migrateDb(conn.db)
+  if (options.migrate !== false) await migrateDb(conn.db)
   return {
     db: conn.db,
     url: url.toString(),

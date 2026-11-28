@@ -59,7 +59,10 @@ wait, but signed-in devices should keep syncing while their token is valid (not 
 
 | Value | What it does |
 |---|---|
-| `api.replicas`, `api.rateLimitReplicaDivisor` | The divisor (per-minute anti-flood limits are counted per copy and divided by it) follows the replicas unless you set it. |
+| `api.replicas`, `api.rateLimitReplicaDivisor` | Per-minute anti-flood limits are counted per copy and divided by the number of live copies (counted through the database). Setting the divisor fixes the number instead; leave it empty. |
+| `api.syncParallelPush` | `true`: pushes into different workspaces run side by side. **Upgrading from a chart without this value: stop all old API replicas first** (scale the API Deployment to 0), whatever the value ([admin guide](admin-guide.md#upgrading-to-parallel-pushes)). |
+| `postgres.maxConnections` | `max_connections` of the bundled PostgreSQL (100). For 200, give PostgreSQL 2 GB of memory or more (`postgres.resources`). The bundled one runs with `shared_buffers=256MB`, `work_mem=4MB`, `maintenance_work_mem=64MB`, `effective_cache_size=512MB`, 256Mi of shared memory and a 1Gi memory limit. |
+| `api.dbPrepare`, `externalDatabase.directHost`, `directPort` | For a pooler in transaction mode: `dbPrepare=false`, and the direct address of PostgreSQL for the migration Job, Keycloak and the replica bus. |
 | `api.strategy` | Rolling update, `maxUnavailable: 0`, `maxSurge: 1`. |
 | `api.podDisruptionBudget` | `minAvailable: 1`, made when replicas > 1. |
 | `api.topologySpreadConstraints`, `api.podAntiAffinity` | Soft spread by node name; `preferred` or `required` anti-affinity on top. |
@@ -68,10 +71,10 @@ wait, but signed-in devices should keep syncing while their token is valid (not 
 | `api.busDatabaseUrl`, `api.busDatabaseUrlSecretKey` | Only when the database is reached through a pooler: a **direct session connection** for the replica bus (never a transaction-mode pooler: `LISTEN` does not work there). Use the Secret form (`busDatabaseUrlSecretKey`, a key of your `secrets.existingSecret`). The plain `busDatabaseUrl` value is **discouraged**: it is stored in the Helm release and shown by `helm get values`. |
 
 **Connection budget.** One copy holds `dbOwnerPoolMax + dbTenantPoolMax + 1 (listen) + 1 (notify)` connections; Keycloak holds up to
-`keycloak.dbPoolMax`. Keep `replicas x (owner + tenant + 2) + keycloak pool` below PostgreSQL's `max_connections` minus about 10 %.
-The defaults (2 x 20 + 20 = 60) fit PostgreSQL's default of 100. A cloud database with a small `max_connections` or many replicas
-needs smaller pools, or more connections. The code defaults of the pools (10 and 10) suit one copy; the chart's smaller owner pool
-is for two or more.
+`keycloak.dbPoolMax`. Keep `(replicas + maxSurge) x (owner + tenant + 2) + keycloak pool` below PostgreSQL's `max_connections` minus
+about 10 %. The defaults (3 x 20 + 20 = 80, plus 2 of the migration Job) fit the bundled PostgreSQL
+(`postgres.maxConnections`, 100); for a third replica raise it (200 has room for 7, with 2 GB of memory or more). A cloud database with a small `max_connections` or many replicas needs smaller pools, or more connections. The code
+defaults of the pools (10 and 10) suit one copy; the chart's smaller owner pool is for two or more.
 
 **Rate limits at the Ingress.** The chart has no Caddy, so the per-address edge limit of the compose setup does not exist there. The in-app
 limit (`RATE_LIMIT_PER_MINUTE`) runs after the authentication hook on protected routes, so requests whose token fails verification
@@ -91,7 +94,8 @@ when you use `postgres.enabled=false` and `secrets.existingSecret`; with the bun
 (a database lock serializes them) and every later upgrade uses the Job. A failed Job fails `helm upgrade` and leaves the old copies
 running (read it with `kubectl logs job/<release>-migrate`; it is kept when it fails, deleted when it succeeds). **During a rollout the old
 copies still serve against the new schema**, so write migrations expand-first: add columns nullable or with a default, add tables and
-indexes; remove, rename or tighten only in a later release.
+indexes; remove, rename or tighten only in a later release. **Exception:** upgrading to the release with parallel pushes needs
+the API scaled to 0 first ([admin guide](admin-guide.md#upgrading-to-parallel-pushes)).
 
 The copies refuse readiness (`/readyz` answers 503 with `checks.schema: error` and a `reasons.schema` text) while the newest migration of
 their image is not applied, whenever they do not migrate themselves (`RUN_MIGRATIONS_ON_START=false`): a rollout that started
@@ -147,7 +151,10 @@ Create two databases with an owner each (default names `zeima` and `keycloak`, s
 --set postgres.enabled=false --set externalDatabase.host=db.example.com
 ```
 
-and give the passwords in the Secret. The API's user must own its database: it creates tables and policies.
+and give the passwords in the Secret. The API's user must own its database: it creates tables and policies. The API and Keycloak
+both connect there. The database must have one writable primary (multi-primary is not supported). Behind PgBouncer in transaction
+mode, `externalDatabase.host`/`port` name the pooler, `externalDatabase.directHost`/`directPort` PostgreSQL itself, and
+`api.dbPrepare=false`.
 
 ### Addons and country profiles
 

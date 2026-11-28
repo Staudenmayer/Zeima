@@ -660,6 +660,10 @@ export type PostV1OrgsByOrgIdInvitationsErrors = {
     /**
      * Problem details (RFC 9457)
      */
+    404: Problem;
+    /**
+     * Problem details (RFC 9457)
+     */
     409: Problem;
     /**
      * Problem details (RFC 9457)
@@ -1531,6 +1535,10 @@ export type PostV1OrgsByOrgIdRolesErrors = {
      * Problem details (RFC 9457)
      */
     403: Problem;
+    /**
+     * Problem details (RFC 9457)
+     */
+    404: Problem;
     /**
      * Problem details (RFC 9457)
      */
@@ -2860,6 +2868,10 @@ export type GetV1SyncPullData = {
     query: {
         cursor: number;
         limit: number;
+        /**
+         * The `epoch` of the last answer; empty if there is none yet
+         */
+        epoch?: string;
     };
     url: '/v1/sync/pull';
 };
@@ -2896,6 +2908,14 @@ export type GetV1SyncPullResponses = {
         }>;
         cursor: number;
         more: boolean;
+        /**
+         * Opaque; send it with the next pull
+         */
+        epoch: string;
+        /**
+         * The sent `epoch` is out of date: start again at cursor 0 with this one
+         */
+        resync?: boolean;
     };
 };
 

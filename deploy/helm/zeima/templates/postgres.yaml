@@ -57,6 +57,18 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag }}
+          # As in the compose file, sized for 1 GiB of memory (docs/helm.md).
+          args:
+            - -c
+            - {{ printf "max_connections=%d" (int (.Values.postgres.maxConnections | default 100)) | quote }}
+            - -c
+            - shared_buffers=256MB
+            - -c
+            - work_mem=4MB
+            - -c
+            - maintenance_work_mem=64MB
+            - -c
+            - effective_cache_size=512MB
           env:
             - name: POSTGRES_USER
               value: {{ .Values.externalDatabase.api.user | quote }}
@@ -83,7 +95,11 @@ spec:
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
             - { name: init, mountPath: /docker-entrypoint-initdb.d }
+            - { name: shm, mountPath: /dev/shm }
       volumes:
+        # Shared memory for parallel queries (the compose file's shm_size).
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 256Mi }
         - name: init
           configMap: { name: {{ .Release.Name }}-postgres-init, defaultMode: 0555 }
         {{- if .Values.postgres.persistence.existingClaim }}

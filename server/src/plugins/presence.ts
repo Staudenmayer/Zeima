@@ -124,13 +124,14 @@ export class PresenceBoard {
         with old as (select state, project_id, seen from presence where org_id = ${orgId} and user_id = ${userId}),
         up as (
           insert into presence (org_id, user_id, state, project_id, since, seen)
-          values (${orgId}, ${userId}, ${state}, ${projectId}, ${now}, ${now})
+          select id, ${userId}::uuid, ${state}, ${projectId}::uuid, ${now}::bigint, ${now}::bigint
+          from organization where id = ${orgId} for key share
           on conflict (org_id, user_id) do update set
             state = excluded.state, project_id = excluded.project_id, seen = excluded.seen,
             since = case when presence.state = excluded.state then presence.since else excluded.since end
           returning 1)
-        select (not exists (select 1 from old)
-          or exists (select 1 from old where state <> ${state} or project_id is distinct from ${projectId}::uuid or ${now}::bigint - seen > ${TTL_MS})) as changed`),
+        select (exists (select 1 from up) and (not exists (select 1 from old)
+          or exists (select 1 from old where state <> ${state} or project_id is distinct from ${projectId}::uuid or ${now}::bigint - seen > ${TTL_MS}))) as changed`),
     )
     return rows[0]?.changed === true
   }

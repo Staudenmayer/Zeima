@@ -1029,7 +1029,7 @@ export default {
     reactivate: 'Reactivate account',
     remove: 'Remove from organization',
     removeConfirm: 'Remove {name} from the organization?',
-    removeHint: 'Their account and personal data stay. They lose access, and their copy of the organization\'s data is deleted from their devices. The organization keeps its records on the server, except their time entries and pauses, which are deleted.',
+    removeHint: 'Their account and personal data stay. They lose access, and their copy of the organization\'s data is removed from their devices, together with changes not yet synced. The organization keeps its records on the server, including their time entries and pauses, for auditing, also if their account is deleted. Their name and email stay in the server\'s copy of the user list. A time entry or pause of theirs still running on the server ends at the removal.',
     noInvitations: 'No pending invitations.',
     withdraw: 'Withdraw invitation',
     invitationHint: 'People get their role when they sign in with the invited address. A pending invitation uses a seat.',

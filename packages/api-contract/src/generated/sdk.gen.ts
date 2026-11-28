@@ -109,7 +109,7 @@ export const getV1OrgsByOrgIdMembers = <ThrowOnError extends boolean = true>(opt
 });
 
 /**
- * Removes a member from the organization (their account and personal workspace stay; they lose access and their local copy of the organization data is deleted; the organization keeps its records on the server, except the time entries and pauses of that person, which are deleted)
+ * Removes a member from the organization (their account and personal workspace stay; they lose access and their app removes its local copy of the organization data, discarding changes it had not sent; the organization keeps its records on the server, including that person's time entries and pauses)
  */
 export const deleteV1OrgsByOrgIdMembersByUserId = <ThrowOnError extends boolean = true>(options: Options<DeleteV1OrgsByOrgIdMembersByUserIdData, ThrowOnError>): RequestResult<DeleteV1OrgsByOrgIdMembersByUserIdResponses, DeleteV1OrgsByOrgIdMembersByUserIdErrors, ThrowOnError> => (options.client ?? client).delete<DeleteV1OrgsByOrgIdMembersByUserIdResponses, DeleteV1OrgsByOrgIdMembersByUserIdErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -696,7 +696,7 @@ export const postV1SyncPush = <ThrowOnError extends boolean = true>(options: Opt
 /**
  * Rows changed since a cursor
  *
- * Returns the merged state of rows changed after `cursor`, oldest first, across all workspaces the caller can see. Merge each field into the local row with the same rule as push. Pass the returned `cursor` next time; `more` says to ask again.
+ * Returns the merged state of rows changed after `cursor`, oldest first, across all workspaces the caller can see. Merge each field into the local row with the same rule as push. Pass the returned `cursor` next time; `more` says to ask again. Pass the returned `epoch` too (an empty one on first use). It changes whenever what the caller may see has changed, and rows older than the cursor may have become visible or invisible: the answer is then empty with `resync: true`, and the caller pulls everything again from cursor 0 with the new epoch. During the pass the caller may leave `epoch` out (pages then keep coming) and compare the answers' `epoch` itself. After the last page of a pass in which every answer had the same epoch, rows of organization workspaces it did not deliver are no longer visible. Without `epoch` no answer says `resync`.
  */
 export const getV1SyncPull = <ThrowOnError extends boolean = true>(options: Options<GetV1SyncPullData, ThrowOnError>): RequestResult<GetV1SyncPullResponses, GetV1SyncPullErrors, ThrowOnError> => (options.client ?? client).get<GetV1SyncPullResponses, GetV1SyncPullErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
