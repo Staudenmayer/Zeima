@@ -36,6 +36,26 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
     await database?.drop()
   })
 
+  /** Waits until `count` are waiting for the organization lock; `latest`, the one expected to join them, must not end first. */
+  async function untilQueued(org: string, count: number, latest: Promise<unknown>) {
+    let ended = false
+    const end = () => {
+      ended = true
+    }
+    latest.then(end, end)
+    for (;;) {
+      // An advisory lock with a bigint key is listed in two halves.
+      const [row] = (await db.execute(sql`
+        select count(*)::int as n from pg_locks
+        where locktype = 'advisory' and not granted and objsubid = 1
+          and database = (select oid from pg_database where datname = current_database())
+          and ((classid::bigint << 32) | objid::bigint) = hashtext(${`owners:${org}`})::bigint`)) as unknown as { n: number }[]
+      if (row!.n >= count) return
+      if (ended) throw new Error('ended without waiting for the organization lock')
+      await sleep(10)
+    }
+  }
+
   async function setUp() {
     const kc = new FakeKeycloak()
     const app = await testApp({ db, keycloakAdmin: kc }, { rateLimitPerMinute: 100_000 })
@@ -75,7 +95,7 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
     const removal = o.call('DELETE', `/v1/orgs/${o.org}/members/${o.member}`)
     await reached.opened
     const deletion = o.call('DELETE', `/v1/orgs/${o.org}`)
-    await sleep(200)
+    await untilQueued(o.org, 1, deletion)
     release.open()
     const [removed, deleted] = await Promise.all([removal, deletion])
     expect([removed.statusCode, deleted.statusCode], `${removed.body} ${deleted.body}`).toEqual([204, 204])
@@ -89,7 +109,7 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
     const check = reconcileOrganization(db, o.kc, o.org).then(() => 'done', (err) => String(err.cause?.code ?? err))
     await reached.opened
     const deletion = deleteOrganization(db, o.org).then(() => 'done', (err) => String(err.cause?.code ?? err))
-    await sleep(200)
+    await untilQueued(o.org, 1, deletion)
     release.open()
     expect(await Promise.all([check, deletion])).toEqual(['done', 'done'])
     expect(await o.gone()).toBe(true)
@@ -101,7 +121,7 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
     const creation = o.call('POST', `/v1/orgs/${o.org}/roles`, { name: 'Lead', permissions: {} })
     await reached.opened
     const deletion = o.call('DELETE', `/v1/orgs/${o.org}`)
-    await sleep(200)
+    await untilQueued(o.org, 1, deletion)
     release.open()
     const [created, deleted] = await Promise.all([creation, deletion])
     expect([created.statusCode, deleted.statusCode], `${created.body} ${deleted.body}`).toEqual([201, 204])
@@ -116,12 +136,17 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
       await release.opened
     })
     await held.opened
-    const a = first()
-    await sleep(200)
-    const b = second()
-    await sleep(200)
-    release.open()
-    await holder
+    let a: Promise<A>, b: Promise<B>
+    try {
+      // PostgreSQL grants the lock in the order it was asked for, so the second starts once the first is in the queue.
+      a = first()
+      await untilQueued(org, 1, a)
+      b = second()
+      await untilQueued(org, 2, b)
+    } finally {
+      release.open()
+      await holder
+    }
     return Promise.all([a, b])
   }
 
@@ -136,6 +161,16 @@ describe.skipIf(!(await reachable()))('deleting an organization while it is bein
     expect(deleted.statusCode, deleted.body).toBe(204)
     expect(later.statusCode, later.body).toBe(404)
     expect(o.kc.calls.filter((c) => !JSON.stringify(c).includes('deleteOrganization'))).toEqual([])
+  })
+
+  it('keeps the order of the queue when the first is slow to reach the lock', async () => {
+    const o = await setUp()
+    const [deleted, later] = await queued(
+      o.org,
+      () => sleep(500).then(() => o.call('DELETE', `/v1/orgs/${o.org}`)),
+      () => o.call('POST', `/v1/orgs/${o.org}/roles`, { name: 'Lead', permissions: {} }),
+    )
+    expect([deleted.statusCode, later.statusCode], `${deleted.body} ${later.body}`).toEqual([204, 404])
   })
 
   it('lets a check that waited behind the deletion find nothing to do', async () => {
