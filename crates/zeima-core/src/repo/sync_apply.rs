@@ -28,7 +28,7 @@ use super::sync_groups::{expand, group_payload};
 use super::sync_ids::{
     canonical_of_local, local_of_canonical, org_canonical_for, reference_in, remember, rule, Rule, REFERENCES,
 };
-use super::sync_outbox::{is_local_field, SYNCED_TABLES};
+use super::sync_outbox::{is_local_field, is_unset_field, SYNCED_TABLES};
 use crate::hlc;
 use crate::sync::{merge_state, RowState, Versioned};
 use crate::{Core, Error, Result};
@@ -387,7 +387,9 @@ async fn load_pending(
             let mut payload: Value = serde_json::from_str(&text)?;
             group_payload(table, &mut payload);
             for (name, value) in payload.as_object().into_iter().flatten() {
-                if is_local_field(name, shared) {
+                if is_local_field(name, shared)
+                    || (!current.contains_key(name) && is_unset_field(name, value, Some(&known.fields)))
+                {
                     continue;
                 }
                 if current.get(name) != Some(value) {
@@ -788,6 +790,15 @@ impl Core {
                 }
                 let column = snake(name);
                 if column == "id" || !cols.contains(&column) {
+                    continue;
+                }
+                // Add-on fields are stored within their limits, whatever another client sent.
+                if table == "time_entry" && name == "addonFields" {
+                    let text = field.v.as_str().map(crate::entry_fields::from_text);
+                    match text.as_ref().and_then(crate::entry_fields::to_text) {
+                        Some(text) => values.push((column, Bind::Text(text))),
+                        None => values.push((column, Bind::Null)),
+                    }
                     continue;
                 }
                 // A web address that does not parse is dropped, not stored.

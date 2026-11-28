@@ -9,6 +9,7 @@ pub mod addon_sig;
 pub mod autopause;
 pub mod clock;
 pub mod entitlement;
+pub mod entry_fields;
 pub mod error;
 pub mod events;
 pub mod export;
@@ -47,6 +48,8 @@ pub use repo::{
     default_schedule, AddonRecord, Balance, BudgetStatus, HolidayView, ProfileSummary, VacationSummary,
     WorkScheduleInput,
 };
+#[cfg(feature = "db")]
+pub use repo::{AddonOrgConsent, DeletedEntry};
 #[cfg(feature = "db")]
 pub use repo::{ApplyReport, FieldView, Outbox, RemoteRow, SyncConflict, SYNCED_TABLES, SYNC_BATCH};
 #[cfg(feature = "db")]

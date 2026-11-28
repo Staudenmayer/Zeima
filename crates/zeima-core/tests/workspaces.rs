@@ -109,6 +109,7 @@ async fn each_workspace_sees_only_its_own_data() {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -146,6 +147,7 @@ async fn scoped_handles_share_settings_and_the_event_stream() {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -175,6 +177,7 @@ async fn removing_an_org_workspace_deletes_its_data_and_leaves_the_personal_one(
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap();

@@ -24,11 +24,18 @@ pub enum DomainEvent {
     #[serde(rename = "entry.created")]
     EntryCreated { entry: TimeEntry },
     #[serde(rename = "entry.updated")]
-    EntryUpdated { entry: TimeEntry },
+    EntryUpdated {
+        entry: TimeEntry,
+        /// The add-on that made the change: it does not get this event.
+        #[serde(skip)]
+        by_addon: Option<String>,
+    },
     #[serde(rename = "entry.deleted")]
     EntryDeleted {
         #[serde(rename = "entryId")]
         entry_id: String,
+        #[serde(rename = "workspaceId")]
+        workspace_id: String,
     },
     /// A day is over (sent once after midnight, also for missed days).
     #[serde(rename = "day.closed")]

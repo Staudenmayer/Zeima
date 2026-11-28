@@ -57,6 +57,7 @@ async fn setup() -> (Core, Arc<ManualClock>, String) {
         tag_ids: vec![],
         note: "work".into(),
         billable: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -249,6 +250,7 @@ async fn forgotten_timer_after_app_was_closed() {
         tag_ids: vec![],
         note: String::new(),
         billable: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -330,6 +332,7 @@ async fn undo_after_the_continuation_was_edited_fills_the_gap() {
             billable: None,
             tag_ids: vec![],
             cost_center_id: None,
+            addon_fields: None,
         },
     )
     .await

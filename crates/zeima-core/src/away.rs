@@ -170,6 +170,8 @@ impl Core {
                     updated_at: tx.now(),
                     billable: false,
                     cost_center_id,
+                    // Unassigned time is not the interrupted entry's issue.
+                    addon_fields: Default::default(),
                     ..entry
                         .ok_or_else(|| Error::Conflict("The interrupted entry no longer exists.".into()))?
                 };
@@ -226,6 +228,7 @@ async fn split_out(tx: &mut WriteTx<'_>, entry: TimeEntry, from: i64, to: i64) -
     }
     let copy = TimeEntry {
         id: crate::ids::new_id(),
+        addon_fields: crate::entry_fields::copied(&entry.addon_fields),
         start_at: to,
         end_at: original_end,
         created_at: tx.now(),
@@ -274,7 +277,9 @@ async fn undo(tx: &mut WriteTx<'_>, pause: &Pause, entry: TimeEntry) -> Result<(
                 && !next.locked
                 && next.project_id == entry.project_id
                 && next.tag_ids == entry.tag_ids
-                && next.note == entry.note =>
+                && next.note == entry.note
+                && crate::entry_fields::copied(&next.addon_fields)
+                    == crate::entry_fields::copied(&entry.addon_fields) =>
         {
             soft_delete(tx, "time_entry", &next.id).await?;
             update_entry_row(
@@ -290,6 +295,7 @@ async fn undo(tx: &mut WriteTx<'_>, pause: &Pause, entry: TimeEntry) -> Result<(
         _ => {
             let filler = TimeEntry {
                 id: crate::ids::new_id(),
+                addon_fields: crate::entry_fields::copied(&entry.addon_fields),
                 start_at: pause.start_at,
                 end_at: Some(to),
                 source: EntrySource::Manual,

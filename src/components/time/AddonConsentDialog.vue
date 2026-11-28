@@ -96,6 +96,26 @@ async function install() {
           </ul>
         </section>
 
+        <section v-if="(pkg.manifest.entry_fields ?? []).length" class="grid gap-2">
+          <h3 class="font-medium">{{ $t('addons.entryFieldsTitle') }}</h3>
+          <div class="flex flex-wrap gap-1.5">
+            <Badge v-for="f in (pkg.manifest.entry_fields ?? [])" :key="f.key" variant="secondary">{{ f.label }}</Badge>
+          </div>
+          <p class="text-xs text-muted-foreground">{{ $t('addons.entryFieldsHint') }}</p>
+        </section>
+
+        <p v-if="pkg.manifest.org_entries" class="text-xs text-muted-foreground">{{ $t('addons.orgEntriesHint') }}</p>
+
+        <section v-if="(pkg.manifest.settings ?? []).some((f) => f.type === 'secret')" class="grid gap-2">
+          <h3 class="font-medium">{{ $t('addons.secretsTitle') }}</h3>
+          <ul class="grid gap-1.5">
+            <li v-for="f in (pkg.manifest.settings ?? []).filter((s) => s.type === 'secret')" :key="f.key" class="flex items-start gap-2">
+              <KeyRound class="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <span>{{ f.label }}</span>
+            </li>
+          </ul>
+        </section>
+
         <section v-if="(pkg.manifest.hooks ?? []).length" class="grid gap-2">
           <h3 class="font-medium">{{ $t('addons.hooksTitle') }}</h3>
           <div class="flex flex-wrap gap-1.5">

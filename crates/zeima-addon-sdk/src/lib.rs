@@ -11,6 +11,7 @@
 //! | `quickswitch.suggest` | `quickswitch_suggest` | [`SuggestRequest`] | `Vec<`[`Suggestion`]`>` |
 //! | `timeline.events` | `timeline_events` | [`TimelineRequest`] | `Vec<`[`TimelineEvent`]`>` |
 //! | `meeting.responses` | `meeting_responses` | [`MeetingResponsesRequest`] | `Vec<`[`ExternalResponse`]`>` |
+//! | `entry_field.search` | `entry_field_search` | [`FieldSearchRequest`] | `Vec<`[`FieldOption`]`>` |
 //!
 //! Inside those functions the addon can call the host API in [`host`]
 //! (with the `guest` feature), limited to the manifest's permissions: entries,
@@ -22,6 +23,8 @@
 //!
 //! All payloads are JSON with camelCase fields. Unknown fields are ignored,
 //! so addons keep working when the app adds fields.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +53,73 @@ pub struct Entry {
     pub local_start: Option<String>,
     /// End in the user's time zone; `None` while running.
     pub local_end: Option<String>,
+    /// The values of this add-on's `entry_fields` on the entry, by field key. Other add-ons' fields are not
+    /// visible.
+    pub fields: BTreeMap<String, FieldValue>,
+    /// When the entry was created (unix ms).
+    pub created_at: i64,
+    /// The workspace the entry belongs to.
+    pub workspace_id: String,
+    /// `personal` or `organization`. Entries of an organization arrive only with the person's consent
+    /// (`[org_entries]`); one that carries none of the add-on's fields (an event after a field was removed) has
+    /// only its id, workspace and times (sent once, so that a removed link is noticed).
+    pub workspace_kind: String,
+    /// The organization's name.
+    pub workspace_name: Option<String>,
+}
+
+/// A deleted entry ([`host::deleted_entries`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeletedEntry {
+    pub id: String,
+    /// When it was deleted (unix ms).
+    pub deleted_at: i64,
+}
+
+/// Input of [`host::set_entry_field`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EntryFieldWrite {
+    pub entry_id: String,
+    /// An `entry_fields` key.
+    pub field: String,
+    /// `None` removes the field.
+    pub value: Option<FieldValue>,
+}
+
+/// A value of one of the add-on's entry fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FieldValue {
+    /// At most 64 characters, e.g. an issue key.
+    pub value: String,
+    /// What people read (at most 200 characters), e.g. the issue's summary.
+    pub label: String,
+    /// The add-on's own reference (at most 200 characters); people cannot change it.
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+}
+
+/// Input of `entry_field_search`: what the person typed into one of the add-on's entry fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FieldSearchRequest {
+    /// The `entry_fields` key.
+    pub field: String,
+    pub query: String,
+    /// The project chosen for the entry, if any.
+    pub project_id: Option<String>,
+}
+
+/// One search result. The app shows at most 20, as plain text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FieldOption {
+    pub value: String,
+    pub label: String,
+    /// Second line.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -123,6 +193,11 @@ impl Event {
     /// The entry of `entry.started/stopped/created/updated`.
     pub fn entry(&self) -> Option<Entry> {
         serde_json::from_value(self.data.get("entry")?.clone()).ok()
+    }
+
+    /// The workspace of `entry.deleted`.
+    pub fn workspace_id(&self) -> Option<String> {
+        self.data.get("workspaceId")?.as_str().map(str::to_string)
     }
 
     /// The id of `entry.deleted`.
@@ -367,6 +442,8 @@ pub struct Tick {
     pub local_date: String,
     /// The time now in the user's zone: `08:30` (24 hours).
     pub local_time: String,
+    /// Events for this add-on were lost since the last tick that said so: what they told may need looking up.
+    pub events_lost: bool,
 }
 
 /// The user's regional settings, with "automatic" already resolved.
@@ -444,6 +521,8 @@ pub struct Suggestion {
     pub project_id: Option<String>,
     pub tag_ids: Vec<String>,
     pub note: String,
+    /// Values for this add-on's entry fields, by field key.
+    pub fields: BTreeMap<String, FieldValue>,
 }
 
 /// Input of `timeline_events`: the days the timesheet shows.
@@ -494,6 +573,8 @@ pub struct NewEntry {
     pub billable: Option<bool>,
     pub tag_ids: Vec<String>,
     pub cost_center_id: Option<String>,
+    /// Values for this add-on's entry fields, by field key.
+    pub fields: BTreeMap<String, FieldValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,7 +619,12 @@ pub mod host_fns {
     pub const SECRET_GET: &str = "zeima_secret_get";
     pub const SECRET_SET: &str = "zeima_secret_set";
     pub const OAUTH_TOKEN: &str = "zeima_oauth_token";
+    pub const SETTING_SECRET: &str = "zeima_setting_secret";
+    pub const SET_ENTRY_FIELD: &str = "zeima_set_entry_field";
+    pub const NOW: &str = "zeima_now";
     pub const LIST_WORKSPACES: &str = "zeima_list_workspaces";
+    pub const DELETED_ENTRIES: &str = "zeima_deleted_entries";
+    pub const GET_ENTRIES: &str = "zeima_get_entries";
     pub const MEETING_PEOPLE: &str = "zeima_meeting_people";
     pub const RESPOND_TO_MEETING: &str = "zeima_respond_to_meeting";
 }
@@ -569,7 +655,12 @@ pub mod host {
         fn zeima_secret_get(key: Json<String>) -> Json<Option<String>>;
         fn zeima_secret_set(write: Json<SecretWrite>) -> Json<()>;
         fn zeima_oauth_token(provider: Json<String>) -> Json<Option<String>>;
+        fn zeima_setting_secret(key: Json<String>) -> Json<Option<String>>;
+        fn zeima_set_entry_field(write: Json<EntryFieldWrite>) -> Json<()>;
+        fn zeima_now(unit: Json<()>) -> Json<i64>;
         fn zeima_list_workspaces(unit: Json<()>) -> Json<Vec<String>>;
+        fn zeima_deleted_entries(ids: Json<Vec<String>>) -> Json<Vec<DeletedEntry>>;
+        fn zeima_get_entries(ids: Json<Vec<String>>) -> Json<Vec<Entry>>;
         fn zeima_meeting_people(meeting_id: Json<String>) -> Json<Vec<Person>>;
         fn zeima_respond_to_meeting(answer: Json<MeetingAnswer>) -> Json<()>;
     }
@@ -611,6 +702,21 @@ pub mod host {
     /// "not readable at the moment". No permission needed.
     pub fn list_workspaces() -> FnResult<Vec<String>> {
         Ok(unsafe { zeima_list_workspaces(Json(())) }?.0)
+    }
+
+    /// The entries with these ids that exist and can be read now (`entries:read`). Entries of an organization only
+    /// with the person's consent, their own, and only if they carry one of the add-on's fields or the add-on was
+    /// given them with one. An id in neither this nor [`deleted_entries`] cannot be told about at the moment.
+    pub fn get_entries(ids: &[String]) -> FnResult<Vec<Entry>> {
+        Ok(unsafe { zeima_get_entries(Json(ids.to_vec())) }?.0)
+    }
+
+    /// Of the entries with these ids, those the app knows to be deleted (`entries:read`). An id that is not
+    /// listed may well exist: absence here, or from `list_entries`, is never proof of a deletion. Entries of an
+    /// organization are listed only with the person's consent, their own, and only if the add-on was given them
+    /// with one of its fields.
+    pub fn deleted_entries(ids: &[String]) -> FnResult<Vec<DeletedEntry>> {
+        Ok(unsafe { zeima_deleted_entries(Json(ids.to_vec())) }?.0)
     }
 
     /// The organizer and the people asked to a meeting, with names and email
@@ -710,6 +816,30 @@ pub mod host {
             }))
         }?;
         Ok(())
+    }
+
+    /// Sets or removes one of the add-on's own fields on an entry (`entries:fields`). Fails on locked entries.
+    /// The add-on gets no event about its own change.
+    pub fn set_entry_field(entry_id: &str, field: &str, value: Option<FieldValue>) -> FnResult<()> {
+        unsafe {
+            zeima_set_entry_field(Json(EntryFieldWrite {
+                entry_id: entry_id.into(),
+                field: field.into(),
+                value,
+            }))
+        }?;
+        Ok(())
+    }
+
+    /// The time (unix ms). No permission needed.
+    pub fn now() -> FnResult<i64> {
+        Ok(unsafe { zeima_now(Json(())) }?.0)
+    }
+
+    /// What the person saved for a `secret` setting. `None` while nothing is saved, or while the address of the
+    /// setting it is `bound_to` is not the one it was saved for. No permission needed.
+    pub fn setting_secret(key: &str) -> FnResult<Option<String>> {
+        Ok(unsafe { zeima_setting_secret(Json(key.to_string())) }?.0)
     }
 
     /// A valid access token for the manifest's `[[oauth]]` provider, for an

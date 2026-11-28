@@ -113,6 +113,7 @@ mod tests {
             locked: false,
             tag_ids: vec![],
             cost_center_id: None,
+            addon_fields: Default::default(),
             created_at: 0,
             updated_at: 0,
         }

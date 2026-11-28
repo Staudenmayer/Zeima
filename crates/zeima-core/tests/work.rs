@@ -58,6 +58,7 @@ async fn work(core: &Core, day: &str, from: &str, to: &str) -> String {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap()
@@ -125,6 +126,7 @@ async fn cache_is_invalidated_by_every_kind_of_change() {
             billable: None,
             tag_ids: vec![],
             cost_center_id: None,
+            addon_fields: None,
         },
     )
     .await

@@ -168,6 +168,10 @@
       "type": "string",
       "nullable": true
     },
+    "addonFields": {
+      "type": "string",
+      "nullable": true
+    },
     "createdAt": {
       "type": "number",
       "nullable": false

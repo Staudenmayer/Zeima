@@ -106,6 +106,15 @@ async fn load_state(
     text.as_deref().map(parse_state).transpose()
 }
 
+/// An entry that never had add-on fields does not say so: it is not a change the server needs.
+pub(crate) fn is_unset_field(
+    name: &str,
+    value: &Value,
+    known: Option<&BTreeMap<String, crate::sync::Versioned>>,
+) -> bool {
+    name == "addonFields" && value.is_null() && known.is_none_or(|k| !k.contains_key(name))
+}
+
 /// The held changes of one local row, oldest first, as `(op, hlc, payload as it would be sent)`.
 async fn held_changes(
     conn: &mut sqlx::SqliteConnection,
@@ -162,6 +171,7 @@ fn changed_fields(payload: &Value, state: Option<&RowState>, shared: bool) -> BT
     object
         .iter()
         .filter(|(name, _)| !is_local_field(name, shared))
+        .filter(|(name, value)| !is_unset_field(name, value, state.map(|s| &s.fields)))
         .filter(|(name, value)| {
             state
                 .and_then(|s| s.fields.get(*name))

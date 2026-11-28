@@ -62,6 +62,7 @@ fn manual(project_id: Option<&str>, start: i64, end: i64, tag_ids: Vec<String>) 
         billable: None,
         tag_ids,
         cost_center_id: None,
+        addon_fields: None,
     }
 }
 
@@ -204,6 +205,7 @@ async fn split_running_entry_keeps_second_part_running() {
             tag_ids: vec![],
             note: "x".into(),
             billable: None,
+            addon_fields: None,
         })
         .await
         .unwrap()
@@ -287,6 +289,7 @@ async fn domain_events_are_published_after_commit() {
         tag_ids: vec![],
         note: String::new(),
         billable: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -315,7 +318,7 @@ async fn domain_events_are_published_after_commit() {
     core.delete_entry(&e.id).await.unwrap();
     let hooks: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     assert!(matches!(hooks[0], DomainEvent::EntryCreated { .. }));
-    assert!(matches!(&hooks[1], DomainEvent::EntryDeleted { entry_id } if *entry_id == e.id));
+    assert!(matches!(&hooks[1], DomainEvent::EntryDeleted { entry_id, .. } if *entry_id == e.id));
 }
 
 #[tokio::test]

@@ -69,6 +69,7 @@ async fn one_year_dashboard_is_fast() {
                 billable: None,
                 tag_ids: vec![],
                 cost_center_id: None,
+                addon_fields: None,
             })
             .await
             .unwrap();

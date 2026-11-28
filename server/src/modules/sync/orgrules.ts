@@ -354,9 +354,15 @@ async function checkRights(
   // Someone else's row: only managers editing time entries (locking, corrections).
   if (change.table !== 'time_entry') return { status: 'rejected', reason: 'forbidden' }
   const scope = scopeOf(actor, 'entry.write_locked')
-  if (scope === 'org') return null
-  if (scope === 'group' && (await sharesGroup(db, orgId, actor.user.orgs[orgId]?.groups ?? [], owner))) return null
-  return { status: 'rejected', reason: 'forbidden' }
+  const covered = scope === 'org' || (scope === 'group' && (await sharesGroup(db, orgId, actor.user.orgs[orgId]?.groups ?? [], owner)))
+  if (!covered) return { status: 'rejected', reason: 'forbidden' }
+  // Add-on fields are the owner's alone (their add-ons act on them, e.g. on a worklog reference): the rest of the
+  // correction goes through without them.
+  if (change.fields && 'addonFields' in change.fields) {
+    const { addonFields: _ownersOnly, ...rest } = change.fields
+    change.fields = rest
+  }
+  return null
 }
 
 /** A members-only project is seen by those who manage all projects, its manager and its members. */
@@ -388,8 +394,12 @@ const isAsked = (fields: Record<string, { v: unknown }>, userId: string) => {
 
 const departmentCache = new WeakMap<Map<string, PolicyRow[]>, Map<string, string[]>>()
 
-/** The entry fields a manager does not get, by what the owner's policy shows. */
-const HIDDEN_BY_TOTALS = ['note', 'projectId', 'tagIds', 'activityId', 'costCenterId']
+/**
+ * The entry fields a manager does not get, by what the owner's policy shows. Add-on fields are note-like (their
+ * label is an issue's title).
+ */
+const HIDDEN_NOTES = ['note', 'addonFields']
+const HIDDEN_BY_TOTALS = ['note', 'projectId', 'tagIds', 'activityId', 'costCenterId', 'addonFields']
 
 /**
  * What a manager sees of someone's time entry: all of it, or, if the owner's
@@ -428,7 +438,7 @@ async function limited<T extends { workspaceId: string; table: string; fields: R
   }
   const { managerVisibility } = effective(rows, departments)
   if (managerVisibility === 'full') return row
-  const hide = managerVisibility === 'hide_notes' ? ['note'] : HIDDEN_BY_TOTALS
+  const hide = managerVisibility === 'hide_notes' ? HIDDEN_NOTES : HIDDEN_BY_TOTALS
   const fields = { ...row.fields }
   for (const f of hide) if (f in fields) fields[f] = { v: f === 'tagIds' ? [] : f === 'note' ? '' : null, h: fields[f]!.h }
   return { ...row, fields }

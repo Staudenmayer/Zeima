@@ -331,6 +331,7 @@ fn parse_start_id(id: &str) -> Option<StartTimer> {
             .collect(),
         note: String::new(),
         billable: None,
+        addon_fields: None,
     })
 }
 

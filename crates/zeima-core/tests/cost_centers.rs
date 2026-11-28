@@ -72,6 +72,7 @@ fn entry(project_id: Option<&str>, start: i64, cost_center_id: Option<&str>) -> 
         billable: None,
         tag_ids: vec![],
         cost_center_id: cost_center_id.map(Into::into),
+        addon_fields: None,
     }
 }
 
@@ -134,6 +135,7 @@ async fn entry_cost_center_resolves_explicit_then_project_then_user() {
             tag_ids: vec![],
             note: String::new(),
             billable: None,
+            addon_fields: None,
         })
         .await
         .unwrap()

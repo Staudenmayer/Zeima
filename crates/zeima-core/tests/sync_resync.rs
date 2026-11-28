@@ -279,6 +279,7 @@ async fn a_complete_resync_removes_only_what_is_no_longer_delivered() {
             tz: Some("UTC".into()),
             note: "personal".into(),
             billable: Some(false),
+            addon_fields: None,
         })
         .await
         .unwrap();
@@ -732,6 +733,7 @@ async fn unsent_personal_changes_wait_too_even_through_a_replacing_join() {
             tz: Some("UTC".into()),
             note: "ada's".into(),
             billable: Some(false),
+            addon_fields: None,
         })
         .await
         .unwrap();
@@ -994,4 +996,34 @@ fn the_server_word_for_a_rate_limit_is_understood() {
             reason: Reason::RateLimited
         }
     );
+}
+
+#[tokio::test]
+async fn a_row_a_resync_hid_is_not_reported_as_a_deleted_entry() {
+    // Ben's entry stays, marked deleted, because a pause that is still delivered names it.
+    let pause = row(
+        WS,
+        "pause",
+        &id(2),
+        json!({"userId": ADA, "startAt": T0, "endAt": T0 + 1000, "kind": "idle", "resumeEntryId": id(1),
+               "createdAt": T0, "updatedAt": T0}),
+    );
+    let core = synced(vec![entry(1, BEN, None, ""), pause.clone()]).await;
+    let mut feed = Script::new(&core, vec![resync("e2"), page("e2", 20, false, vec![pause])]);
+    feed.run().await.unwrap();
+    assert_eq!(
+        ids(&core, "time_entry", "AND deleted_at IS NOT NULL").await,
+        [id(1)]
+    );
+    // Add-ons act on deleted entries (they remove worklogs): hidden is not deleted.
+    let ben = core.scoped(WS, BEN);
+    assert!(ben.deleted_entries(&[id(1)]).await.unwrap().is_empty());
+
+    // Delivered again, as really deleted this time.
+    let mut gone = entry(1, BEN, None, "");
+    gone.deleted = Some(format!("{:015}-000000-server", T0 + 1));
+    let mut feed = Script::new(&core, vec![page("e2", 30, false, vec![gone])]);
+    feed.run().await.unwrap();
+    let deleted = ben.deleted_entries(&[id(1)]).await.unwrap();
+    assert_eq!(deleted.iter().map(|d| d.id.clone()).collect::<Vec<_>>(), [id(1)]);
 }

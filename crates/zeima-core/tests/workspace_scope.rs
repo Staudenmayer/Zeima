@@ -142,6 +142,7 @@ async fn a_running_entry_of_one_organization_is_out_of_reach_from_another() {
             tag_ids: Vec::new(),
             note: "secret".into(),
             billable: None,
+            addon_fields: None,
         })
         .await
         .unwrap()
@@ -174,6 +175,7 @@ async fn a_running_entry_of_one_organization_is_out_of_reach_from_another() {
         billable: None,
         tag_ids: Vec::new(),
         cost_center_id: None,
+        addon_fields: None,
     };
     let err = b.update_entry(&entry.id, input).await.unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
@@ -334,6 +336,7 @@ async fn computed_days_are_not_shared_between_organizations() {
         billable: None,
         tag_ids: Vec::new(),
         cost_center_id: None,
+        addon_fields: None,
     })
     .await
     .unwrap();
@@ -355,6 +358,7 @@ async fn a_timer_running_in_another_workspace_is_named_in_the_error() {
         tag_ids: Vec::new(),
         note: String::new(),
         billable: None,
+        addon_fields: None,
     };
     let act = ActivityInput {
         name: "Work".into(),

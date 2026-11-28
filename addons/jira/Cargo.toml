@@ -1,0 +1,25 @@
+[package]
+name = "jira"
+description = "Zeima addon: link time entries to Jira issues"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+# Built on its own for wasm32-unknown-unknown (see ../build.sh).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zeima-addon-sdk = { path = "../../crates/zeima-addon-sdk" }
+extism-pdk = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -13,6 +13,7 @@ import { useActivitiesStore } from '@/stores/activities'
 import { useCostCentersStore } from '@/stores/costCenters'
 import { fromInputs, toDateInput, toTimeInput } from '@/lib/time'
 import ActivitySelect from './ActivitySelect.vue'
+import EntryFields from './EntryFields.vue'
 import CostCenterSelect from './CostCenterSelect.vue'
 import ProjectSelect from './ProjectSelect.vue'
 import NoteEditor from './NoteEditor.vue'
@@ -36,8 +37,8 @@ const open = defineModel<boolean>('open', { required: true })
 const activities = useActivitiesStore()
 const costCenters = useCostCentersStore()
 
-const { activityId, activityMissing, projectId, tagIds, date, endDate, start, end, note, billable, costCenterId, saving, running, reset, setCostCenter, save: saveForm } =
-  useEntryForm(() => props.entry, () => props.day, () => props.draft ?? null, () => props.merge?.map((e) => e.id) ?? null)
+const { activityId, activityMissing, projectId, tagIds, date, endDate, start, end, note, billable, costCenterId, saving, running, reset, setCostCenter, addonFields, setAddonFields, pickedField, save: saveForm } =
+  useEntryForm(() => props.entry, () => props.day, () => props.draft ?? null, () => props.merge?.map((e) => e.id) ?? null, () => props.merge ?? null)
 
 /** Combine: which of the entries' notes go into the new one; the editor below is the preview and can be edited. */
 const noteChoices = computed(() => {
@@ -140,6 +141,7 @@ async function save() {
             {{ $t('entry.billable') }}
           </label>
         </div>
+        <EntryFields :model-value="addonFields" :project-id="projectId" @update:model-value="setAddonFields" @pick="pickedField" />
         <div v-if="noteChoices.length > 1" class="grid gap-2">
           <Label>{{ $t('timesheet.bulk.noteChoose') }}</Label>
           <div class="grid max-h-32 gap-1 overflow-y-auto rounded-md border p-2">

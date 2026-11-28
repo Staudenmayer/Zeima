@@ -258,6 +258,7 @@ async fn the_team_summary_adds_up_each_persons_projects() {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        addon_fields: None,
     };
     ada.create_entry(entry(Some(&project.id), T0, 3)).await.unwrap();
     ada.create_entry(entry(None, T0 + 4 * HOUR, 1)).await.unwrap();
@@ -360,6 +361,7 @@ async fn policies_apply_to_entries_in_a_shared_workspace_only() {
         billable: None,
         tag_ids: tags,
         cost_center_id: None,
+        addon_fields: None,
     };
     // Nothing is required until a policy says so.
     ada.create_entry(entry(None, vec![])).await.unwrap();
@@ -481,6 +483,7 @@ async fn the_team_summary_also_sums_tags_and_cost_centers_and_lists_a_persons_en
         billable: None,
         tag_ids: tags,
         cost_center_id: None,
+        addon_fields: None,
     };
     ada.create_entry(entry(2, vec![tag.id.clone()], "coding"))
         .await

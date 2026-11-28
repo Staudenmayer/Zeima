@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::entry_fields::EntryFields;
 use crate::{Error, Result};
 
 /// Declares a string-backed enum with stable storage values.
@@ -289,6 +290,9 @@ pub struct TimeEntry {
     pub tag_ids: Vec<String>,
     /// Resolved when the entry is written (see `Core::resolve_cost_center`).
     pub cost_center_id: Option<String>,
+    /// Values of add-ons' entry fields, by `<addon id>/<field key>`.
+    #[serde(default)]
+    pub addon_fields: EntryFields,
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
     pub created_at: i64,
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
@@ -321,6 +325,9 @@ pub struct EntryInput {
     /// `None` = resolve from the project, then the user's default.
     #[serde(default)]
     pub cost_center_id: Option<String>,
+    /// `None` = keep the entry's fields (none on a new entry).
+    #[serde(default)]
+    pub addon_fields: Option<EntryFields>,
 }
 
 /// Changes applied to several entries at once (timesheet bulk actions).
@@ -385,6 +392,8 @@ pub struct StartTimer {
     pub tag_ids: Vec<String>,
     pub note: String,
     pub billable: Option<bool>,
+    #[serde(default)]
+    pub addon_fields: Option<EntryFields>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -703,6 +712,7 @@ impl EntryInput {
         self.activity_id = trimmed_opt(&self.activity_id);
         self.tag_ids.sort();
         self.tag_ids.dedup();
+        self.addon_fields = self.addon_fields.map(crate::entry_fields::check).transpose()?;
         Ok(self)
     }
 }
@@ -774,6 +784,7 @@ mod tests {
             billable: None,
             tag_ids: vec![],
             cost_center_id: None,
+            addon_fields: None,
         };
         assert!(e.clone().normalized().is_err());
         let bad_tz = EntryInput {

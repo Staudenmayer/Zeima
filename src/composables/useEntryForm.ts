@@ -2,6 +2,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
 import { commands, type EntryInput, type TimeEntry } from '@/bindings'
+import { combinedFields, noteAfterPick, sameFields, type EntryFields } from '@/lib/entryFields'
 import { call, errorMessage } from '@/lib/ipc'
 import { HOUR, addDays, daysBetween, fromInputs, parseDate, rangeFromDates, toDateInput, toTimeInput } from '@/lib/time'
 import { useProjectsStore } from '@/stores/projects'
@@ -34,6 +35,8 @@ export function useEntryForm(
   draft: () => EntryDraft | null = () => null,
   /** Ids of the entries this one replaces (combine); `null` creates or edits. */
   mergeIds: () => string[] | null = () => null,
+  /** The entries being combined, for the add-on fields the combined one starts with. */
+  merged: () => TimeEntry[] | null = () => null,
 ) {
   const { t } = useI18n()
   const projects = useProjectsStore()
@@ -56,6 +59,10 @@ export function useEntryForm(
   /** Picked by the user; otherwise it is resolved again on save. */
   const costCenterTouched = ref(false)
   const saving = ref(false)
+  /** Values of add-ons' entry fields. */
+  const addonFields = ref<EntryFields>({})
+  /** Changed here; otherwise they are not sent, so the entry keeps its own. */
+  const addonFieldsTouched = ref(false)
 
   const running = computed(() => {
     const e = entry()
@@ -89,6 +96,7 @@ export function useEntryForm(
       note.value = e.note
       billable.value = e.billable
       costCenterId.value = e.costCenterId
+      addonFields.value = { ...e.addonFields }
     } else {
       // New entry: the hour before now, or 09:00–10:00 on another day.
       const now = Date.now()
@@ -105,6 +113,7 @@ export function useEntryForm(
       note.value = ''
       billable.value = false
       costCenterId.value = null
+      addonFields.value = combinedFields(merged() ?? [])
       const preset = draft()
       if (preset) {
         activityId.value = preset.activityId
@@ -121,6 +130,7 @@ export function useEntryForm(
         costCenterId.value = preset.costCenterId ?? null
       }
     }
+    addonFieldsTouched.value = false
     // A cost center that came with the draft is a choice, not the automatic one.
     costCenterTouched.value = draft()?.costCenterId != null
   }
@@ -181,6 +191,16 @@ export function useEntryForm(
     costCenterTouched.value = true
   }
 
+  function setAddonFields(fields: EntryFields) {
+    addonFields.value = fields
+    addonFieldsTouched.value = true
+  }
+
+  /** A search result was picked: its label is the note, if there is none. */
+  function pickedField(option: { label: string }) {
+    note.value = noteAfterPick(note.value, option.label)
+  }
+
   type Built = { input: EntryInput } | { error: 'activity' | 'time' }
 
   /** The form as entry input, or what is wrong with it. */
@@ -214,6 +234,7 @@ export function useEntryForm(
           : e && e.projectId === projectId.value
             ? e.costCenterId
             : null,
+        addonFields: addonFieldsTouched.value ? addonFields.value : null,
       },
     }
   }
@@ -239,6 +260,7 @@ export function useEntryForm(
       i.note.trim() !== e.note ||
       i.billable !== e.billable ||
       !sameTags ||
+      (addonFieldsTouched.value && !sameFields(i.addonFields, e.addonFields)) ||
       (costCenterTouched.value && i.costCenterId !== e.costCenterId)
     )
   }
@@ -290,6 +312,9 @@ export function useEntryForm(
     reset,
     setTimes,
     setCostCenter,
+    addonFields,
+    setAddonFields,
+    pickedField,
     save,
   }
 }

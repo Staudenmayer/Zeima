@@ -257,6 +257,7 @@ mod tests {
             locked: false,
             tag_ids: tags.iter().map(|t| t.to_string()).collect(),
             cost_center_id: project.map(|p| format!("cc-{p}")),
+            addon_fields: Default::default(),
             created_at: 0,
             updated_at: 0,
         }

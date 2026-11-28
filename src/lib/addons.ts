@@ -6,6 +6,7 @@ import type { Hook, Permission } from '@/bindings'
 export const PERMISSION_KEYS: Record<Permission, string> = {
   'entries:read': 'entriesRead',
   'entries:write': 'entriesWrite',
+  'entries:fields': 'entriesFields',
   'projects:read': 'projectsRead',
   'activities:read': 'activitiesRead',
   'tags:read': 'tagsRead',
@@ -34,4 +35,5 @@ export const HOOK_KEYS: Record<Hook, string> = {
   'schedule.tick': 'scheduleTick',
   'timeline.events': 'timelineEvents',
   'meeting.responses': 'meetingResponses',
+  'entry_field.search': 'entryFieldSearch',
 }

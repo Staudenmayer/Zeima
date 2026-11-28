@@ -182,6 +182,17 @@ export const commands = {
 	addonOauthConfigure: (id: string, providerId: string, clientId: string, tenant: string | null) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_oauth_configure", { id, providerId, clientId, tenant })),
 	/**  Removes what was entered for an account, after the person confirms it. Signs the account out. */
 	addonOauthReset: (id: string, providerId: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_oauth_reset", { id, providerId })),
+	/**  Saves a secret setting for the address in effect, after the person confirms it. The value is not returned. */
+	addonSecretSet: (id: string, key: string, value: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_secret_set", { id, key, value })),
+	/**  Forgets a secret setting. */
+	addonSecretClear: (id: string, key: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_secret_clear", { id, key })),
+	addonEntryFields: () => typedError<AddonEntryField[], CmdError>(__TAURI_INVOKE("addon_entry_fields")),
+	/**  Searches one add-on's entry field (at most 20 results). */
+	addonFieldSearch: (addonId: string, field: string, query: string, projectId: string | null) => typedError<AddonFieldOption[], CmdError>(__TAURI_INVOKE("addon_field_search", { addonId, field, query, projectId })),
+	addonOrgAccess: (id: string) => typedError<AddonOrgAccess[], CmdError>(__TAURI_INVOKE("addon_org_access", { id })),
+	/**  Allows an add-on to receive one organization's entries, after the person confirms it in a native window. */
+	addonOrgAllow: (id: string, workspaceId: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_org_allow", { id, workspaceId })),
+	addonOrgRevoke: (id: string, workspaceId: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_org_revoke", { id, workspaceId })),
 	/**
 	 *  Items of all addons overlapping `[from, to)` (unix ms; `f64` because
 	 *  IPC numbers are JS numbers).
@@ -390,12 +401,27 @@ export type ActivityInput = {
 	archived?: boolean,
 };
 
+/**  A field an enabled add-on adds to time entries. */
+export type AddonEntryField = {
+	addonId: string,
+	addonName: string,
+	key: string,
+	label: string,
+	placeholder: string | null,
+};
+
 export type AddonExportFormat = {
 	addonId: string,
 	addonName: string,
 	formatId: string,
 	name: string,
 	extension: string,
+};
+
+export type AddonFieldOption = {
+	value: string,
+	label: string,
+	detail: string | null,
 };
 
 export type AddonInfo = {
@@ -412,6 +438,8 @@ export type AddonInfo = {
 	signature: SignatureCheck,
 	/**  Why an organization the person belongs to does not let it run (and it is not running). */
 	blocked: string | null,
+	/**  The `secret` settings; the values are never sent here. */
+	secrets: AddonSecretStatus[],
 };
 
 export type AddonManifest = {
@@ -447,12 +475,24 @@ export type AddonManifest = {
 	 *  once a minute).
 	 */
 	sync_on_focus?: boolean,
+	/**
+	 *  Also run `schedule.tick` soon after an entry event was delivered (a few seconds later, not more often than
+	 *  every few seconds) and after events were lost.
+	 */
+	tick_after_events?: boolean,
 	/**  Formats offered in the report export menu (`report.export`). */
 	export_formats?: ExportFormatDef[],
 	/**  Settings form, in display order. */
 	settings?: SettingField[],
 	/**  Accounts the user can connect (needs `network`). */
 	oauth?: OAuthProvider[],
+	/**  Fields on time entries, searched through `entry_field.search` (at most 2). */
+	entry_fields?: EntryFieldDef[],
+	/**
+	 *  The add-on can ask for time entries of organizations: those carrying one of its fields, per organization,
+	 *  after the person agrees.
+	 */
+	org_entries?: OrgEntries | null,
 };
 
 /**  A participant's answer another system knows (`meeting.responses`). */
@@ -480,6 +520,16 @@ export type AddonOAuthSetup = {
 	configured: boolean,
 };
 
+/**  One organization and whether the add-on may receive its entries. */
+export type AddonOrgAccess = {
+	workspaceId: string,
+	name: string,
+	/**  The host the consent is for; `None` while there is none for the address in effect. */
+	allowedFor: string | null,
+	/**  Why the organization does not let the add-on in. */
+	blocked: string | null,
+};
+
 /**  A package the user picked, before installing. */
 export type AddonPackage = {
 	path: string,
@@ -505,6 +555,13 @@ export type AddonRecord = {
 	updatedAt: number,
 };
 
+/**  Whether a secret setting has a value for the address in effect. */
+export type AddonSecretStatus = {
+	key: string,
+	/**  The host it is saved for; `None` while nothing usable is saved. */
+	savedFor: string | null,
+};
+
 export type AddonSuggestion = {
 	addonId: string,
 	label: string,
@@ -513,6 +570,8 @@ export type AddonSuggestion = {
 	projectId: string | null,
 	tagIds: string[],
 	note: string,
+	/**  Values for the add-on's entry fields, ready for the started entry. */
+	addonFields: { [key in string]: EntryFieldValue },
 };
 
 /**  An addon item in the timesheet calendar (`timeline.events`). */
@@ -812,6 +871,24 @@ export type DurationFormat =
 /**  `7.70 h` */
 "decimal";
 
+/**  A field the add-on adds to time entries; its values come from the `entry_field.search` hook. */
+export type EntryFieldDef = {
+	/**  Letters, digits and `_`; unique within the add-on. */
+	key: string,
+	label: string,
+	placeholder?: string | null,
+};
+
+/**  One field's value on an entry. */
+export type EntryFieldValue = {
+	/**  What identifies it, e.g. an issue key. */
+	value: string,
+	/**  What people read, e.g. the issue's summary. */
+	label?: string,
+	/**  The add-on's own reference; the web view cannot set it. */
+	ref?: string | null,
+};
+
 export type EntryInput = {
 	/**  Required for manual entries and edits. */
 	activityId?: string | null,
@@ -825,6 +902,8 @@ export type EntryInput = {
 	tagIds: string[],
 	/**  `None` = resolve from the project, then the user's default. */
 	costCenterId?: string | null,
+	/**  `None` = keep the entry's fields (none on a new entry). */
+	addonFields?: { [key in string]: EntryFieldValue } | null,
 };
 
 /**
@@ -889,7 +968,9 @@ export type Hook = "entry.started" | "entry.stopped" | "entry.created" | "entry.
 /**  Items shown in the timesheet calendar, e.g. calendar events. */
 "timeline.events" | 
 /**  Answers participants gave elsewhere, shown beside a meeting. */
-"meeting.responses";
+"meeting.responses" | 
+/**  Search behind the add-on's `entry_fields` in the entry dialog. */
+"entry_field.search";
 
 export type IdTotal = {
 	id: string,
@@ -1099,6 +1180,14 @@ export type Office = {
 	capacity: number | null,
 };
 
+/**  `[org_entries]`: what an organization consent is bound to. */
+export type OrgEntries = {
+	/**  The `host_settings` key of the server the entries are sent to; changing its address revokes consents. */
+	bound_to: string,
+	/**  A boolean setting; while it is `true` the entries carry their notes, otherwise they never do. */
+	note_setting?: string | null,
+};
+
 export type OrgPolicy = {
 	id: string,
 	/**  `None`: the whole organization; otherwise a department like `dev/backend`. */
@@ -1151,7 +1240,9 @@ export type Permission =
 /**  Read time entries. */
 "entries:read" | 
 /**  Create time entries. */
-"entries:write" | "projects:read" | 
+"entries:write" | 
+/**  Set the add-on's own `entry_fields` on existing time entries. */
+"entries:fields" | "projects:read" | 
 /**  Read the activities (what kind of work an entry is). */
 "activities:read" | "tags:read" | "cost-centers:read" | 
 /**  Read the person's meetings and what they answered (organization workspaces). */
@@ -1440,6 +1531,8 @@ export type SettingField = {
 	default?: string | null,
 	required?: boolean,
 	options?: SettingOption[],
+	/**  For `secret` fields (required there): the `host_settings` key whose address the secret is saved for. */
+	bound_to?: string | null,
 };
 
 export type SettingOption = {
@@ -1451,7 +1544,12 @@ export type SettingType = "text" | "number" | "boolean" |
 /**  One of `options`. */
 "select" | 
 /**  Text shown masked in the form. */
-"password";
+"password" | 
+/**
+ *  Kept in the OS keychain and bound to the address in `bound_to`; entered through its own form control,
+ *  never part of the settings or the add-on's config (`host::setting_secret`).
+ */
+"secret";
 
 export type SignatureCheck = {
 	status: SignatureStatus,
@@ -1494,6 +1592,7 @@ export type StartTimer = {
 	tagIds: string[],
 	note: string,
 	billable: boolean | null,
+	addonFields?: { [key in string]: EntryFieldValue } | null,
 };
 
 export type Subscription = {
@@ -1608,6 +1707,8 @@ export type TimeEntry = {
 	tagIds: string[],
 	/**  Resolved when the entry is written (see `Core::resolve_cost_center`). */
 	costCenterId: string | null,
+	/**  Values of add-ons' entry fields, by `<addon id>/<field key>`. */
+	addonFields?: { [key in string]: EntryFieldValue },
 	createdAt: number,
 	updatedAt: number,
 };

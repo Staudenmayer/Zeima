@@ -4,7 +4,8 @@
 
 use extism_pdk::{plugin_fn, FnResult, Json};
 use zeima_addon_sdk::{
-    host, DateRange, MeetingAnswer, Range, SuggestRequest, Suggestion, Tick, TimelineEvent, TimelineRequest,
+    host, DateRange, FieldOption, FieldSearchRequest, FieldValue, MeetingAnswer, NewEntry, Range,
+    SuggestRequest, Suggestion, Tick, TimelineEvent, TimelineRequest,
 };
 
 const HOUR: i64 = 3_600_000;
@@ -44,6 +45,60 @@ pub fn timeline_events(Json(req): Json<TimelineRequest>) -> FnResult<Json<Vec<Ti
             ..Default::default()
         },
     ]))
+}
+
+/// Entry field search, by query: `secret` reports the saved secret, `seen` the fields on entries, `create` and
+/// `foreign` create an entry with a declared or undeclared field, `many` returns more than the app shows, `slow`
+/// never answers in time.
+#[plugin_fn]
+pub fn entry_field_search(Json(req): Json<FieldSearchRequest>) -> FnResult<Json<Vec<FieldOption>>> {
+    let option = |value: String| FieldOption {
+        label: value.clone(),
+        value,
+        detail: None,
+    };
+    let all = Range {
+        from: 0,
+        to: 4_000_000_000_000,
+    };
+    Ok(Json(match req.query.as_str() {
+        "secret" => vec![option(host::setting_secret("token")?.unwrap_or_else(|| "none".into()))],
+        "seen" => host::list_entries(all)?
+            .into_iter()
+            .flat_map(|e| e.fields)
+            .map(|(key, v)| option(format!("{key}={}:{}", v.value, v.reference.unwrap_or_default())))
+            .collect(),
+        "create" | "foreign" => {
+            let key = if req.query == "create" { "ticket" } else { "other" };
+            let created = host::create_entry(NewEntry {
+                start_at: 0,
+                end_at: 3_600_000,
+                fields: [(
+                    key.to_string(),
+                    FieldValue {
+                        value: "T-1".into(),
+                        label: "Made by the add-on".into(),
+                        reference: Some("id-1".into()),
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            })?;
+            created.fields.into_keys().map(option).collect()
+        }
+        "many" => std::iter::once(option("x".repeat(65)))
+            .chain(std::iter::once(FieldOption {
+                value: "A\u{202E}-0".into(),
+                label: "two\nlines".into(),
+                detail: Some("d".repeat(500)),
+            }))
+            .chain((1..40).map(|i| option(format!("A-{i}"))))
+            .collect(),
+        "slow" => loop {
+            host::kv_get("spin")?;
+        },
+        _ => Vec::new(),
+    }))
 }
 
 /// `meetings`: one line per meeting with the people asked; `absences`: one per absence

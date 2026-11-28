@@ -223,6 +223,7 @@ async fn restart_after_night(
             tag_ids: entry.tag_ids.clone(),
             note: entry.note.clone(),
             billable: Some(entry.billable),
+            addon_fields: Some(entry.addon_fields.clone()),
         })
         .await;
     if started.is_ok() {

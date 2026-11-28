@@ -13,6 +13,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::entry_fields;
+
 /// (table, group field name, member fields).
 pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("jurisdiction_selection", "selection", &["profileId", "region"]),
@@ -35,6 +37,14 @@ pub fn group_payload(table: &str, payload: &mut Value) {
     let Some(object) = payload.as_object_mut() else {
         return;
     };
+    // An entry's add-on fields travel as one string (empty: null).
+    if table == "time_entry" {
+        if let Some(value @ Value::Object(_)) = object.get_mut("addonFields") {
+            let fields = serde_json::from_value(value.take()).unwrap_or_default();
+            *value = crate::entry_fields::to_text(&entry_fields::sanitize(fields))
+                .map_or(Value::Null, Value::String);
+        }
+    }
     for (name, members) in groups_of(table) {
         if !members.iter().any(|m| object.contains_key(*m)) {
             continue;

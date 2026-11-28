@@ -14,6 +14,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import EntryFieldChips from '@/components/time/EntryFieldChips.vue'
 import DateInput from '@/components/time/DateInput.vue'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -482,7 +483,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
           <td v-if="costCenters.all.length" class="whitespace-nowrap px-3 py-1.5 font-mono text-xs text-muted-foreground">
             {{ e.costCenterId ? costCenters.byId.get(e.costCenterId)?.code : '' }}
           </td>
-          <td class="max-w-0 w-full truncate px-3 py-1.5 text-muted-foreground" :title="e.note">{{ e.note }}</td>
+          <td class="max-w-0 w-full truncate px-3 py-1.5 text-muted-foreground" :title="e.note"><EntryFieldChips :fields="e.addonFields" class="mr-2" />{{ e.note }}</td>
           <td class="whitespace-nowrap px-3 py-1.5 text-right tabular-nums">
             <span v-if="e.billable" class="mr-1 text-xs text-muted-foreground" :title="$t('entry.billable')">€</span>
             {{ settings.formatDuration(entryDuration(e)) }}

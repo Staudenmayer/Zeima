@@ -223,6 +223,7 @@ jobs:
           bash addons/build.sh day-digest
           bash addons/build.sh ics-calendar
           bash addons/build.sh microsoft-calendar
+          bash addons/build.sh jira
           bash addons/build.sh host-test
       # The zeima (src-tauri) lib test exe has no application manifest on
       # Windows and dies with STATUS_ENTRYPOINT_NOT_FOUND (Common Controls v6

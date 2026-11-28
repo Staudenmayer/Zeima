@@ -294,6 +294,13 @@ pub async fn tag_delete(app: AppHandle, state: State<'_, AppState>, id: String) 
 // Entries
 // --------------------------------------------------------------------------
 
+/// Entry input as the web view may give it: references of add-on fields are the add-ons' alone (an update keeps
+/// them for values that stay).
+fn from_web_view(mut input: EntryInput) -> EntryInput {
+    zeima_core::entry_fields::without_references(&mut input.addon_fields);
+    input
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn entry_list(state: State<'_, AppState>, range: Range) -> CmdResult<Vec<TimeEntry>> {
@@ -307,7 +314,7 @@ pub async fn entry_create(
     state: State<'_, AppState>,
     input: EntryInput,
 ) -> CmdResult<TimeEntry> {
-    let entry = state.data().create_entry(input).await?;
+    let entry = state.data().create_entry(from_web_view(input)).await?;
     changed(&app, &[DataKind::Entry]).await;
     Ok(entry)
 }
@@ -320,7 +327,7 @@ pub async fn entry_update(
     id: String,
     input: EntryInput,
 ) -> CmdResult<TimeEntry> {
-    let entry = state.data().update_entry(&id, input).await?;
+    let entry = state.data().update_entry(&id, from_web_view(input)).await?;
     changed(&app, &[DataKind::Entry]).await;
     Ok(entry)
 }
@@ -369,7 +376,7 @@ pub async fn entry_merge(
     ids: Vec<String>,
     input: EntryInput,
 ) -> CmdResult<TimeEntry> {
-    let entry = state.data().merge_entries(&ids, input).await?;
+    let entry = state.data().merge_entries(&ids, from_web_view(input)).await?;
     changed(&app, &[DataKind::Entry]).await;
     Ok(entry)
 }
@@ -419,6 +426,8 @@ pub async fn timer_start(
     state: State<'_, AppState>,
     start: StartTimer,
 ) -> CmdResult<TimerState> {
+    let mut start = start;
+    zeima_core::entry_fields::without_references(&mut start.addon_fields);
     // One timer at a time, across workspaces.
     crate::workspaces::stop_other_timers(&state).await?;
     let timer = state.data().start_timer(start).await?;
