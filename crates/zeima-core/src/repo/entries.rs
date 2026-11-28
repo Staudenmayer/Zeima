@@ -204,12 +204,14 @@ impl Core {
     }
 
     /// Of `ids`, the person's entries of this workspace that were deleted: those with a tombstone. An id that is
-    /// merely not here (another workspace, not synced, removed with its workspace) is never listed.
+    /// merely not here (another workspace, not synced, removed with its workspace, or only marked deleted because
+    /// the account could no longer see it: `sync_pruned`) is never listed.
     pub async fn deleted_entries(&self, ids: &[String]) -> Result<Vec<DeletedEntry>> {
         let rows = sqlx::query(
             "SELECT id, deleted_at, addon_fields FROM time_entry
              WHERE workspace_id = ? AND user_id = ? AND deleted_at IS NOT NULL
                AND id IN (SELECT value FROM json_each(?))
+               AND id NOT IN (SELECT row_id FROM sync_pruned WHERE table_name = 'time_entry')
              ORDER BY id",
         )
         .bind(&self.ctx().workspace_id)
