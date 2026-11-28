@@ -9,7 +9,6 @@ import { PUSH_ORDER_LOCK } from '../src/db/locks.ts'
 import { testApp, token } from './helpers.ts'
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? 'postgres://zeima:zeima@localhost:5432/postgres'
-const NAME = `zeima_sync_${process.pid}_${Date.now()}`
 const admin = postgres(ADMIN_URL, { max: 1, connect_timeout: 2, onnotice: () => {} })
 const reachable = await admin`select 1`.then(() => true, () => false)
 
@@ -19,7 +18,12 @@ const WS = id(100), DEVICE = id(900)
 const P1 = id(201), P2 = id(202)
 const hlc = (wall: number, counter = 0, node = 'a') => `${String(wall).padStart(15, '0')}-${String(counter).padStart(6, '0')}-${node}`
 
-describe.skipIf(!reachable)('sync API', () => {
+afterAll(async () => {
+  await admin.end()
+})
+
+describe.skipIf(!reachable).each([true, false])('sync API (SYNC_PARALLEL_PUSH=%s)', (syncParallelPush) => {
+  const NAME = `zeima_sync_${process.pid}_${Date.now()}_${syncParallelPush}`
   let app: App
   let close: () => Promise<unknown>
 
@@ -30,14 +34,13 @@ describe.skipIf(!reachable)('sync API', () => {
     const conn = connect(url.toString(), { onnotice: () => {} })
     close = () => conn.client.end()
     await migrateDb(conn.db)
-    app = await testApp({ db: conn.db })
+    app = await testApp({ db: conn.db }, { syncParallelPush })
   })
 
   afterAll(async () => {
     await app?.close()
     await close?.()
     await admin.unsafe(`drop database if exists ${NAME} with (force)`).catch(() => {})
-    await admin.end()
   })
 
   const as = async (sub: string) => ({ authorization: `Bearer ${await token({ sub })}` })

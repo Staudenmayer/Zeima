@@ -43,6 +43,7 @@ pub use error::{Error, Result};
 
 #[cfg(feature = "db")]
 pub use repo::ACCOUNT_GROUPS_KEY;
+#[cfg(feature = "db")]
 pub use repo::{
     default_schedule, AddonRecord, Balance, BudgetStatus, HolidayView, ProfileSummary, VacationSummary,
     WorkScheduleInput,
@@ -51,6 +52,8 @@ pub use repo::{
 pub use repo::{AddonOrgConsent, DeletedEntry};
 #[cfg(feature = "db")]
 pub use repo::{ApplyReport, FieldView, Outbox, RemoteRow, SyncConflict, SYNCED_TABLES, SYNC_BATCH};
+#[cfg(feature = "db")]
+pub use repo::{Feed, FeedWorkspaces, PullPage, SyncAccount, SYNC_WORKSPACE_KEY};
 #[cfg(feature = "db")]
 pub use repo::{IdTotal, TeamMember};
 #[cfg(feature = "db")]

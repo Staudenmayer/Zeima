@@ -43,7 +43,9 @@ touches:
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | Lets the API manage organizations. Without it organization routes answer 503. |
 | `KEYCLOAK_WEBHOOK_SECRET` | Lets Keycloak tell the API about changes at once; otherwise the nightly check does it. |
 | `RECONCILE_INTERVAL_HOURS` | How often the API checks its copy of members against Keycloak (24). With several replicas one queue is shared, see `server/README.md`. |
-| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REPLICA_DIVISOR` | Requests per minute and address the API lets through (300), and the number of API replicas (1). The per-minute limits are counted in each replica's memory, so N replicas allow N times as much; set the divisor to N and each takes 1/N. The daily push budget and the single sign-on changes budget are kept in the database and hold across all replicas whatever the divisor is. |
+| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REPLICA_DIVISOR` | Requests per minute and address the API lets through (300), and the number of API replicas the per-minute limits are divided by. The limits are counted in each replica's memory and each takes 1/N. Leave the divisor **unset**: every replica writes a heartbeat to the database every 10 s and N is the number seen in the last 30 s. A set value is used as it is (the count is ignored). While counting fails the last count stays; until a first count has succeeded, 1 applies. The daily push budget and the single sign-on changes budget are kept in the database and hold across all replicas whatever the divisor is. |
+| `SYNC_PARALLEL_PUSH` | Pushes into different workspaces run side by side (default `true`). `false`: one push at a time for the whole installation. Neither value allows old replicas beside new ones: see [Upgrading to parallel pushes](#upgrading-to-parallel-pushes). |
+| `DB_PREPARE` | `false` when `DATABASE_URL` goes through a pooler in transaction mode (default `true`). See [An external database](#an-external-database). |
 | `RUN_MIGRATIONS_ON_START` | Whether the API migrates the database when it starts (default `true`; compose and Helm set `false` and migrate in a one-shot step, see "Running more than one API replica"). |
 | `OWNER_LOCK_TIMEOUT_MS`, `MAX_EVENT_LOOP_DELAY_MS` | How long a request waits for an organization's lock before 503 `busy` (5000 ms; a waiting request holds an owner-pool connection), and the event-loop delay past which the API answers 503 `overloaded` (1000 ms). |
 | `SHUTDOWN_DRAIN_MS`, `DB_OWNER_POOL_MAX`, `DB_TENANT_POOL_MAX`, `BUS_DATABASE_URL` | Drain time at shutdown (10 000 ms), the sizes of the two database pools (10 and 10), and the direct connection of the replica bus when `DATABASE_URL` is behind a pooler. Same section. |
@@ -116,6 +118,7 @@ drain). They share everything through PostgreSQL, so no copy is special:
 | Presence | Three UNLOGGED tables; a crashed copy's people vanish within 45 s. |
 | The reconcile queue and its lease | Any copy works on the member checks; one copy (the lease holder) queues the nightly tick. |
 | The daily quotas | The 24 h push budget and the single sign-on changes budget are counted in the database. |
+| The replica count | A heartbeat row per copy (`replica_heartbeat`), which divides the per-minute limits. |
 
 What is **per copy**: the per-minute anti-flood limits (in memory) and the connection pools. What stays **single**: **Keycloak**
 runs as one node (compose and the chart do not cluster it). While it restarts nobody can sign in anew, but devices that are
@@ -123,8 +126,7 @@ already signed in should keep syncing while their access token is valid (not tes
 
 **Settings that must be right with more than one copy**
 
-- `RATE_LIMIT_REPLICA_DIVISOR` = the number of copies (compose: set it yourself, Helm: it follows `api.replicas`). Without it
-  every copy allows the full per-minute limit.
+- `RATE_LIMIT_REPLICA_DIVISOR` stays unset: the copies count each other (compose and Helm leave it unset).
 - `BUS_DATABASE_URL` (only when `DATABASE_URL` goes through a pooler such as PgBouncer): a **direct session connection** to
   PostgreSQL. `LISTEN` does not work in a transaction-mode pooler, and the copies would stop hearing each other.
 - `SHUTDOWN_DRAIN_MS` (10 000) together with the container's stop grace period: see below.
@@ -132,13 +134,30 @@ already signed in should keep syncing while their access token is valid (not tes
   app reconnects to another one. The proxy or ingress in front must allow long-lived connections (hours).
 
 **Database connections.** One copy holds: `DB_OWNER_POOL_MAX` + `DB_TENANT_POOL_MAX` + 1 (listen) + 1 (notify). Keycloak adds its
-own pool (`KC_DB_POOL_MAX_SIZE`; the chart sets 20). The sum must stay below PostgreSQL's `max_connections` minus about 10 %:
+own pool (`KC_DB_POOL_MAX_SIZE`; compose and the chart set 20). Count the extra copy a rolling update starts (`surge`, 1 with
+Helm, 0 with compose). The sum must stay below PostgreSQL's `max_connections` minus about 10 %:
 
-    replicas x (DB_OWNER_POOL_MAX + DB_TENANT_POOL_MAX + 2) + KC_DB_POOL_MAX_SIZE  <=  0.9 x max_connections
+    (replicas + surge) x (DB_OWNER_POOL_MAX + DB_TENANT_POOL_MAX + 2) + KC_DB_POOL_MAX_SIZE  <=  0.9 x max_connections
 
-With the defaults (10 and 10) one copy needs 22. With two or more copies the Helm chart uses 8 and 10 (a request that changes
-members or roles holds an owner-pool connection while it waits up to 5 s for the organization lock, `OWNER_LOCK_TIMEOUT_MS`): 2 x 20 +
-20 = 60 of PostgreSQL's default 100.
+The bundled PostgreSQL allows 100 (`POSTGRES_MAX_CONNECTIONS`, Helm `postgres.maxConnections`). The one-shot migration step
+uses up to 2 more while it runs. With compose's pools (10 and 10) 3 copies fit (3 x 22 + 20 = 86, plus the migration 88
+<= 90). The Helm chart uses 8 and 10 (a request that changes members or roles holds an owner-pool connection while it
+waits up to 5 s for the organization lock, `OWNER_LOCK_TIMEOUT_MS`): its 2 replicas plus the surge copy fit
+(3 x 20 + 20 + 2 = 82); a third replica does not.
+
+**More copies** need more connections. Raise the limit to 200 (7 copies with compose, `7 x 22 + 20 = 174 <= 180`; 7
+replicas with the chart, `8 x 20 + 20 = 180`) **and give PostgreSQL 2 GB of memory or more**: in compose raise `mem_limit`
+of the `postgres` service in an override file. The compose file sets the bundled PostgreSQL up for its 1 GB limit:
+`shared_buffers=256MB`, `work_mem=4MB`, `maintenance_work_mem=64MB`, `effective_cache_size=512MB` and `shm_size: 256m`
+(the Helm chart's PostgreSQL has the same). The API ends a request's transaction that sits idle for 60 s (and one that
+holds the organization lock while Keycloak is asked after 15 minutes); it sets this on its own transactions, not on the
+server, so Keycloak is not affected. With your own PostgreSQL, do not set `idle_in_transaction_session_timeout` for
+Keycloak's database or user: Keycloak holds its migration lock in an idle transaction.
+
+**Pushes.** Pushes into the same workspace run one after the other; pushes into different workspaces run side by side and queue
+only for the moment in which their changes are numbered, right before the commit. A push that waits more than 5 s for its
+workspace, or 3 s for the numbering, answers 503 `busy` with `Retry-After`. The order of the numbers relies on **one writable
+PostgreSQL primary**; a multi-primary database is not supported.
 
 **Migrations.** The schema is brought up to date once, by a one-shot step, not by every copy: the compose service `migrate`
 (the API depends on it finishing successfully) and, on Kubernetes, a Helm hook Job. The copies then run with
@@ -147,12 +166,12 @@ behaves as before; a database lock keeps several migrating starters apart. The m
 restricted `zeima_app` login (`APP_DATABASE_PASSWORD`), and fails (non-zero exit) if either does not work; the API then does
 not start, and the old copies keep running. **Expand, then contract:** during a rollout the old copies run against the new
 schema, so a migration must work with the previous release: add columns as nullable or with a default, add tables and indexes,
-and only in a LATER release (once no old copy runs) remove or rename anything and make columns required.
+and only in a LATER release (once no old copy runs) remove or rename anything and make columns required. **Exception:** the
+release that adds parallel pushes needs [all old copies stopped](#upgrading-to-parallel-pushes).
 
 **On one machine (compose).**
 
 ```sh
-# deploy/.env:  RATE_LIMIT_REPLICA_DIVISOR=2
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build --scale api=2
 ```
 
@@ -180,6 +199,35 @@ write-ahead log, so they are not replicated to a standby, and they are empty aft
 apps and replicas rewrite them as they report again. Everything else (the reconcile queue, leases and quota counters included) is logged,
 replicated and part of a normal backup.
 
+### Upgrading to parallel pushes
+
+A new installation needs nothing. **Upgrading from a release without `SYNC_PARALLEL_PUSH`: stop all old API replicas before
+upgrading.** No rolling update from it, whatever the setting says: the old and the new release lock differently, so a member
+removed or an organization deleted on one is not protected from pushes on the other, and they can deadlock.
+
+- **Compose:** `docker compose -f deploy/docker-compose.yml --env-file deploy/.env stop api`, then `up -d --build` (with your
+  `--scale api=N`).
+- **Kubernetes:** `kubectl scale deploy/<release>-api --replicas=0`, wait until the pods are gone, then `helm upgrade`, and check
+  with `kubectl get deploy` that the replicas are back (scale them up if not).
+
+Later releases can be rolled out as usual. The migration of this release indexes `sync_row` and fills the usage counter while
+it holds writes to that table off; on a large database it takes a while, during which the API is down.
+
+## An external database
+
+Use your own PostgreSQL (managed, or a cluster with failover) if it has **one writable primary**; multi-primary setups are not
+supported. Create the databases `zeima` and `keycloak` with an owner each; the API's owner needs `CREATEROLE` (see "The database
+logins") and its database. Size `max_connections` with the rule above.
+
+- **Compose:** add `-f deploy/docker-compose.external-db.yml` (Compose 2.24 or later) and set `DATABASE_URL`, `KC_DB_URL` and
+  `KEYCLOAK_DB_PASSWORD` (and `KC_DB_USERNAME` if not `keycloak`) in `deploy/.env`. The bundled PostgreSQL then does not start;
+  `POSTGRES_PASSWORD` still needs some value.
+- **Helm:** `postgres.enabled=false` and `externalDatabase.*` ([helm.md](helm.md#your-own-database)); the API and Keycloak both use it.
+- **PgBouncer in transaction mode** (API only): set `DB_PREPARE=false`, and give direct connections to PostgreSQL to the replica
+  bus (`BUS_DATABASE_URL`) and the migrations (compose: `MIGRATION_DATABASE_URL`; Helm: `externalDatabase.directHost` and
+  `directPort`, which Keycloak and the bus use as well). The pooler must accept the `zeima_app` login. Not tested here with a
+  real PgBouncer.
+
 ## Looking after it
 
 | | |
@@ -191,7 +239,7 @@ replicated and part of a normal backup.
 | **Upgrades** | [upgrading.md](upgrading.md). Update the server before the apps. |
 | **More copies** | See [Running more than one API replica](#running-more-than-one-api-replica). |
 | **Keycloak's way out** | With Helm the egress policies do this (public addresses only; `networkPolicy.egressAllowCidrs` for internal mail, directory or database servers). With Docker Compose the database is on a network without a way out, but Keycloak and the API can reach anything the host can: block private ranges and `169.254.169.254` for their containers in your host firewall (for example in the `DOCKER-USER` chain). The API also refuses provider addresses on private networks. |
-| **Rate limits** | Cluster-wide, in the database: 100 MiB of pushed data per person and day (UTC day) and 30 single sign-on changes per person and minute. Per API replica, in memory: the per-minute budgets and `RATE_LIMIT_PER_MINUTE` (divide with `RATE_LIMIT_REPLICA_DIVISOR`). At the edge, Caddy limits each client address (`RATE_LIMIT_EDGE_EVENTS` per `RATE_LIMIT_EDGE_WINDOW`, default 600 per minute for the API; `RATE_LIMIT_EDGE_ID_EVENTS`, default 300, for the sign-in service; probes, a WebSocket upgrade of `/v1/sync/events` and the sign-in service's static files are not counted; other requests to `/v1/sync/events` are counted in a zone of their own, 3000 per window). It needs the module `caddy-ratelimit`, so the compose file **builds its own Caddy image** from `deploy/caddy/Dockerfile` (`up -d --build`; needs internet once, air-gapped bundles contain the built image). Behind another proxy or load balancer every client would share its address: see the notes at the top of `deploy/Caddyfile` (trusted proxies, key on `{client_ip}`). Many people behind one office address: raise the limits. Not the edge's job: the in-app limit runs after authentication on protected routes, so it does not count requests whose token fails verification (guessing tokens costs the attacker nothing in-app); the edge limit does. Behind Helm there is no Caddy: set limits on the Ingress (see [helm.md](helm.md)). |
+| **Rate limits** | Cluster-wide, in the database: 100 MiB of pushed data per person and day (UTC day) and 30 single sign-on changes per person and minute. Per API replica, in memory: the per-minute budgets and `RATE_LIMIT_PER_MINUTE` (divided by the number of live replicas, see `RATE_LIMIT_REPLICA_DIVISOR`). At the edge, Caddy limits each client address (`RATE_LIMIT_EDGE_EVENTS` per `RATE_LIMIT_EDGE_WINDOW`, default 600 per minute for the API; `RATE_LIMIT_EDGE_ID_EVENTS`, default 300, for the sign-in service; probes, a WebSocket upgrade of `/v1/sync/events` and the sign-in service's static files are not counted; other requests to `/v1/sync/events` are counted in a zone of their own, 3000 per window). It needs the module `caddy-ratelimit`, so the compose file **builds its own Caddy image** from `deploy/caddy/Dockerfile` (`up -d --build`; needs internet once, air-gapped bundles contain the built image). Behind another proxy or load balancer every client would share its address: see the notes at the top of `deploy/Caddyfile` (trusted proxies, key on `{client_ip}`). Many people behind one office address: raise the limits. Not the edge's job: the in-app limit runs after authentication on protected routes, so it does not count requests whose token fails verification (guessing tokens costs the attacker nothing in-app); the edge limit does. Behind Helm there is no Caddy: set limits on the Ingress (see [helm.md](helm.md)). |
 | **Certificates** | Caddy renews its own. With your own certificates ([airgap.md](airgap.md)) renew the files and `docker compose restart caddy`. |
 
 ## When something is wrong

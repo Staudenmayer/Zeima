@@ -15,7 +15,7 @@ const mk = (id: string, version: string, date: string, headline: string, groups:
 export const releases: Release[] = [
   mk('v6', '1.0.0-alpha.6', '21 Nov 2026', 'A server you can run on several replicas, and a security pass over organizations and add-ons.', [
     ['New', ['The API can run as several copies that share state through PostgreSQL: graceful drain on shutdown, a Postgres bus and database-backed presence.']],
-    ['Security', ['Hardened add-on HTTP access, workspace scoping and organization permissions.', 'Closed race, overflow and outgoing-traffic gaps in organizations, billing and add-ons.', 'A member’s organization data is deleted when they leave or are removed.']],
+    ['Security', ['Hardened add-on HTTP access, workspace scoping and organization permissions.', 'Closed race, overflow and outgoing-traffic gaps in organizations, billing and add-ons.', 'When a member leaves or is removed, the organization’s data is removed from their devices; the server keeps their time entries and pauses for auditing.']],
     ['Fixed', ['Linux idle and lock detection ported to zbus 6.3.']],
   ]),
   mk('v5', '1.0.0-alpha.5', '16 Nov 2026', 'One dialog to add an entry or a meeting.', [

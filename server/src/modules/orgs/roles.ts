@@ -4,7 +4,8 @@
 // fixed. A person's role is a Keycloak group, so tokens carry it; what it
 // allows is looked up here (and kept for a few seconds per organization).
 
-import { eq } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
+import { eq, sql } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import { type Db, schema } from '../../db/index.ts'
@@ -102,10 +103,11 @@ export function dropOrganizationMemberships(orgId: string, users: readonly strin
   for (const userId of users) memberships.delete(userId)
 }
 
-/** Empties both caches of this process (after the bus connection was lost and may have missed messages). */
+/** Empties the caches of this process (after the bus connection was lost and may have missed messages). */
 export function clearAuthCaches() {
   memberships.clear()
   cache.clear()
+  views.clear()
 }
 
 /** Call after a person joined, left, or changed role or department, so this process sees it at once and the other replicas are told. */
@@ -175,6 +177,57 @@ async function mirroredOrgs(db: Db, userId: string, ttlMs: number): Promise<Map<
   return orgs
 }
 
+// --------------------------------------------- what a pull filters with
+/** What a person may see right now, with the epoch that names this state (see `visibilityOf`). */
+export interface Visibility {
+  /** The organizations the token names and the person is a member of, with role, rights and departments. */
+  orgs: Record<string, OrgMembership>
+  /** Opaque: another value whenever `orgs`, or anything else that decides which rows the person sees, has changed. */
+  epoch: string
+}
+
+/** What `visibilityOf` remembers: loaded when the epochs were `at`, and good for exactly as long as they are. */
+const views = new Map<string, Visibility & { stamp: string; at: number }>()
+
+/**
+ * The memberships and rights of a person as a pull must apply them, and their sync epoch. `tx` must be a transaction of
+ * the person with the token's organizations (`withUser`), and this must be the first thing it does: the epochs are read
+ * before anything they guard, so under READ COMMITTED a later change can at worst make the epoch too old (the device
+ * pulls once more), never too new. What was remembered from an earlier epoch is read again.
+ */
+export async function visibilityOf(tx: Db, userId: string, tokenOrgIds: readonly string[]): Promise<Visibility> {
+  const epochs = (await tx.execute(sql`select scope, epoch from sync_epoch_of()`)) as unknown as { scope: string; epoch: string }[]
+  const stamp = JSON.stringify([[...tokenOrgIds].sort(), epochs.map((e) => [e.scope, String(e.epoch)])])
+  const known = views.get(userId)
+  if (known?.stamp === stamp) return known
+  const orgs: Record<string, OrgMembership> = Object.create(null)
+  const named = new Set(tokenOrgIds)
+  const rows = await tx.select({ orgId: schema.kcOrgMember.orgId, role: schema.kcOrgMember.role }).from(schema.kcOrgMember).where(eq(schema.kcOrgMember.userId, userId))
+  for (const r of rows.filter((r) => named.has(r.orgId)).sort((a, b) => a.orgId.localeCompare(b.orgId))) {
+    const permissions = r.role === 'owner' ? defaultPermissions('owner') : ((await roleOf(tx, r.orgId, r.role))?.permissions ?? {})
+    orgs[r.orgId] = { role: r.role, permissions, groups: [] }
+  }
+  const groups = await tx
+    .select({ orgId: schema.kcGroup.orgId, path: schema.kcGroup.path })
+    .from(schema.kcGroupMember)
+    .innerJoin(schema.kcGroup, eq(schema.kcGroup.id, schema.kcGroupMember.groupId))
+    .where(eq(schema.kcGroupMember.userId, userId))
+  for (const g of groups) orgs[g.orgId]?.groups.push(g.path)
+  const epochOf = new Map(epochs.map((e) => [e.scope, String(e.epoch)]))
+  // The whole set, compared for equality: which organizations, their epochs, and what the person holds in them. No
+  // single number could say all that (a bump drawn earlier may commit later).
+  const state = [
+    epochOf.get(`u:${userId}`),
+    Object.entries(orgs).map(([orgId, m]) => {
+      m.groups.sort()
+      return [orgId, epochOf.get(`o:${orgId}`), m.role, Object.entries(m.permissions).sort(([a], [b]) => a.localeCompare(b)), m.groups]
+    }),
+  ]
+  const view = { orgs, epoch: createHash('sha256').update(JSON.stringify(state)).digest('base64url'), stamp, at: Date.now() }
+  remember(views, userId, view, MEMBERSHIP_CACHE_MAX, TTL_MS)
+  return view
+}
+
 /** Gives each request's user what their roles allow in each organization they are a member of now. */
 export const rolesPlugin = fp(
   async (app: FastifyInstance, options: { membershipTtlMs?: number }) => {
@@ -183,6 +236,7 @@ export const rolesPlugin = fp(
       const user = request.user
       if (!user || !app.db) return
       // Only organizations the token names and the mirror still lists; role and departments as the mirror has them.
+      user.tokenOrgIds = Object.keys(user.orgs)
       const mirror = await mirroredOrgs(app.db, user.id, ttlMs)
       const orgs: Record<string, OrgMembership> = Object.create(null)
       for (const orgId of Object.keys(user.orgs)) {

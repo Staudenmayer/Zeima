@@ -170,7 +170,8 @@ export const billingRoutes: FastifyPluginAsyncTypebox<{ config: Config }> = asyn
         // Written as the table owner, like the rest of the identity data.
         return db.transaction(async (tx) => {
           if (update.orgId) {
-            const [org] = await tx.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, update.orgId))
+            // Under a share lock: a deletion under way is waited for, one that comes later waits for the commit.
+            const [org] = await tx.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, update.orgId)).for('key share')
             if (!org) return { status: 'ignored' as const, reason: 'unknown organization' }
           } else if (update.userId) {
             await tx.insert(schema.kcUser).values({ id: update.userId, email: update.email }).onConflictDoNothing()

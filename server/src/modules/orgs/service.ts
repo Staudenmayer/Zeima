@@ -7,7 +7,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm'
 import type { Db } from '../../db/index.ts'
 import { schema } from '../../db/index.ts'
 import type { KeycloakAdmin } from '../../keycloak/admin.ts'
-import { isLockTimeout, lockXact } from '../../db/locks.ts'
+import { isLockTimeout, lockOrgWorkspaces, lockRows, lockXact } from '../../db/locks.ts'
 import { HttpProblem } from '../../plugins/errors.ts'
 import { covers } from '../../plugins/permissions.ts'
 import { forgetMembership, permissionsOfRole, roleOf } from './roles.ts'
@@ -30,40 +30,73 @@ export const slug = (name: string) =>
     .toLowerCase()
     .slice(0, 40) || 'org'
 
+/**
+ * Writes an audit entry. Of an organization that has been deleted meanwhile nothing is written (its log went with it):
+ * the row is taken under a share lock, so a deletion cannot slip between the look and the insert.
+ */
 export async function audit(db: Db, entry: { orgId: string; actorId: string | null; action: string; target?: string | null; detail?: object }) {
-  await db.insert(schema.auditLog).values({
-    orgId: entry.orgId,
-    actorId: entry.actorId,
-    action: entry.action,
-    target: entry.target ?? null,
-    detail: entry.detail ?? {},
-    at: Date.now(),
+  await db.execute(sql`
+    insert into audit_log (org_id, actor_id, action, target, detail, at)
+    select id, ${entry.actorId}::uuid, ${entry.action}, ${entry.target ?? null}, ${JSON.stringify(entry.detail ?? {})}::jsonb, ${Date.now()}::bigint
+    from organization where id = ${entry.orgId} for key share`)
+}
+
+/**
+ * Runs `work` while the organization's row is held under a share lock, like `audit`: a deletion under way is waited
+ * for, and one that comes later waits for the commit. Throws `OrganizationGone` (404) if there is none. For writers of
+ * rows that belong to an organization and do not hold its owner lock.
+ */
+export async function withOrganization<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    const found = await tx.execute(sql`select 1 from organization where id = ${orgId} for key share`)
+    if (found.length === 0) throw new OrganizationGone()
+    return work(tx as unknown as Db)
   })
 }
 
-/** The workspace the organization's shared data lives in (one per organization). */
-export async function ensureOrgWorkspace(db: Db, orgId: string, name: string): Promise<string> {
-  const now = Date.now()
-  await db
-    .insert(schema.workspace)
-    .values({
-      id: randomUUID(),
-      kind: 'org',
-      orgId,
-      name,
-      createdAt: now,
-      updatedAt: now,
-      hlc: `${String(now).padStart(15, '0')}-000000-server`,
-      originDevice: orgId,
-    })
-    .onConflictDoNothing()
-  const [row] = await db.select({ id: schema.workspace.id }).from(schema.workspace).where(and(eq(schema.workspace.orgId, orgId), eq(schema.workspace.kind, 'org')))
-  return row!.id
+/**
+ * Whether the organization has this job description, holding it under a share lock until the transaction ends: a row
+ * that is about to refer to it cannot lose it in between. `tx` must be a transaction.
+ */
+export async function lockJob(tx: Db, orgId: string, jobId: string): Promise<boolean> {
+  const found = await tx.execute(sql`select 1 from org_job where id = ${jobId} and org_id = ${orgId} for key share`)
+  return found.length > 0
 }
 
-/** Deletes the organization and everything in its shared workspace. */
+/** The workspace the organization's shared data lives in (one per organization). Throws `OrganizationGone`. */
+export async function ensureOrgWorkspace(db: Db, orgId: string, name: string): Promise<string> {
+  const now = Date.now()
+  // Inserted from the organization's row, under a share lock: a deletion under way is waited for, and then nothing is
+  // inserted instead of a workspace without an organization.
+  await db.execute(sql`
+    insert into workspace (id, kind, org_id, name, created_at, updated_at, hlc, origin_device)
+    select ${randomUUID()}::uuid, 'org', id, ${name}, ${now}::bigint, ${now}::bigint, ${`${String(now).padStart(15, '0')}-000000-server`}, id
+    from organization where id = ${orgId} for key share
+    on conflict do nothing`)
+  const [row] = await db.select({ id: schema.workspace.id }).from(schema.workspace).where(and(eq(schema.workspace.orgId, orgId), eq(schema.workspace.kind, 'org')))
+  if (!row) throw new OrganizationGone()
+  return row.id
+}
+
+/** Longest wait of a deletion for pushes into the organization's workspace. */
+const DELETE_LOCK_TIMEOUT_MS = 5_000
+
+/**
+ * Deletes the organization and everything in its shared workspace. It takes the organization lock like every change of
+ * its members (a removal or a check against Keycloak finishes first or finds it gone), then the workspace lock.
+ * Deleting one that is gone does nothing.
+ */
 export async function deleteOrganization(db: Db, orgId: string) {
-  await db.transaction(async (tx) => {
+  await withOwnerLock(db, orgId, async (tx) => {
+    try {
+      // A push into the workspace commits first or finds it gone.
+      await lockOrgWorkspaces(tx, orgId, { timeoutMs: DELETE_LOCK_TIMEOUT_MS })
+      // Waits for whoever is adding something to the organization right now (`audit`, `ensureOrgWorkspace`).
+      await lockRows(tx, sql`select 1 from organization where id = ${orgId} for update`, { timeoutMs: DELETE_LOCK_TIMEOUT_MS })
+    } catch (err) {
+      if (isLockTimeout(err)) throw new OwnerLockBusy()
+      throw err
+    }
     const ws = sql`(select id from workspace where org_id = ${orgId})`
     await tx.execute(sql`delete from time_entry_tag where entry_id in (select id from time_entry where workspace_id in ${ws})`)
     for (const table of ['pause', 'time_entry', 'tag', 'project', 'sync_row']) {
@@ -71,20 +104,9 @@ export async function deleteOrganization(db: Db, orgId: string) {
     }
     await tx.execute(sql`delete from workspace where org_id = ${orgId}`)
     await tx.delete(schema.organization).where(eq(schema.organization.id, orgId))
+  }).catch((err: unknown) => {
+    if (!(err instanceof OrganizationGone)) throw err
   })
-}
-
-/**
- * Deletes one person's data in an organization's shared workspace: their entries, pauses and the sync state of
- * both. Shared projects and tags, other members' rows and the person's personal workspace stay.
- * Call it in the transaction that removes the membership.
- */
-export async function purgeMemberOrgData(db: Pick<Db, 'execute'>, orgId: string, userId: string) {
-  const ws = sql`(select id from workspace where org_id = ${orgId})`
-  await db.execute(sql`delete from sync_row where workspace_id in ${ws} and table_name in ('time_entry', 'pause') and (fields -> 'userId' ->> 'v' = ${userId} or row_id in (select id from time_entry where workspace_id in ${ws} and user_id = ${userId} union select id from pause where workspace_id in ${ws} and user_id = ${userId}))`)
-  await db.execute(sql`delete from time_entry_tag where entry_id in (select id from time_entry where workspace_id in ${ws} and user_id = ${userId})`)
-  await db.execute(sql`delete from pause where workspace_id in ${ws} and user_id = ${userId}`)
-  await db.execute(sql`delete from time_entry where workspace_id in ${ws} and user_id = ${userId}`)
 }
 
 export async function createOrganization(
@@ -171,7 +193,7 @@ export function requireSeat(limit: number | null, usage: { members: number; pend
  * Runs `work` while holding the organization's owner lock. "An organization keeps at least one owner" is a check
  * of the count followed by a change; two owners demoting each other at the same instant would both see two owners
  * and leave none. Changes to who owns an organization take this lock (released at the end of the transaction), so
- * the second one sees the first one's result.
+ * the second one sees the first one's result. Throws `OrganizationGone` (404) if it was deleted meanwhile.
  */
 export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => Promise<T>, options: { timeoutMs?: number; /** Do not wait at all: a lock that is not free right now is `OwnerLockBusy` (no pooled connection is held waiting). */ noWait?: boolean } = {}): Promise<T> {
   const timeoutMs = options.timeoutMs ?? requestLockTimeoutMs
@@ -179,15 +201,21 @@ export async function withOwnerLock<T>(db: Db, orgId: string, work: (tx: Db) => 
     if (options.noWait) {
       const rows = (await tx.execute(sql`select pg_try_advisory_xact_lock(hashtext(${`owners:${orgId}`})) as ok`)) as unknown as { ok: boolean }[]
       if (!rows[0]?.ok) throw new OwnerLockBusy()
-      return work(tx as unknown as Db)
+    } else {
+      try {
+        await lockXact(tx, sql`hashtext(${`owners:${orgId}`})`, timeoutMs)
+      } catch (err) {
+        // Whoever holds the lock is slow (a check against Keycloak, say): nothing was done yet, the caller may try again.
+        if (isLockTimeout(err)) throw new OwnerLockBusy()
+        throw err
+      }
     }
-    try {
-      await lockXact(tx, sql`hashtext(${`owners:${orgId}`})`, timeoutMs)
-    } catch (err) {
-      // Whoever holds the lock is slow (a check against Keycloak, say): nothing was done yet, the caller may try again.
-      if (isLockTimeout(err)) throw new OwnerLockBusy()
-      throw err
-    }
+    // Work under this lock waits on Keycloak between statements, for long with many members: longer than a server's usual
+    // limit for idle transactions allows. Bounded all the same, so a stuck one ends.
+    await tx.execute(sql`set local idle_in_transaction_session_timeout = '15min'`)
+    // Looked at under the lock, which a deletion holds too: the organization the caller saw may be gone.
+    const found = await tx.execute(sql`select 1 from organization where id = ${orgId}`)
+    if (found.length === 0) throw new OrganizationGone()
     return work(tx as unknown as Db)
   })
 }
@@ -211,6 +239,14 @@ export function setOwnerLockTimeoutMs(ms: number): void {
   }
   lockTimeoutSet = true
   requestLockTimeoutMs = ms
+}
+
+/** The organization does not exist (any more). */
+export class OrganizationGone extends HttpProblem {
+  constructor() {
+    super(404, 'not_found', 'organization not found')
+    this.name = 'OrganizationGone'
+  }
 }
 
 /** The organization lock was not free in time. A request answers 503 with `Retry-After`; a background check puts the organization back in the queue. */
@@ -272,7 +308,7 @@ export async function acceptInvitations(
   const handled = new Set<string>()
   for (const invitation of pending) {
     // Under the organization lock, like every other writer of the member copy: a check against Keycloak that read its list
-    // before this person joined cannot purge them (it would see them in its snapshot only if they were there before).
+    // before this person joined cannot remove them (it would see them in its snapshot only if they were there before).
     // What the inviter may give is looked at inside it too, so a demotion that just happened counts.
     let joined: string | null
     try {
@@ -316,12 +352,15 @@ export async function acceptInvitations(
             .where(and(eq(schema.kcGroup.orgId, invitation.orgId), inArray(schema.kcGroup.id, invitation.groupIds)))
         : []
       for (const g of groups) await kc.addToGroup(user.id, g.id)
+      // The invitation was read before the lock: its job description may have been deleted since.
+      const jobId = invitation.jobId && (await lockJob(tx, invitation.orgId, invitation.jobId)) ? invitation.jobId : null
       await tx
         .insert(schema.kcOrgMember)
-        .values({ orgId: invitation.orgId, userId: user.id, role, jobId: invitation.jobId })
+        .values({ orgId: invitation.orgId, userId: user.id, role, jobId })
         .onConflictDoNothing()
       for (const g of groups) await tx.insert(schema.kcGroupMember).values({ groupId: g.id, userId: user.id }).onConflictDoNothing()
       await tx.update(schema.orgInvitation).set({ acceptedAt: Date.now() }).where(eq(schema.orgInvitation.id, invitation.id))
+      await audit(tx, { orgId: invitation.orgId, actorId: user.id, action: 'member.join', target: user.id, detail: { role } })
       return role
       // A sign-in does not wait long for a busy organization: the failure is logged by the caller and the invitation stays pending.
     }, options.noWait ? { noWait: true } : { timeoutMs: 5_000 })
@@ -332,11 +371,12 @@ export async function acceptInvitations(
         result.busy++
         continue
       }
+      // Deleted meanwhile: its invitations went with it.
+      if (err instanceof OrganizationGone) continue
       throw err
     }
     if (joined === null) continue
     forgetMembership(user.id)
-    await audit(db, { orgId: invitation.orgId, actorId: user.id, action: 'member.join', target: user.id, detail: { role: joined } })
   }
   return result
 }

@@ -233,12 +233,29 @@ export const kcOrgMember = pgTable(
     role: text('role').notNull(),
     /** The job description the person has (the organization defines them). */
     jobId: uuid('job_id').references(() => orgJob.id, { onDelete: 'set null' }),
+    /**
+     * When someone who had been removed came back (database clock, unix ms; set by a trigger, 0022): changes they made
+     * before it are refused. Null for everyone who joined for the first time.
+     */
+    joinedAt: ms('joined_at'),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.userId] }),
     // Requests look up a person's memberships.
     index('kc_org_member_user').on(t.userId),
   ],
+)
+
+/** Who was removed from an organization (kept by a trigger on `kc_org_member`, 0022): tells a rejoin from a first join. Owner only. */
+export const kcOrgRemoved = pgTable(
+  'kc_org_removed',
+  {
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.userId] })],
 )
 
 /** An invitation that has been sent and not yet accepted; the role is given when the invitee signs in. */
@@ -504,6 +521,32 @@ export const pause = pgTable(
 /** Orders changes for pull cursors; one sequence for all workspaces. */
 export const syncSeq = pgSequence('sync_seq')
 
+/** Numbers the bumps of `sync_epoch`: every bump gets a value never used before. */
+export const syncEpochSeq = pgSequence('sync_epoch_seq')
+
+/**
+ * Changes whenever what a person may see of an organization's rows may have changed (drizzle/0021_sync_resync.sql): one
+ * row per person (`u:<id>`) and per organization (`o:<id>`), none until the first change. A device whose epoch differs
+ * pulls everything again. Owner only: requests read their own through `sync_epoch_of`; triggers write it.
+ */
+export const syncEpoch = pgTable('sync_epoch', {
+  scope: text('scope').primaryKey(),
+  epoch: bigint('epoch', { mode: 'number' }).notNull(),
+})
+
+/**
+ * The scopes a transaction will bump when it commits (empty in every committed state). Bumping at the commit, all at
+ * once and in one order, keeps the locks on `sync_epoch` short and free of deadlocks. Owner only.
+ */
+export const syncEpochPending = pgTable(
+  'sync_epoch_pending',
+  {
+    txid: bigint('txid', { mode: 'number' }).notNull(),
+    scope: text('scope').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.txid, t.scope] })],
+)
+
 /**
  * The merged state of every synced row, as the sync merge keeps it
  * (src/sync/merge.ts): each field with the HLC that set it, and the latest
@@ -527,5 +570,31 @@ export const syncRow = pgTable(
   (t) => [
     primaryKey({ columns: [t.workspaceId, t.tableName, t.rowId] }),
     index('sync_row_seq').on(t.seq),
+    // Pull reads each visible workspace on its own (modules/sync/routes.ts).
+    index('sync_row_workspace_seq').on(t.workspaceId, t.seq),
+    // The rows a push has written but not numbered yet (SYNC_PARALLEL_PUSH); empty in every committed state.
+    index('sync_row_unstamped').on(t.workspaceId).where(sql`${t.seq} = 0`),
+    // Running time entries and open pauses, by person: stopped when someone is removed (sync/open-work.ts).
+    index('sync_row_open')
+      .on(t.workspaceId, sql`lower(${t.fields} -> 'userId' ->> 'v')`)
+      .where(sql`${t.tableName} IN ('time_entry', 'pause') AND (CASE WHEN ${t.fields} ? 'span' THEN ${t.fields} -> 'span' -> 'v' ->> 'endAt' ELSE ${t.fields} -> 'endAt' ->> 'v' END) IS NULL`),
   ],
 )
+
+/**
+ * What each workspace holds (rows, and bytes as `pg_column_size(fields)` of the stored values), kept by statement
+ * triggers on `sync_row` (drizzle/0020_sync_scaling.sql). Owner only: requests read it through `sync_usage_of`.
+ */
+export const syncUsage = pgTable('sync_usage', {
+  workspaceId: uuid('workspace_id')
+    .primaryKey()
+    .references(() => workspace.id, { onDelete: 'cascade' }),
+  rows: bigint('rows', { mode: 'number' }).notNull().default(0),
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+})
+
+/** The API replicas that are running, one row each, renewed every few seconds (plugins/heartbeat.ts). */
+export const replicaHeartbeat = pgTable('replica_heartbeat', {
+  id: uuid('id').primaryKey(),
+  seenAt: timestamp('seen_at', { withTimezone: true }).notNull().defaultNow(),
+})

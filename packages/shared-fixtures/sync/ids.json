@@ -1,0 +1,83 @@
+{
+  "about": "Ids of organization-workspace rows (server/src/sync/ids.ts, crates/zeima-core/src/repo/sync_ids.rs). id null: the row keeps its own id. Computed independently by both sides.",
+  "vectors": [
+    {
+      "table": "work_settings",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c001"
+      },
+      "id": "34d0aeb2-09f3-5f12-ae37-c9ac877bcd67"
+    },
+    {
+      "table": "work_settings",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c002"
+      },
+      "id": "a7490fa0-3cad-5dc8-8899-04d8f4f97e04"
+    },
+    {
+      "table": "work_settings",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a002",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c001"
+      },
+      "id": "4178977e-b68c-5837-ae10-1805be0e0e66"
+    },
+    {
+      "table": "work_schedule",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c001",
+        "validFrom": "2026-01-01"
+      },
+      "id": "ac1ac77c-e878-5488-9322-f8ad1e15c210"
+    },
+    {
+      "table": "work_schedule",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c001",
+        "validFrom": "2026-06-01"
+      },
+      "id": "a557cfec-85a3-5ba7-8c43-bf4cd3f15889"
+    },
+    {
+      "table": "jurisdiction_selection",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {},
+      "id": "cbc42aec-e56b-5953-8278-42c2ea2b6af0"
+    },
+    {
+      "table": "jurisdiction_selection",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "userId": "0192f000-0000-7000-8000-00000000c001"
+      },
+      "id": "7d655646-498b-52d8-ad18-afb505ae63af"
+    },
+    {
+      "table": "absence_type",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "key": "vacation"
+      },
+      "id": "18d56309-2800-564f-99b2-24ebefe1a332"
+    },
+    {
+      "table": "absence_type",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {
+        "key": null
+      },
+      "id": null
+    },
+    {
+      "table": "project",
+      "workspaceId": "0192f000-0000-7000-8000-00000000a001",
+      "fields": {},
+      "id": null
+    }
+  ]
+}

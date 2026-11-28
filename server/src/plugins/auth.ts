@@ -41,6 +41,8 @@ export interface AuthUser {
   /** Realm roles, e.g. `user`, `platform-admin`. */
   roles: string[]
   orgs: Record<string, OrgMembership>
+  /** The organizations the token names, before `rolesPlugin` narrows `orgs` to what it remembers of the person. */
+  tokenOrgIds?: string[]
   /** Client the token was issued to (`azp`). */
   client: string
   /** When the token expires, unix ms. */

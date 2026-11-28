@@ -95,6 +95,17 @@ export const EnvSchema = Type.Object({
    * connection per replica) or `memory` (nobody to tell: one replica). Default: `pg`, except `memory` when NODE_ENV is `test`.
    */
   BUS: Type.Optional(Type.Union([Type.Literal('pg'), Type.Literal('memory')])),
+  /**
+   * Whether the database driver uses prepared statements. Set false when DATABASE_URL goes through a pooler in
+   * transaction mode (PgBouncer) that does not support them. The bus and the migrations want a direct connection.
+   */
+  DB_PREPARE: Type.Boolean({ default: true }),
+  /**
+   * Pushes into different workspaces run side by side and take the cluster-wide push lock only to number their rows.
+   * False: one push at a time for the whole cluster. Either way, replicas of a release without this setting must not
+   * run beside this one: stop them all before upgrading (docs/admin-guide.md, "Upgrading to parallel pushes").
+   */
+  SYNC_PARALLEL_PUSH: Type.Boolean({ default: true }),
   /** Connection string for the bus's LISTEN connection when DATABASE_URL goes through a pooler that cannot LISTEN (transaction mode). Default: DATABASE_URL. */
   BUS_DATABASE_URL: Type.Optional(Type.String({ minLength: 1 })),
   /** Milliseconds between the bus's own pings (a ping that does not come back means the listening connection was lost silently); 0 turns it off. */
@@ -128,12 +139,14 @@ export const EnvSchema = Type.Object({
   METRICS_ENABLED: Type.Boolean({ default: false }),
   /** Browser origins allowed by CORS, comma-separated (the desktop app needs none). */
   CORS_ORIGINS: Type.String({ default: '' }),
-  /** Requests per minute and address the in-app limit lets through (across the cluster when RATE_LIMIT_REPLICA_DIVISOR matches the replicas). */
+  /** Requests per minute and address the in-app limit lets through, across the cluster (see RATE_LIMIT_REPLICA_DIVISOR). */
   RATE_LIMIT_PER_MINUTE: Type.Integer({ minimum: 1, default: 300 }),
   /**
-   * Number of API replicas that share the per-minute anti-flood limits. Those counters are per process, so N replicas
-   * allow N times the limit; set this to N and each replica allows 1/N (rounded up) of RATE_LIMIT_PER_MINUTE and of the
-   * per-account minute budgets. The 24 h push budget and the single sign-on changes are in the database and unaffected.
+   * Number of API replicas that share the per-minute anti-flood limits (counted per process; each replica allows 1/N,
+   * rounded up). Leave it unset: the replicas count each other through a heartbeat in the database. Set, it is used
+   * as it is and the count is ignored. While counting fails the last good count stays; until one has succeeded (or
+   * without a database) the value here applies, 1 if unset.
+   * The 24 h push budget and the single sign-on changes are in the database and unaffected.
    */
   RATE_LIMIT_REPLICA_DIVISOR: Type.Integer({ minimum: 1, maximum: 1000, default: 1 }),
   /**
@@ -208,6 +221,10 @@ export interface Config {
   corsOrigins: string[]
   rateLimitPerMinute: number
   rateLimitReplicaDivisor: number
+  /** RATE_LIMIT_REPLICA_DIVISOR is set: it wins over the heartbeat count. */
+  rateLimitReplicaDivisorSet: boolean
+  dbPrepare: boolean
+  syncParallelPush: boolean
   maxEventLoopDelayMs: number
   ownerLockTimeoutMs: number
   minClientVersion: string
@@ -363,6 +380,10 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     corsOrigins: list(env.CORS_ORIGINS),
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
     rateLimitReplicaDivisor: env.RATE_LIMIT_REPLICA_DIVISOR,
+    // `source`, not `raw`: the defaults were filled into `raw`.
+    rateLimitReplicaDivisorSet: Boolean(source.RATE_LIMIT_REPLICA_DIVISOR?.trim()),
+    dbPrepare: env.DB_PREPARE,
+    syncParallelPush: env.SYNC_PARALLEL_PUSH,
     maxEventLoopDelayMs: env.MAX_EVENT_LOOP_DELAY_MS,
     ownerLockTimeoutMs: env.OWNER_LOCK_TIMEOUT_MS,
     minClientVersion: env.MIN_CLIENT_VERSION,

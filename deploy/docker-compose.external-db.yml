@@ -1,0 +1,28 @@
+# Your own PostgreSQL (a managed or clustered one with ONE writable primary) instead of the bundled one
+# (docs/admin-guide.md, "An external database"). Needs Docker Compose 2.24 or later (!reset, !override).
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.external-db.yml --env-file deploy/.env up -d --build
+#
+# In deploy/.env: DATABASE_URL, KC_DB_URL, KEYCLOAK_DB_PASSWORD (and KC_DB_USERNAME if not `keycloak`).
+# POSTGRES_PASSWORD must still have some value (the base file asks for it); nothing here uses it.
+services:
+  postgres:
+    profiles: [bundled-db]
+  keycloak:
+    depends_on: !reset {}
+    environment:
+      KC_DB_URL: ${KC_DB_URL:?set KC_DB_URL in deploy/.env (jdbc:postgresql://host:5432/keycloak)}
+  migrate:
+    # The base network `db` has no way out; the database is outside.
+    networks: [default, db]
+    depends_on: !reset {}
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:-${DATABASE_URL:?set DATABASE_URL in deploy/.env}}
+  api:
+    depends_on: !override
+      migrate:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in deploy/.env}

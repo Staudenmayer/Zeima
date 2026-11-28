@@ -1,4 +1,5 @@
 // Regression tests for the fourth penetration test (PT4-01, -02, -04).
+import { orgRowId } from '../src/sync/ids.ts'
 import { describe, expect, it } from 'vitest'
 import { occurrences, meetingShapeProblem } from '../src/meetings/occurrences.ts'
 import { checkOrgWrite } from '../src/modules/sync/orgrules.ts'
@@ -37,8 +38,11 @@ describe('PT4-01 recurring meetings', () => {
 
 describe('PT4-02 shared rows stay shared', () => {
   const current = { fields: { profileId: { v: 'DE', h: stamp(1000) } }, deleted: null }
+  const workspace = '0192f000-0000-7000-8000-00000000a001'
+  // Only the lookup of the organization's workspace (for the id the row must have) asks the database.
+  const db = { select: () => ({ from: () => ({ where: async () => [{ id: workspace }] }) }) }
   const write = (user: never, fields: Record<string, unknown>) =>
-    checkOrgWrite({} as never, { user, orgId }, orgId, { table: 'jurisdiction_selection', rowId: 'r', op: 'upsert', hlc: stamp(Date.now()), fields } as never, current as never)
+    checkOrgWrite(db as never, { user, orgId }, orgId, { table: 'jurisdiction_selection', rowId: orgRowId('jurisdiction_selection', workspace, {}), op: 'upsert', hlc: stamp(Date.now()), fields } as never, current as never)
   it('a member cannot turn the organization default into their own row', async () => {
     expect(await write(member, { userId: 'u-member', profileId: 'XX' })).toEqual({ status: 'rejected', reason: 'forbidden_field' })
     expect(await write(member, { profileId: 'XX' })).toEqual({ status: 'rejected', reason: 'forbidden' })
