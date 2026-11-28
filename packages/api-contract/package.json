@@ -1,6 +1,6 @@
 {
   "name": "@zeima/api-contract",
-  "version": "1.0.0-alpha.6",
+  "version": "1.0.0-alpha.7",
   "exports": {
     "./openapi.json": "./openapi.json",
     "./client": "./src/generated/index.ts",
