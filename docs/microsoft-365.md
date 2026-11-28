@@ -2,24 +2,36 @@
 
 [`addons/microsoft-calendar`](../addons/microsoft-calendar) connects Zeima to an Outlook calendar (Microsoft 365 or Outlook.com) through Microsoft Graph.
 
-## Register the app with Microsoft
+## Set up
 
-Whoever distributes Zeima does this once.
+The package is the same for everyone and holds no app registration. Each person enters one in Zeima, once per device. Several people can use the same registration.
 
-1. In the [Microsoft Entra admin center](https://entra.microsoft.com), open **App registrations → New registration**. For "Supported account types" pick work, school and personal accounts (the addon signs in at the `common` endpoint).
-2. Under **Authentication → Add a platform → Mobile and desktop applications**, add the redirect URI `http://localhost`.
-3. Under **API permissions**, add the delegated Microsoft Graph permissions `User.Read`, `Calendars.ReadWrite` and `offline_access`. Some organizations require an administrator to consent.
-4. Copy the **Application (client) ID** and build the package with it:
+### 1. Register an app with Microsoft
 
-```sh
-ZEIMA_MICROSOFT_CLIENT_ID=<client id> addons/build.sh microsoft-calendar
-```
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com), open **App registrations → New registration**.
+2. Under **Supported account types**, choose who may sign in: your organization only (single tenant), or any organization and personal Microsoft accounts.
+3. Under **Authentication → Add a platform → Mobile and desktop applications**, add the redirect URI `http://localhost`.
+4. Under **Authentication**, set **Allow public client flows** to **Yes**.
+5. Under **API permissions**, add the delegated Microsoft Graph permissions `User.Read`, `Calendars.ReadWrite` and `offline_access`. Some organizations require an administrator to consent.
+6. Copy the **Application (client) ID** and the **Directory (tenant) ID** from the overview page.
 
-No client secret is needed. The release workflow takes the id from the repository variable `ZEIMA_MICROSOFT_CLIENT_ID` and leaves the addon out of the release without it.
+No client secret is needed.
+
+### 2. Enter it in Zeima
+
+1. Install the package under **Addons**.
+2. In the add-on's account row, click **Set up** and enter:
+   - **Application (client) ID**.
+   - **Directory (tenant)**: leave it empty for `common`, which suits most cases. A single-tenant app needs its tenant (the ID or a domain such as `contoso.onmicrosoft.com`), otherwise the sign-in fails with `AADSTS50194`. `organizations` and `consumers` are accepted too.
+3. Confirm the question Zeima shows, then click **Connect**.
+
+Until it is set up, the add-on does nothing. **Change** edits the values and **Reset** removes them; both sign the connected account out. The values stay on this device, survive add-on updates and are deleted when the add-on is uninstalled. There is no organization-wide setting.
+
+If you used an earlier package that was built with a client id, set it up again after updating and connect once more.
 
 ## What it does
 
-Install the package under **Addons**, then click **Connect**. It syncs every 5 minutes, when the main window gets the focus (at most once a minute) and after a meeting or absence changes on the device.
+Once connected, it syncs every 5 minutes, when the main window gets the focus (at most once a minute) and after a meeting or absence changes on the device.
 
 | Setting | Default | Effect |
 |---|---|---|

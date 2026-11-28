@@ -291,7 +291,7 @@ id = "microsoft"                     # letters, digits, _
 name = "Microsoft 365"               # shown on the Addons page
 auth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-client_id = "00000000-0000-0000-0000-000000000000"
+client_id = "11111111-2222-3333-4444-555555555555"   # your app registration
 scopes = ["offline_access", "Calendars.Read"]
 ```
 
@@ -309,7 +309,41 @@ How it works:
 - The refresh token is stored in the OS keychain. Access tokens are kept in memory only and renewed shortly before they expire. Your addon never sees the refresh token.
 - `host::oauth_token` returns `None` while the account is not connected. If the provider rejects the refresh token (`invalid_grant`, for example after a password change), Zeima deletes it and the Addons page shows the account as not connected again. Treat `None` as "do nothing until the user connects".
 - After connecting, the addon's next `schedule.tick` runs within 30 seconds instead of waiting for the full interval, so the first sync starts right away.
+- `auth_params` adds provider-specific query parameters to the sign-in page's address, such as `prompt` or `access_type`. It must not set the parameters of the flow itself, in any letter case: `response_type`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method`, `scope` (use `scopes`), `client_secret`, `request`, `request_uri` and `response_mode`.
 - Uninstalling the addon or clicking **Disconnect** deletes the refresh token. The provider may still list Zeima as an authorized app until the user removes it there.
+
+### Letting the person enter the app registration
+
+One package can work with whatever app registration the person has. Declare what they may enter under `[oauth.configurable]`, right after the provider's own fields:
+
+```toml
+[[oauth]]
+id = "microsoft"
+name = "Microsoft 365"
+auth_url = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
+token_url = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+client_id = ""
+scopes = ["offline_access", "User.Read"]
+redirect_host = "localhost"
+
+[oauth.configurable]
+client_id = true                    # entered on the Addons page
+client_id_format = "uuid"           # or "token"; default "uuid"
+tenant = { default = "common" }     # declares {tenant}
+```
+
+| Field | Meaning |
+|---|---|
+| `client_id` | `true` lets the person enter the client id. Only then may `client_id` be empty (the all-zero GUID counts as empty). A value in the manifest is used until the person enters their own; a `client_secret` is not sent with theirs. |
+| `client_id_format` | `uuid` (a GUID), or `token` (1 to 128 letters, digits, `.`, `_`, `-`). |
+| `tenant` | Declares the `{tenant}` placeholder. `default` is used until the person enters a tenant; without a default they must. |
+
+`{tenant}` must be a whole path segment, in both `auth_url` and `token_url`; it cannot be part of the scheme, host, query or fragment, and no other placeholder exists. A tenant is `common`, `organizations`, `consumers`, a GUID or a domain name.
+
+- The Addons page shows **Set up** until the values are complete; **Connect** is disabled until then, and `host::oauth_token` returns `None`.
+- Setting or resetting the values asks the person to confirm in a native dialog, signs the account out and reloads the add-on.
+- Values are stored per device, per add-on and provider. They are kept across updates, removed on uninstall and not passed to the add-on.
+- A refresh token is only ever sent with the client id and to the token endpoint it was issued to. If either changes (also through an update of the add-on), Zeima does not send the token any more and the person connects again. Changing the values in the app, or an update that changes them, deletes the token. A sign-in that is still running at that moment is cancelled.
 
 Register Zeima as a **public client** (desktop/mobile app) with the provider:
 

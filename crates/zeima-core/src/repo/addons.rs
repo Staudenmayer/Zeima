@@ -8,7 +8,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 
 use super::not_found;
-use crate::addon::Permission;
+use crate::addon::{OAuthConfig, Permission};
 use crate::db::Core;
 use crate::{Error, Result};
 
@@ -111,6 +111,45 @@ impl Core {
             return Err(not_found("addon", id));
         }
         self.get_addon(id).await
+    }
+
+    /// What the person entered for the add-on's accounts, by provider id. Kept across updates, removed with
+    /// the add-on; never given to the add-on itself.
+    pub async fn addon_oauth_config(&self, id: &str) -> Result<BTreeMap<String, OAuthConfig>> {
+        let json: String = sqlx::query_scalar("SELECT oauth_config_json FROM addon WHERE id = ?")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| not_found("addon", id))?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    /// Stores what the person entered for one provider; `None` removes it.
+    pub async fn set_addon_oauth_config(
+        &self,
+        id: &str,
+        provider_id: &str,
+        config: Option<&OAuthConfig>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        let json: String = sqlx::query_scalar("SELECT oauth_config_json FROM addon WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| not_found("addon", id))?;
+        let mut all: BTreeMap<String, OAuthConfig> = serde_json::from_str(&json)?;
+        match config {
+            Some(config) => all.insert(provider_id.to_string(), config.clone()),
+            None => all.remove(provider_id),
+        };
+        sqlx::query("UPDATE addon SET oauth_config_json = ?, updated_at = ? WHERE id = ?")
+            .bind(serde_json::to_string(&all)?)
+            .bind(self.now_ms())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Removes the addon and its storage.

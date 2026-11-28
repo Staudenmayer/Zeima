@@ -171,6 +171,8 @@ pub struct OAuthProvider {
     pub auth_url: String,
     /// `https://` token endpoint.
     pub token_url: String,
+    /// May be empty only if `configurable.client_id` is set: the person then enters it in the app.
+    #[serde(default)]
     pub client_id: String,
     /// Only for providers that require one for desktop apps (Google);
     /// it is not secret in an app that users install.
@@ -187,6 +189,324 @@ pub struct OAuthProvider {
     /// `http://<host>:<port>` with a free port.
     #[serde(default)]
     pub redirect_host: Option<String>,
+    /// What the person may set about this account in the app (their own app registration).
+    #[serde(default)]
+    pub configurable: Option<OAuthConfigurable>,
+}
+
+/// `[oauth.configurable]`: the parts of a provider entered in the app after installing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct OAuthConfigurable {
+    /// The person may enter the client id.
+    #[serde(default)]
+    pub client_id: bool,
+    /// What a client id has to look like.
+    #[serde(default)]
+    pub client_id_format: ClientIdFormat,
+    /// Declares `{tenant}`, a path segment of `auth_url` and `token_url` the person may set.
+    #[serde(default)]
+    pub tenant: Option<TenantParam>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIdFormat {
+    /// A GUID, as Microsoft uses.
+    #[default]
+    Uuid,
+    /// 1 to 128 letters, digits, `.`, `_` and `-`.
+    Token,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct TenantParam {
+    /// Used while the person has not entered a tenant.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// What the person entered for a provider, stored per add-on and provider on this device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthConfig {
+    /// Empty: the manifest's own.
+    #[serde(default)]
+    pub client_id: String,
+    /// `None`: the manifest's default.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+/// A provider that lacks a usable client id or tenant, so it cannot be signed in to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unconfigured;
+
+const TENANT_PLACEHOLDER: &str = "{tenant}";
+/// Stands in for the tenant while a URL template is checked.
+const TENANT_PROBE: &str = "zeimaprobe";
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+/// Parameters of the authorization request that the app sets itself (or never sends there): not for `auth_params`.
+const RESERVED_AUTH_PARAMS: [&str; 11] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "scope",
+    "client_secret",
+    // Would replace the parameters above, or send the code somewhere else than the loopback query.
+    "request",
+    "request_uri",
+    "response_mode",
+];
+
+/// An empty or all-zero client id is none.
+fn is_unset_client_id(id: &str) -> bool {
+    let id = id.trim();
+    id.is_empty() || id == NIL_UUID
+}
+
+/// Lower-case `8-4-4-4-12` hex digits.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// A client id a person entered, normalized: surrounding space is dropped, a GUID is lower-cased.
+pub fn validate_client_id(format: ClientIdFormat, input: &str) -> Result<String> {
+    let id = input.trim();
+    match format {
+        ClientIdFormat::Uuid => {
+            let id = id.to_ascii_lowercase();
+            if is_uuid(&id) && id != NIL_UUID {
+                Ok(id)
+            } else {
+                Err(Error::validation(
+                    "client_id",
+                    "must be an id like 12345678-90ab-cdef-1234-567890abcdef",
+                ))
+            }
+        }
+        ClientIdFormat::Token => {
+            let ok = (1..=128).contains(&id.len())
+                && id != NIL_UUID
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if ok {
+                Ok(id.to_string())
+            } else {
+                Err(Error::validation(
+                    "client_id",
+                    "must be 1 to 128 letters, digits, '.', '_' or '-'",
+                ))
+            }
+        }
+    }
+}
+
+/// A tenant, normalized (trimmed, lower case): a GUID, `common`, `organizations`, `consumers` or a domain name.
+/// Anything else could change where a URL it is put into leads.
+pub fn validate_tenant(input: &str) -> Result<String> {
+    let tenant = input.trim().to_ascii_lowercase();
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    };
+    let ok = is_uuid(&tenant)
+        || matches!(tenant.as_str(), "common" | "organizations" | "consumers")
+        || (tenant.len() <= 253 && tenant.contains('.') && tenant.split('.').all(label));
+    if ok {
+        Ok(tenant)
+    } else {
+        Err(Error::validation(
+            "tenant",
+            "must be common, organizations, consumers, a tenant id or a domain name",
+        ))
+    }
+}
+
+/// Braces in an endpoint URL: only `{tenant}`, only as a whole path segment, and only when declared (then it must
+/// be there).
+fn check_template(url: &str, tenant_declared: bool) -> std::result::Result<(), &'static str> {
+    const BRACES: [char; 2] = ['{', '}'];
+    if !url.contains(BRACES) {
+        return if tenant_declared {
+            Err("must contain {tenant}, which [oauth.configurable] declares")
+        } else {
+            Ok(())
+        };
+    }
+    if !tenant_declared {
+        return Err("has a placeholder that [oauth.configurable] does not declare");
+    }
+    const MISPLACED: &str = "may only contain {tenant}, as a whole path segment";
+    let rest = url.strip_prefix("https://").ok_or(MISPLACED)?;
+    // A backslash counts as a slash in the url crate: no second way to cut a path.
+    if rest.contains('\\') {
+        return Err(MISPLACED);
+    }
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (head, tail) = rest.split_at(end);
+    let mut segments = head.split('/');
+    let authority = segments.next().unwrap_or_default();
+    let segments: Vec<&str> = segments.collect();
+    if authority.contains(BRACES)
+        || tail.contains(BRACES)
+        || !segments.contains(&TENANT_PLACEHOLDER)
+        || segments
+            .iter()
+            .any(|s| *s != TENANT_PLACEHOLDER && s.contains(BRACES))
+    {
+        return Err(MISPLACED);
+    }
+    // The parsed path is the written one: no `..` or the like swallows the tenant.
+    let written = format!("/{}", segments.join("/")).replace(TENANT_PLACEHOLDER, TENANT_PROBE);
+    match url::Url::parse(&url.replace(TENANT_PLACEHOLDER, TENANT_PROBE)) {
+        Ok(parsed) if parsed.path() == written => Ok(()),
+        _ => Err(MISPLACED),
+    }
+}
+
+/// The app itself calls these addresses: `https://` and a public host name, like `allowed_hosts`.
+fn check_endpoint(provider_id: &str, url: &str) -> Result<()> {
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?']).next());
+    if host.is_none_or(|h| h.is_empty() || h.contains('@')) {
+        return Err(Error::validation(
+            "oauth",
+            format!("'{provider_id}': '{url}' is not an https:// URL"),
+        ));
+    }
+    let name = host
+        .and_then(|h| host_of_address(&format!("https://{h}")))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.is_empty() || is_internal_host(&name) {
+        return Err(Error::validation(
+            "oauth",
+            format!("'{provider_id}': '{url}' must name a public host, not a local or numeric address"),
+        ));
+    }
+    Ok(())
+}
+
+/// `template` with the tenant in it; refused unless it still leads to the template's host, with as many path
+/// segments.
+fn fill_tenant(template: &str, tenant: &str) -> std::result::Result<String, Unconfigured> {
+    let filled = template.replace(TENANT_PLACEHOLDER, tenant);
+    let parse = |u: &str| url::Url::parse(u).map_err(|_| Unconfigured);
+    let expected = parse(&template.replace(TENANT_PLACEHOLDER, TENANT_PROBE))?;
+    let actual = parse(&filled)?;
+    let segments = |u: &url::Url| u.path_segments().map(Iterator::count);
+    let same = actual.scheme() == "https"
+        && actual.username().is_empty()
+        && actual.password().is_none()
+        && actual.host_str() == expected.host_str()
+        && actual.port() == expected.port()
+        && segments(&actual) == segments(&expected)
+        && actual.query() == expected.query()
+        && actual.fragment() == expected.fragment();
+    same.then_some(filled).ok_or(Unconfigured)
+}
+
+impl OAuthProvider {
+    /// Whether the person may enter the client id.
+    pub fn client_id_configurable(&self) -> bool {
+        self.configurable.as_ref().is_some_and(|c| c.client_id)
+    }
+
+    /// The tenant declaration, if the URLs take one.
+    pub fn tenant_param(&self) -> Option<&TenantParam> {
+        self.configurable.as_ref().and_then(|c| c.tenant.as_ref())
+    }
+
+    /// Whether anything can be entered in the app.
+    pub fn is_configurable(&self) -> bool {
+        self.client_id_configurable() || self.tenant_param().is_some()
+    }
+
+    /// The client id in effect with `config`, if there is a usable one.
+    pub fn effective_client_id(&self, config: &OAuthConfig) -> Option<String> {
+        match &self.configurable {
+            Some(c) if c.client_id && !config.client_id.trim().is_empty() => {
+                validate_client_id(c.client_id_format, &config.client_id).ok()
+            }
+            _ => (!is_unset_client_id(&self.client_id)).then(|| self.client_id.clone()),
+        }
+    }
+
+    /// The tenant in effect with `config`, if the provider takes one and there is a usable one.
+    pub fn effective_tenant(&self, config: &OAuthConfig) -> Option<String> {
+        let param = self.tenant_param()?;
+        let entered = config.tenant.as_deref().filter(|t| !t.trim().is_empty());
+        validate_tenant(entered.or(param.default.as_deref())?).ok()
+    }
+
+    /// The provider to sign in with: the manifest's, with what the person entered filled in. Settings the manifest
+    /// does not (any more) make configurable are ignored.
+    pub fn resolve(&self, config: &OAuthConfig) -> std::result::Result<OAuthProvider, Unconfigured> {
+        let mut out = self.clone();
+        out.client_id = self.effective_client_id(config).ok_or(Unconfigured)?;
+        // A packaged secret belongs to the packaged client id.
+        if out.client_id != self.client_id {
+            out.client_secret = None;
+        }
+        if self.tenant_param().is_some() {
+            let tenant = self.effective_tenant(config).ok_or(Unconfigured)?;
+            out.auth_url = fill_tenant(&self.auth_url, &tenant)?;
+            out.token_url = fill_tenant(&self.token_url, &tenant)?;
+        }
+        Ok(out)
+    }
+
+    /// Checks what the person entered (empty means "the manifest's") and returns what to store.
+    pub fn check_config(&self, client_id: &str, tenant: Option<&str>) -> Result<OAuthConfig> {
+        let Some(configurable) = self.configurable.as_ref().filter(|_| self.is_configurable()) else {
+            return Err(Error::validation(
+                "provider_id",
+                "this account has nothing to set up",
+            ));
+        };
+        let client_id = match client_id.trim() {
+            "" if configurable.client_id && is_unset_client_id(&self.client_id) => {
+                return Err(Error::validation("client_id", "is required"))
+            }
+            "" => String::new(),
+            _ if !configurable.client_id => {
+                return Err(Error::validation(
+                    "client_id",
+                    "cannot be changed for this account",
+                ))
+            }
+            id => validate_client_id(configurable.client_id_format, id)?,
+        };
+        let tenant = match tenant.map(str::trim).filter(|t| !t.is_empty()) {
+            None if configurable.tenant.as_ref().is_some_and(|t| t.default.is_none()) => {
+                return Err(Error::validation("tenant", "is required"))
+            }
+            None => None,
+            Some(_) if configurable.tenant.is_none() => {
+                return Err(Error::validation("tenant", "this account takes no tenant"))
+            }
+            Some(t) => Some(validate_tenant(t)?),
+        };
+        let config = OAuthConfig { client_id, tenant };
+        self.resolve(&config)
+            .map_err(|Unconfigured| Error::validation("provider_id", "these values cannot be used"))?;
+        Ok(config)
+    }
 }
 
 /// One field of the addon's settings form. Values reach the addon as
@@ -573,36 +893,34 @@ impl AddonManifest {
             if !network {
                 return Err(Error::validation("oauth", "needs the network permission"));
             }
-            if p.name.trim().is_empty() || p.client_id.trim().is_empty() {
+            if p.name.trim().is_empty() || (p.client_id.trim().is_empty() && !p.client_id_configurable()) {
                 return Err(Error::validation(
                     "oauth",
                     format!("'{}': name and client_id must not be empty", p.id),
                 ));
             }
+            if let Some(default) = p.tenant_param().and_then(|t| t.default.as_deref()) {
+                if validate_tenant(default).is_err() {
+                    return Err(Error::validation(
+                        "oauth",
+                        format!("'{}': '{default}' is not a tenant", p.id),
+                    ));
+                }
+            }
+            if let Some(key) = p
+                .auth_params
+                .keys()
+                .find(|k| RESERVED_AUTH_PARAMS.iter().any(|r| k.eq_ignore_ascii_case(r)))
+            {
+                return Err(Error::validation(
+                    "oauth",
+                    format!("'{}': auth_params must not set '{key}'", p.id),
+                ));
+            }
             for url in [&p.auth_url, &p.token_url] {
-                let host = url
-                    .strip_prefix("https://")
-                    .and_then(|rest| rest.split(['/', '?']).next());
-                if host.is_none_or(|h| h.is_empty() || h.contains('@')) {
-                    return Err(Error::validation(
-                        "oauth",
-                        format!("'{}': '{url}' is not an https:// URL", p.id),
-                    ));
-                }
-                // The app itself calls these addresses: they must be public host names, like allowed_hosts.
-                let name = host
-                    .and_then(|h| host_of_address(&format!("https://{h}")))
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if name.is_empty() || is_internal_host(&name) {
-                    return Err(Error::validation(
-                        "oauth",
-                        format!(
-                            "'{}': '{url}' must name a public host, not a local or numeric address",
-                            p.id
-                        ),
-                    ));
-                }
+                check_template(url, p.tenant_param().is_some())
+                    .map_err(|why| Error::validation("oauth", format!("'{}': '{url}' {why}", p.id)))?;
+                check_endpoint(&p.id, &url.replace(TENANT_PLACEHOLDER, TENANT_PROBE))?;
             }
             if let Some(host) = &p.redirect_host {
                 if host != "127.0.0.1" && host != "localhost" {
@@ -697,6 +1015,30 @@ client_id = "123.apps.googleusercontent.com"
 scopes = ["https://www.googleapis.com/auth/calendar.readonly"]
 auth_params = { access_type = "offline", prompt = "consent" }
 "#;
+
+    #[test]
+    fn auth_params_cannot_set_the_flows_own_parameters() {
+        let with = |key: &str| EXAMPLE.replace("access_type = \"offline\"", &format!("{key} = \"x\""));
+        for key in RESERVED_AUTH_PARAMS {
+            for key in [key.to_string(), key.to_ascii_uppercase()] {
+                let err = AddonManifest::parse(&with(&key)).unwrap_err().to_string();
+                assert!(err.contains("auth_params"), "{key}: {err}");
+            }
+        }
+        for key in ["access_type", "prompt", "login_hint", "domain_hint"] {
+            let toml = with(key).replace(", prompt = \"consent\"", "");
+            assert!(AddonManifest::parse(&toml).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn auth_params_cannot_override_the_request_or_its_response() {
+        for key in ["request", "request_uri", "response_mode", "Response_Mode"] {
+            let toml = EXAMPLE.replace("access_type = \"offline\"", &format!("{key} = \"x\""));
+            let err = AddonManifest::parse(&toml).unwrap_err().to_string();
+            assert!(err.contains("auth_params"), "{key}: {err}");
+        }
+    }
 
     #[test]
     fn parses_a_full_manifest() {
@@ -848,6 +1190,180 @@ auth_params = { access_type = "offline", prompt = "consent" }
         assert_eq!(parse_version("1.10.0-beta"), Some((1, 10, 0)));
         assert!(parse_version("1.10.0") > parse_version("1.9.9"));
         assert_eq!(parse_version("1.2"), None);
+    }
+
+    /// A manifest with one provider; `extra` goes into its `[[oauth]]` table.
+    fn oauth_manifest(auth: &str, token: &str, extra: &str) -> Result<AddonManifest> {
+        AddonManifest::parse(&format!(
+            "id = \"com.example.poc\"\nname = \"p\"\nversion = \"1.0.0\"\nauthor = \"x\"\nwasm = \"a.wasm\"\npermissions = [\"network\"]\nallowed_hosts = [\"api.example.com\"]\n[[oauth]]\nid = \"p\"\nname = \"P\"\nauth_url = \"{auth}\"\ntoken_url = \"{token}\"\n{extra}\n"
+        ))
+    }
+
+    const AUTH: &str = "https://login.example.com/{tenant}/oauth2/authorize";
+    const TOKEN: &str = "https://login.example.com/{tenant}/oauth2/token";
+    const CONFIGURABLE: &str =
+        "client_id = \"\"\n[oauth.configurable]\nclient_id = true\ntenant = { default = \"common\" }";
+    const GUID: &str = "12345678-90ab-cdef-1234-567890abcdef";
+
+    #[test]
+    fn tenant_templates_resolve_and_survive_a_rewrite() {
+        let m = oauth_manifest(AUTH, TOKEN, CONFIGURABLE).unwrap();
+        let p = &m.oauth[0];
+        assert_eq!(p.resolve(&OAuthConfig::default()), Err(Unconfigured));
+        let config = p
+            .check_config(&GUID.to_uppercase(), Some(" Contoso.OnMicrosoft.com "))
+            .unwrap();
+        assert_eq!(config.client_id, GUID);
+        let resolved = p.resolve(&config).unwrap();
+        assert_eq!(resolved.client_id, GUID);
+        assert_eq!(
+            resolved.token_url,
+            "https://login.example.com/contoso.onmicrosoft.com/oauth2/token"
+        );
+        // No tenant entered: the default.
+        let resolved = p.resolve(&p.check_config(GUID, None).unwrap()).unwrap();
+        assert_eq!(
+            resolved.auth_url,
+            "https://login.example.com/common/oauth2/authorize"
+        );
+        // The app writes the manifest out again when it installs.
+        let rewritten = toml::to_string_pretty(&m).unwrap();
+        assert_eq!(AddonManifest::parse(&rewritten).unwrap(), m);
+        // Stored values that do not pass are not used.
+        for (client_id, tenant) in [("nope", None), (GUID, Some("a/b"))] {
+            let bad = OAuthConfig {
+                client_id: client_id.into(),
+                tenant: tenant.map(str::to_string),
+            };
+            assert_eq!(p.resolve(&bad), Err(Unconfigured), "{bad:?}");
+        }
+        assert!(p.check_config("", None).is_err());
+    }
+
+    #[test]
+    fn misplaced_or_undeclared_placeholders_are_refused() {
+        assert!(oauth_manifest(AUTH, TOKEN, CONFIGURABLE).is_ok());
+        for bad in [
+            "https://{tenant}.example.com/{tenant}/token",
+            "https://{tenant}/{tenant}/token",
+            "https://login.example.com:{tenant}/{tenant}/token",
+            "{tenant}://login.example.com/{tenant}/token",
+            "https://login.example.com/x-{tenant}/token",
+            "https://login.example.com/{tenant}x/token",
+            "https://login.example.com/token?t={tenant}",
+            "https://login.example.com/{tenant}/token#{tenant}",
+            "https://login.example.com/{tenant}/{other}",
+            "https://login.example.com/{tenant}/{tenant",
+            "https://login.example.com/{tenant}/../token",
+            "https://login.example.com\\\\{tenant}/token",
+            "https://login.example.com/token",
+            "https://localhost/{tenant}/token",
+        ] {
+            assert!(oauth_manifest(AUTH, bad, CONFIGURABLE).is_err(), "{bad}");
+            assert!(oauth_manifest(bad, TOKEN, CONFIGURABLE).is_err(), "{bad}");
+        }
+        // Not declared.
+        assert!(oauth_manifest(AUTH, TOKEN, "client_id = \"c\"").is_err());
+        assert!(oauth_manifest(
+            "https://login.example.com/{other}/a",
+            "https://login.example.com/t",
+            "client_id = \"c\""
+        )
+        .is_err());
+        // An empty client id needs the person to be able to enter one; a default tenant must be one.
+        let plain = "https://login.example.com/t";
+        assert!(oauth_manifest(plain, plain, "client_id = \"\"").is_err());
+        assert!(oauth_manifest(plain, plain, "").is_err());
+        assert!(oauth_manifest(plain, plain, "[oauth.configurable]\nclient_id = true").is_ok());
+        assert!(oauth_manifest(AUTH, TOKEN, &CONFIGURABLE.replace("common", "a/b")).is_err());
+        assert!(oauth_manifest(plain, plain, "[oauth.configurable]\nclient_id = true\nother = 1").is_err());
+    }
+
+    #[test]
+    fn only_tenants_that_stay_one_path_segment_are_accepted() {
+        for good in [
+            "common",
+            "Organizations",
+            "consumers",
+            GUID,
+            "contoso.com",
+            " a-b.onmicrosoft.com ",
+        ] {
+            assert!(validate_tenant(good).is_ok(), "{good}");
+        }
+        let long = format!("{}com", "abcdefghi.".repeat(26));
+        let label = format!("{}.com", "a".repeat(64));
+        for bad in [
+            "",
+            "contoso",
+            "a/b",
+            "a.b/c",
+            "..",
+            ".",
+            "a..b",
+            ".a.com",
+            "a.com.",
+            "%2f",
+            "a%2fb.com",
+            "x?y",
+            "x#",
+            "a.com?x",
+            "a.com#",
+            "@h",
+            "a@h.com",
+            "a.com:1",
+            "a\\b.com",
+            "a b.com",
+            "-a.com",
+            "a-.com",
+            "{tenant}",
+            "bücher.de",
+            "\u{212A}.com",
+            &long,
+            &label,
+        ] {
+            assert!(validate_tenant(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_ids_follow_their_format() {
+        use ClientIdFormat::{Token, Uuid};
+        assert_eq!(validate_client_id(Uuid, &format!(" {GUID} ")).unwrap(), GUID);
+        for bad in [
+            "",
+            NIL_UUID,
+            "123",
+            &GUID[1..],
+            &GUID.replace('-', ""),
+            &format!("{GUID}0"),
+        ] {
+            assert!(validate_client_id(Uuid, bad).is_err(), "{bad}");
+        }
+        for good in ["abc", "123.apps.googleusercontent.com", "A_b-c", &"x".repeat(128)] {
+            assert_eq!(validate_client_id(Token, good).unwrap(), good);
+        }
+        for bad in ["", NIL_UUID, "a b", "a&b", "a/b", "ä", &"x".repeat(129)] {
+            assert!(validate_client_id(Token, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn providers_without_configuration_resolve_unchanged() {
+        let m = AddonManifest::parse(EXAMPLE).unwrap();
+        let p = &m.oauth[0];
+        assert_eq!(p.resolve(&OAuthConfig::default()).as_ref(), Ok(p));
+        // What was stored for it is ignored.
+        let stray = OAuthConfig {
+            client_id: GUID.into(),
+            tenant: Some("contoso.com".into()),
+        };
+        assert_eq!(p.resolve(&stray).as_ref(), Ok(p));
+        assert!(p.check_config(GUID, None).is_err());
+        // The all-zero placeholder is no client id.
+        let plain = "https://login.example.com/t";
+        let nil = oauth_manifest(plain, plain, &format!("client_id = \"{NIL_UUID}\"")).unwrap();
+        assert_eq!(nil.oauth[0].resolve(&OAuthConfig::default()), Err(Unconfigured));
     }
 
     /// Keeps `addon.schema.json` in sync with the Rust types; CI fails if

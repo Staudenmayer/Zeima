@@ -6,6 +6,7 @@
 //! account is filed in the keychain under a fixed pseudo-addon id. The
 //! refresh token never leaves the keychain; access tokens live in memory.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -16,8 +17,8 @@ use zeima_core::addon::OAuthProvider;
 
 use crate::addons::{Addons, HostServices};
 use crate::commands::{CmdError, CmdResult};
-use crate::oauth;
-use crate::secrets::{entry_name, Keychain, SecretStore};
+use crate::oauth::{self, TokenCache};
+use crate::secrets::{entry_name, Keychain, Secrets};
 use crate::state::AppState;
 
 /// Keychain namespace and token-cache key of the account.
@@ -153,6 +154,7 @@ pub fn provider(discovery: &Discovery, oidc: &OidcConfig) -> OAuthProvider {
             .to_vec(),
         auth_params: Default::default(),
         redirect_host: Some("127.0.0.1".into()),
+        configurable: None,
     }
 }
 
@@ -232,6 +234,7 @@ fn access_token_blocking(services: &HostServices, server: &str, now: i64) -> Res
     oauth::access_token(
         ACCOUNT_ID,
         &provider(&discovery, &oidc),
+        &oauth::Grant::Account,
         services.secrets.as_ref(),
         &services.post_form,
         &services.tokens,
@@ -354,6 +357,7 @@ pub async fn account_sign_in(
     let result = oauth::connect(
         ACCOUNT_ID,
         &provider,
+        &oauth::Grant::Account,
         services.secrets.clone(),
         services.post_form.clone(),
         &services.tokens,
@@ -365,7 +369,7 @@ pub async fn account_sign_in(
     .await;
     addons.end_sign_in(ACCOUNT_ID);
     match result {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(e) if e == "cancelled" => return Err(err("cancelled", e)),
         Err(e) => return Err(err("oauth", e)),
     }
@@ -382,13 +386,15 @@ pub async fn account_cancel(addons: State<'_, Addons>) -> CmdResult<()> {
 }
 
 async fn sign_out_inner(addons: &Addons) -> CmdResult<()> {
-    let name = entry_name(ACCOUNT_ID, &oauth::secret_name(PROVIDER_ID));
-    tauri::async_runtime::spawn_blocking(move || Keychain.delete(&name))
+    revoke_grant(addons.tokens.clone(), Arc::new(Keychain)).await
+}
+
+/// Deletes the account's grant so that a refresh or sign-in still running cannot store it again.
+async fn revoke_grant(tokens: Arc<TokenCache>, secrets: Secrets) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || tokens.revoke(ACCOUNT_ID, PROVIDER_ID, secrets.as_ref()))
         .await
         .map_err(|e| err("io", e))?
-        .map_err(|e| err("keychain", e))?;
-    addons.tokens.forget(ACCOUNT_ID, Some(PROVIDER_ID));
-    Ok(())
+        .map_err(|e| err("keychain", e))
 }
 
 /// Forgets the sign-in on this device. The server session stays until it
@@ -433,6 +439,7 @@ pub(crate) async fn current_token(app: &AppHandle) -> Result<Option<(String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::SecretStore;
 
     #[test]
     fn server_addresses_are_normalized() {
@@ -518,6 +525,43 @@ mod tests {
         let user = user_from_token(&jwt(r#"{"sub":"u1","preferred_username":"ada"}"#)).unwrap();
         assert_eq!(user.name.as_deref(), Some("ada"));
         assert_eq!(user.email, None);
+    }
+
+    #[tokio::test]
+    async fn signing_out_during_a_refresh_leaves_no_token() {
+        let store = Arc::new(crate::secrets::MemorySecrets::default());
+        let entry = entry_name(ACCOUNT_ID, &oauth::secret_name(PROVIDER_ID));
+        store.set(&entry, "rt-1").unwrap();
+        let tokens = Arc::new(TokenCache::default());
+        let (started, wait) = std::sync::mpsc::channel();
+        let post: oauth::PostForm = Arc::new(move |_, _| {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            Ok((200, r#"{"access_token":"at","refresh_token":"rt-2"}"#.to_string()))
+        });
+        let (cache, secrets) = (tokens.clone(), store.clone());
+        let refresh = std::thread::spawn(move || {
+            let p = OAuthProvider {
+                id: PROVIDER_ID.into(),
+                name: "Zeima".into(),
+                auth_url: "https://login.example.com/a".into(),
+                token_url: "https://login.example.com/t".into(),
+                client_id: "zeima-desktop".into(),
+                client_secret: None,
+                scopes: Vec::new(),
+                auth_params: Default::default(),
+                redirect_host: None,
+                configurable: None,
+            };
+            let grant = oauth::Grant::Account;
+            oauth::access_token(ACCOUNT_ID, &p, &grant, secrets.as_ref(), &post, &cache, 0).unwrap();
+        });
+        wait.recv().unwrap();
+        revoke_grant(tokens.clone(), store.clone()).await.unwrap();
+        refresh.join().unwrap();
+        assert_eq!(store.get(&entry).unwrap(), None);
+        // A sign-in started before stores nothing.
+        assert_eq!(tokens.revocations(ACCOUNT_ID, PROVIDER_ID), 1);
     }
 
     #[test]

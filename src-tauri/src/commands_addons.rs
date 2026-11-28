@@ -1,25 +1,26 @@
 //! Addon management, connected accounts, addon report exports, timeline
 //! items and quick-switch suggestions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use zeima_addon_sdk as sdk;
-use zeima_core::addon::{AddonManifest, SettingType};
+use zeima_core::addon::{AddonManifest, OAuthConfig, OAuthProvider, SettingType};
 use zeima_core::addon_sig::SignatureCheck;
 use zeima_core::report::ReportQuery;
-use zeima_core::AddonRecord;
+use zeima_core::{AddonRecord, Core};
 
 use crate::addons::{addons_dir, read_manifest, Addons, HostServices, MANIFEST_FILE};
 use crate::commands::{CmdError, CmdResult};
 use crate::commands_report::{ask_save_path, write_file};
-use crate::oauth;
-use crate::secrets::{entry_name, Keychain, SecretStore};
+use crate::oauth::{self, AddonProvider, Binding, TokenCache};
+use crate::secrets::{entry_name, Keychain, Secrets};
 use crate::state::AppState;
 
 /// Largest accepted WASM module.
@@ -35,6 +36,8 @@ pub struct AddonInfo {
     pub error: Option<String>,
     /// `[[oauth]]` providers with a connected account.
     pub connected: Vec<String>,
+    /// An `[[oauth]]` provider lacks a client id or tenant, so it cannot be connected yet.
+    pub needs_setup: bool,
     /// Who made it, as far as the app can tell.
     pub signature: SignatureCheck,
     /// Why an organization the person belongs to does not let it run (and it is not running).
@@ -103,7 +106,15 @@ async fn info(app: &AppHandle, addons: &Addons, record: AddonRecord) -> AddonInf
         .map(crate::registry::installed_signature)
         .unwrap_or_else(SignatureCheck::unsigned);
     let blocked = addons.blocked(&record.id, &signature);
+    let accounts = core.addon_oauth_config(&record.id).await.unwrap_or_default();
+    let needs_setup = manifest.as_ref().is_some_and(|m| {
+        m.oauth.iter().any(|p| {
+            let config = accounts.get(&p.id).cloned().unwrap_or_default();
+            p.resolve(&config).is_err()
+        })
+    });
     AddonInfo {
+        needs_setup,
         signature,
         blocked,
         connected,
@@ -331,10 +342,19 @@ fn consent_text(
         .oauth
         .iter()
         .filter_map(|p| {
-            p.token_url
+            let host = p
+                .token_url
                 .strip_prefix("https://")
-                .and_then(|r| r.split(['/', '?']).next())
-                .map(|h| format!("{} ({})", safe(&p.name), safe(h)))
+                .and_then(|r| r.split(['/', '?']).next())?;
+            let mut line = format!("{} ({})", safe(&p.name), safe(host));
+            if p.client_id_configurable() {
+                line.push_str(if de {
+                    "\n    Die App-Registrierung gibst du nach der Installation selbst ein."
+                } else {
+                    "\n    The app registration is entered by you after installing."
+                });
+            }
+            Some(line)
         })
         .collect();
     text.push_str(if de {
@@ -376,26 +396,29 @@ fn consent_text(
     text
 }
 
-/// The native yes/no. `false` for no (or if the window cannot be shown).
-async fn ask_consent(app: &AppHandle, text: String, de: bool) -> bool {
+/// A native yes/no. `false` for no (or if the window cannot be shown).
+async fn ask_native(app: &AppHandle, title: &str, text: String, yes: &str, no: &str) -> bool {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .message(text)
-        .title(if de {
-            "Addon installieren?"
-        } else {
-            "Install addon?"
-        })
+        .title(title)
         .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            (if de { "Installieren" } else { "Install" }).into(),
-            (if de { "Abbrechen" } else { "Cancel" }).into(),
-        ))
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
         .show(move |yes| {
             let _ = tx.send(yes);
         });
     rx.await.unwrap_or(false)
+}
+
+/// The install question.
+async fn ask_consent(app: &AppHandle, text: String, de: bool) -> bool {
+    let (title, yes, no) = if de {
+        ("Addon installieren?", "Installieren", "Abbrechen")
+    } else {
+        ("Install addon?", "Install", "Cancel")
+    };
+    ask_native(app, title, text, yes, no).await
 }
 
 fn manifest_toml(manifest: &AddonManifest) -> Result<String, CmdError> {
@@ -553,6 +576,10 @@ pub(crate) async fn install_package(
         .core
         .save_addon(&manifest.id, &manifest.version, &manifest.permissions)
         .await?;
+    if let Some(old) = &old_manifest {
+        let services = HostServices::for_app(app);
+        revoke_changed_accounts(&state.core, &services.tokens, &services.secrets, old, &manifest).await?;
+    }
     let mut record = state.core.set_addon_enabled(&manifest.id, true).await?;
     // Values that were only the previous version's defaults are not the person's choice (they could name a private
     // host once the default changes).
@@ -562,7 +589,7 @@ pub(crate) async fn install_package(
             record = state.core.set_addon_settings(&manifest.id, &kept).await?;
         }
     }
-    addons.reload(app, &record);
+    addons.reload(app, &record).await;
     Ok(info(app, addons, record).await)
 }
 
@@ -591,7 +618,7 @@ pub async fn addon_set_enabled(
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
     let record = state.core.set_addon_enabled(&id, enabled).await?;
-    addons.reload(&app, &record);
+    addons.reload(&app, &record).await;
     Ok(info(&app, &addons, record).await)
 }
 
@@ -640,7 +667,7 @@ pub async fn addon_save_settings(
         clean.insert(field.key.clone(), value);
     }
     let record = state.core.set_addon_settings(&id, &clean).await?;
-    addons.reload(&app, &record);
+    addons.reload(&app, &record).await;
     Ok(info(&app, &addons, record).await)
 }
 
@@ -656,25 +683,148 @@ pub async fn addon_uninstall(
     ensure_addon_id(&id)?;
     addons.unload(&id);
     addons.cancel_sign_in(&id);
-    addons.tokens.forget(&id, None);
-    let entries: Vec<String> = state
-        .core
-        .addon_secret_names(&id)
-        .await?
-        .iter()
-        .map(|name| entry_name(&id, name))
-        .collect();
+    let dir = addons_dir(&app).map_err(io_err)?.join(&id);
+    // A damaged manifest must not stop the uninstall; the recorded names are deleted then.
+    let declared = read_manifest(&dir).map(|m| m.oauth).unwrap_or_default();
+    let services = HostServices::for_app(&app);
+    delete_secrets(&state.core, &services.tokens, &services.secrets, &id, &declared).await?;
+    state.core.delete_addon(&id).await?;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// Deletes the add-on's keychain entries. Accounts, declared or only recorded, are revoked: a refresh or sign-in
+/// still running must not store a token afterwards, where a later add-on with the same id would find it.
+async fn delete_secrets(
+    core: &Core,
+    tokens: &Arc<TokenCache>,
+    secrets: &Secrets,
+    id: &str,
+    declared: &[OAuthProvider],
+) -> CmdResult<()> {
+    let mut accounts: BTreeSet<String> = declared.iter().map(|p| p.id.clone()).collect();
+    let mut entries = Vec::new();
+    for name in core.addon_secret_names(id).await? {
+        match name.strip_prefix("oauth:") {
+            Some(provider_id) => {
+                accounts.insert(provider_id.to_string());
+            }
+            None => entries.push(entry_name(id, &name)),
+        }
+    }
+    let (tokens, secrets, id) = (tokens.clone(), secrets.clone(), id.to_string());
     tauri::async_runtime::spawn_blocking(move || {
-        for entry in entries {
-            if let Err(e) = Keychain.delete(&entry) {
+        for provider_id in accounts {
+            if let Err(e) = tokens.revoke(&id, &provider_id, secrets.as_ref()) {
                 eprintln!("{e}");
             }
         }
+        for entry in entries {
+            if let Err(e) = secrets.delete(&entry) {
+                eprintln!("{e}");
+            }
+        }
+        tokens.forget(&id, None);
     })
     .await
-    .map_err(io_err)?;
-    state.core.delete_addon(&id).await?;
-    let _ = std::fs::remove_dir_all(addons_dir(&app).map_err(io_err)?.join(&id));
+    .map_err(io_err)
+}
+
+/// Signs out the accounts whose app registration an update changed.
+async fn revoke_changed_accounts(
+    core: &Core,
+    tokens: &Arc<TokenCache>,
+    secrets: &Secrets,
+    old: &AddonManifest,
+    new: &AddonManifest,
+) -> CmdResult<()> {
+    let config = core.addon_oauth_config(&new.id).await?;
+    for before in &old.oauth {
+        let Some(after) = new.oauth.iter().find(|p| p.id == before.id) else {
+            continue;
+        };
+        let entered = config.get(&before.id).cloned().unwrap_or_default();
+        let binding = |p: &OAuthProvider| p.resolve(&entered).ok().map(|p| Binding::of(&p));
+        let was = binding(before);
+        if was.is_none() || was == binding(after) {
+            continue;
+        }
+        // The install goes on if the keychain refuses: the old token is not used with the new registration.
+        match disconnect_account(core, tokens, secrets, &new.id, &before.id).await {
+            Err(e) if e.code == "keychain" => eprintln!("{}", e.message),
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+/// Revokes an account's grant and records it as not connected.
+async fn disconnect_account(
+    core: &Core,
+    tokens: &Arc<TokenCache>,
+    secrets: &Secrets,
+    id: &str,
+    provider_id: &str,
+) -> CmdResult<()> {
+    let (tokens, secrets) = (tokens.clone(), secrets.clone());
+    let (addon, account) = (id.to_string(), provider_id.to_string());
+    tauri::async_runtime::spawn_blocking(move || tokens.revoke(&addon, &account, secrets.as_ref()))
+        .await
+        .map_err(io_err)?
+        .map_err(|e| CmdError::other("keychain", e))?;
+    core.set_addon_secret_name(id, &oauth::secret_name(provider_id), false)
+        .await?;
+    Ok(())
+}
+
+/// Records a finished sign-in as connected, if it is still wanted: the add-on is installed, still signs in with the
+/// app registration the sign-in used, and the account was not revoked meanwhile (`revocations`, from
+/// [`oauth::connect`]). Otherwise the grant is removed and the sign-in counts as cancelled.
+async fn finish_sign_in(
+    core: &Core,
+    tokens: &Arc<TokenCache>,
+    secrets: &Secrets,
+    dir: &std::path::Path,
+    id: &str,
+    signed_in: &OAuthProvider,
+    revocations: u64,
+) -> CmdResult<()> {
+    let cancelled = || CmdError::other("cancelled", "the account changed during the sign-in");
+    let name = oauth::secret_name(&signed_in.id);
+    let mut current = None;
+    if core.get_addon(id).await.is_ok() {
+        if let Some(declared) = read_manifest(dir)
+            .ok()
+            .and_then(|m| m.oauth.into_iter().find(|p| p.id == signed_in.id))
+        {
+            let config = core
+                .addon_oauth_config(id)
+                .await?
+                .remove(&signed_in.id)
+                .unwrap_or_default();
+            current = declared.resolve(&config).ok().map(|p| Binding::of(&p));
+        }
+    }
+    if current != Some(Binding::of(signed_in)) {
+        let (tokens, secrets) = (tokens.clone(), secrets.clone());
+        let (addon, account) = (id.to_string(), signed_in.id.clone());
+        let revoked = tauri::async_runtime::spawn_blocking(move || {
+            tokens.revoke_unless_revoked_since(&addon, &account, revocations, secrets.as_ref())
+        })
+        .await
+        .map_err(io_err)?
+        .map_err(|e| CmdError::other("keychain", e))?;
+        if revoked {
+            core.set_addon_secret_name(id, &name, false).await?;
+        }
+        return Err(cancelled());
+    }
+    core.set_addon_secret_name(id, &name, true).await?;
+    // Revoked while this was being recorded: whoever did that may have been done before.
+    if tokens.revocations(id, &signed_in.id) != revocations {
+        core.set_addon_secret_name(id, &name, false).await?;
+        return Err(cancelled());
+    }
     Ok(())
 }
 
@@ -682,23 +832,43 @@ pub async fn addon_uninstall(
 // Connected accounts (`[[oauth]]`)
 // --------------------------------------------------------------------------
 
-fn find_provider(
+/// The providers the loaded add-on's manifest declares.
+fn declared_providers(addons: &Addons, id: &str) -> Result<Vec<OAuthProvider>, CmdError> {
+    Ok(addons
+        .manifest(id)
+        .ok_or_else(|| invalid("the addon is not enabled"))?
+        .oauth)
+}
+
+/// The provider of a loaded add-on with the person's settings filled in; `oauth_not_configured` while it lacks
+/// some.
+async fn find_provider(
+    state: &AppState,
     addons: &Addons,
     id: &str,
     provider_id: &str,
-) -> Result<zeima_core::addon::OAuthProvider, CmdError> {
-    let providers = addons
-        .manifest(id)
-        .ok_or_else(|| invalid("the addon is not enabled"))?
-        .oauth;
-    provider_of(providers, provider_id)
+) -> Result<AddonProvider, CmdError> {
+    let declared = provider_of(declared_providers(addons, id)?, provider_id)?;
+    let config = state
+        .core
+        .addon_oauth_config(id)
+        .await?
+        .remove(provider_id)
+        .unwrap_or_default();
+    resolved(&declared, &config)
+}
+
+fn resolved(declared: &OAuthProvider, config: &OAuthConfig) -> Result<AddonProvider, CmdError> {
+    AddonProvider::resolve(declared, config).ok_or_else(|| {
+        CmdError::other(
+            "oauth_not_configured",
+            format!("{} is not set up yet", declared.name),
+        )
+    })
 }
 
 /// The provider the manifest declares under `provider_id`.
-fn provider_of(
-    providers: Vec<zeima_core::addon::OAuthProvider>,
-    provider_id: &str,
-) -> Result<zeima_core::addon::OAuthProvider, CmdError> {
+fn provider_of(providers: Vec<OAuthProvider>, provider_id: &str) -> Result<OAuthProvider, CmdError> {
     providers
         .into_iter()
         .find(|p| p.id == provider_id)
@@ -746,7 +916,8 @@ pub async fn addon_oauth_connect(
     provider_id: String,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
-    let provider = find_provider(&addons, &id, &provider_id)?;
+    let account = find_provider(&state, &addons, &id, &provider_id).await?;
+    let provider = account.provider;
     let services = HostServices::for_app(&app);
     let cancel = addons.begin_sign_in(&id);
     let pages = sign_in_pages(state.settings().language());
@@ -754,6 +925,7 @@ pub async fn addon_oauth_connect(
     let result = oauth::connect(
         &id,
         &provider,
+        &account.grant,
         services.secrets.clone(),
         services.addon_post_form.clone(),
         &services.tokens,
@@ -764,15 +936,22 @@ pub async fn addon_oauth_connect(
     )
     .await;
     addons.end_sign_in(&id);
-    match result {
-        Ok(()) => {}
+    let revocations = match result {
+        Ok(revocations) => revocations,
         Err(e) if e == "cancelled" => return Err(CmdError::other("cancelled", e)),
         Err(e) => return Err(CmdError::other("oauth", format!("{}: {e}", provider.name))),
-    }
-    state
-        .core
-        .set_addon_secret_name(&id, &oauth::secret_name(&provider.id), true)
-        .await?;
+    };
+    let dir = addons_dir(&app).map_err(io_err)?.join(&id);
+    finish_sign_in(
+        &state.core,
+        &services.tokens,
+        &services.secrets,
+        &dir,
+        &id,
+        &provider,
+        revocations,
+    )
+    .await?;
     // Sync right away instead of at the next interval.
     addons.tick_soon(&id);
     let record = state.core.get_addon(&id).await?;
@@ -800,18 +979,236 @@ pub async fn addon_oauth_disconnect(
     provider_id: String,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
-    find_provider(&addons, &id, &provider_id)?;
-    let name = oauth::secret_name(&provider_id);
-    let entry = entry_name(&id, &name);
-    tauri::async_runtime::spawn_blocking(move || Keychain.delete(&entry))
-        .await
-        .map_err(io_err)?
-        .map_err(|e| CmdError::other("keychain", e))?;
-    addons.tokens.forget(&id, Some(&provider_id));
-    state.core.set_addon_secret_name(&id, &name, false).await?;
+    // Also while not set up: an earlier grant can still be there.
+    provider_of(declared_providers(&addons, &id)?, &provider_id)?;
+    let services = HostServices::for_app(&app);
+    disconnect_account(
+        &state.core,
+        &services.tokens,
+        &services.secrets,
+        &id,
+        &provider_id,
+    )
+    .await?;
     let record = state.core.get_addon(&id).await?;
     crate::background::timeline_changed(&app);
     Ok(info(&app, &addons, record).await)
+}
+
+// --------------------------------------------------------------------------
+// The app registration of a connected account (`[oauth.configurable]`)
+// --------------------------------------------------------------------------
+
+/// Where the values in effect come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthConfigSource {
+    /// Entered in the app.
+    User,
+    /// The package's own.
+    Packaged,
+    /// There are none.
+    None,
+}
+
+/// A provider's app registration as it is in effect.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonOAuthSetup {
+    pub provider_id: String,
+    pub name: String,
+    /// Empty if there is none.
+    pub client_id: String,
+    pub tenant: Option<String>,
+    pub source: OAuthConfigSource,
+    pub tenant_supported: bool,
+    pub client_id_configurable: bool,
+    /// It can be connected.
+    pub configured: bool,
+}
+
+fn oauth_setup(provider: &OAuthProvider, config: &OAuthConfig) -> AddonOAuthSetup {
+    let configured = provider.resolve(config).is_ok();
+    let entered = (provider.client_id_configurable() && !config.client_id.is_empty())
+        || (provider.tenant_param().is_some() && config.tenant.is_some());
+    AddonOAuthSetup {
+        provider_id: provider.id.clone(),
+        name: provider.name.clone(),
+        client_id: provider.effective_client_id(config).unwrap_or_default(),
+        tenant: provider.effective_tenant(config),
+        source: if entered {
+            OAuthConfigSource::User
+        } else if configured {
+            OAuthConfigSource::Packaged
+        } else {
+            OAuthConfigSource::None
+        },
+        tenant_supported: provider.tenant_param().is_some(),
+        client_id_configurable: provider.client_id_configurable(),
+        configured,
+    }
+}
+
+/// The manifest of an installed add-on (enabled or not).
+async fn installed_manifest(app: &AppHandle, state: &AppState, id: &str) -> CmdResult<AddonManifest> {
+    state.core.get_addon(id).await?;
+    read_manifest(&addons_dir(app).map_err(io_err)?.join(id)).map_err(invalid)
+}
+
+/// The app registration of each of the add-on's accounts.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_oauth_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<AddonOAuthSetup>> {
+    ensure_addon_id(&id)?;
+    let manifest = installed_manifest(&app, &state, &id).await?;
+    let config = state.core.addon_oauth_config(&id).await?;
+    Ok(manifest
+        .oauth
+        .iter()
+        .map(|p| oauth_setup(p, &config.get(&p.id).cloned().unwrap_or_default()))
+        .collect())
+}
+
+/// The words of the native question before an app registration changes: where sign-ins will go.
+fn oauth_config_text(
+    addon_name: &str,
+    provider: &OAuthProvider,
+    config: &OAuthConfig,
+    reset: bool,
+    de: bool,
+) -> String {
+    use zeima_core::addon::display_safe as safe;
+    let none = if de { "(keine)" } else { "(none)" };
+    let client_id = provider
+        .effective_client_id(config)
+        .map(|c| safe(&c).chars().take(128).collect::<String>())
+        .unwrap_or_else(|| none.into());
+    let intro = match (reset, de) {
+        (false, false) => "Change the app registration this add-on signs in with to:",
+        (false, true) => "Die App-Registrierung, mit der sich dieses Addon anmeldet, ändern auf:",
+        (true, false) => "Remove the app registration you entered. The add-on then uses:",
+        (true, true) => "Die eingegebene App-Registrierung entfernen. Das Addon verwendet dann:",
+    };
+    let mut text = format!(
+        "{} — {}\n\n{intro}\n  • {}: {client_id}",
+        safe(addon_name),
+        safe(&provider.name),
+        if de { "Client-ID" } else { "Client ID" },
+    );
+    if provider.tenant_param().is_some() {
+        let tenant = provider.effective_tenant(config).unwrap_or_else(|| none.into());
+        text.push_str(&format!(
+            "\n  • {}: {tenant}",
+            if de { "Mandant (Tenant)" } else { "Tenant" }
+        ));
+    }
+    text.push_str(if de {
+        "\n\nDas verbundene Konto wird abgemeldet."
+    } else {
+        "\n\nThe connected account is signed out."
+    });
+    text
+}
+
+/// Asks the person, then stores (`entered`) or removes (`None`) a provider's app registration, signs its account
+/// out and reloads the add-on.
+async fn change_oauth_config(
+    app: &AppHandle,
+    state: &AppState,
+    addons: &Addons,
+    id: &str,
+    provider_id: &str,
+    entered: Option<(String, Option<String>)>,
+) -> CmdResult<AddonInfo> {
+    ensure_addon_id(id)?;
+    let manifest = installed_manifest(app, state, id).await?;
+    let provider = provider_of(manifest.oauth.clone(), provider_id)?;
+    if !provider.is_configurable() {
+        return Err(invalid("this account has nothing to set up"));
+    }
+    let config = match &entered {
+        Some((client_id, tenant)) => Some(provider.check_config(client_id, tenant.as_deref())?),
+        None => None,
+    };
+    // Asked by the app itself: the app registration decides who receives the sign-in, so a web view that was
+    // tampered with must not change it on its own.
+    let de = state.settings().language() == "de";
+    let text = oauth_config_text(
+        &manifest.name,
+        &provider,
+        &config.clone().unwrap_or_default(),
+        config.is_none(),
+        de,
+    );
+    let (title, yes, no) = if de {
+        ("App-Registrierung ändern?", "Ändern", "Abbrechen")
+    } else {
+        ("Change app registration?", "Change", "Cancel")
+    };
+    if !ask_native(app, title, text, yes, no).await {
+        return Err(CmdError::other("cancelled", "not changed"));
+    }
+    state
+        .core
+        .set_addon_oauth_config(id, provider_id, config.as_ref())
+        .await?;
+    let tokens = addons.tokens.clone();
+    let (addon, account) = (id.to_string(), provider_id.to_string());
+    let revoked = tauri::async_runtime::spawn_blocking(move || tokens.revoke(&addon, &account, &Keychain))
+        .await
+        .map_err(io_err)?;
+    addons.cancel_sign_in(id);
+    let record = state.core.get_addon(id).await?;
+    // Even if the keychain failed: the old token is bound to the old values and is not used with the new ones.
+    addons.reload(app, &record).await;
+    revoked.map_err(|e| CmdError::other("keychain", e))?;
+    state
+        .core
+        .set_addon_secret_name(id, &oauth::secret_name(provider_id), false)
+        .await?;
+    crate::background::timeline_changed(app);
+    Ok(info(app, addons, record).await)
+}
+
+/// Sets the app registration an account signs in with, after the person confirms it. An empty client id or tenant
+/// means the package's own. Signs the account out.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_oauth_configure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    provider_id: String,
+    client_id: String,
+    tenant: Option<String>,
+) -> CmdResult<AddonInfo> {
+    change_oauth_config(
+        &app,
+        &state,
+        &addons,
+        &id,
+        &provider_id,
+        Some((client_id, tenant)),
+    )
+    .await
+}
+
+/// Removes what was entered for an account, after the person confirms it. Signs the account out.
+#[tauri::command]
+#[specta::specta]
+pub async fn addon_oauth_reset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addons: State<'_, Addons>,
+    id: String,
+    provider_id: String,
+) -> CmdResult<AddonInfo> {
+    change_oauth_config(&app, &state, &addons, &id, &provider_id, None).await
 }
 
 // --------------------------------------------------------------------------
@@ -1159,6 +1556,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn app_registration_questions_name_what_changes() {
+        let manifest = AddonManifest::parse(
+            "id = \"dev.example.demo\"\nname = \"Demo\"\nversion = \"2.0.0\"\nauthor = \"Example\"\nwasm = \"demo.wasm\"\npermissions = [\"network\"]\nallowed_hosts = [\"api.example.com\"]\n[[oauth]]\nid = \"ms\"\nname = \"Microsoft\"\nauth_url = \"https://login.example.com/{tenant}/a\"\ntoken_url = \"https://login.example.com/{tenant}/t\"\n[oauth.configurable]\nclient_id = true\ntenant = { default = \"common\" }\n",
+        )
+        .unwrap();
+        let install = consent_text(&manifest, &SignatureCheck::unsigned(), None, false);
+        assert!(install.contains(
+            "Microsoft (login.example.com)\n    The app registration is entered by you after installing."
+        ));
+        assert!(consent_text(&manifest, &SignatureCheck::unsigned(), None, true)
+            .contains("Die App-Registrierung gibst du nach der Installation selbst ein."));
+
+        let provider = &manifest.oauth[0];
+        let id = "12345678-90ab-cdef-1234-567890abcdef";
+        let config = provider.check_config(id, Some("contoso.com")).unwrap();
+        let text = oauth_config_text(&manifest.name, provider, &config, false, false);
+        for part in [
+            "Demo — Microsoft",
+            &format!("Client ID: {id}"),
+            "Tenant: contoso.com",
+            "signed out",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let reset = oauth_config_text(&manifest.name, provider, &OAuthConfig::default(), true, true);
+        assert!(reset.contains("Client-ID: (keine)") && reset.contains("(Tenant): common"));
+
+        let setup = oauth_setup(provider, &OAuthConfig::default());
+        assert!(!setup.configured && setup.source == OAuthConfigSource::None);
+        assert_eq!(setup.tenant.as_deref(), Some("common"));
+        let setup = oauth_setup(provider, &config);
+        assert!(setup.configured && setup.source == OAuthConfigSource::User);
+        assert_eq!(
+            resolved(provider, &OAuthConfig::default()).unwrap_err().code,
+            "oauth_not_configured"
+        );
+    }
+
     /// A manifest cannot add lines (or reorder them) in the question the person answers.
     #[test]
     fn a_long_host_list_is_cut_in_the_question() {
@@ -1252,6 +1688,219 @@ mod tests {
         for f in [path, path2, path3] {
             let _ = std::fs::remove_file(f);
         }
+    }
+}
+
+/// What may change while a sign-in or a refresh is running.
+#[cfg(test)]
+mod account_race_tests {
+    use zeima_core::clock::ManualClock;
+
+    use super::*;
+    use crate::oauth::{Grant, PostForm};
+    use crate::secrets::{MemorySecrets, SecretStore};
+
+    const ID: &str = "com.example.poc";
+    const ENTRY: &str = "addon:com.example.poc:oauth:ms";
+    const NAME: &str = "oauth:ms";
+    const OLD: &str = "12345678-90ab-cdef-1234-567890abcdef";
+    const NEW: &str = "abcdef12-3456-7890-abcd-ef1234567890";
+
+    struct Installed {
+        core: Core,
+        tokens: Arc<TokenCache>,
+        store: Arc<MemorySecrets>,
+        secrets: Secrets,
+        manifest: AddonManifest,
+        dir: PathBuf,
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn manifest(client_id: &str) -> AddonManifest {
+        AddonManifest::parse(&format!(
+            "id = \"{ID}\"\nname = \"p\"\nversion = \"1.0.0\"\nauthor = \"x\"\nwasm = \"a.wasm\"\npermissions = [\"network\"]\nallowed_hosts = [\"api.example.com\"]\n[[oauth]]\nid = \"ms\"\nname = \"M\"\nclient_id = \"{client_id}\"\nauth_url = \"https://login.example.com/a\"\ntoken_url = \"https://login.example.com/t\"\n[oauth.configurable]\nclient_id = true\n"
+        ))
+        .unwrap()
+    }
+
+    async fn installed(test: &str) -> Installed {
+        let core = Core::open_in_memory(Arc::new(ManualClock::new(0))).await.unwrap();
+        core.save_addon(ID, "1.0.0", &[]).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("zeima-account-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = manifest(OLD);
+        std::fs::write(dir.join(MANIFEST_FILE), manifest_toml(&manifest).unwrap()).unwrap();
+        let store = Arc::new(MemorySecrets::default());
+        Installed {
+            core,
+            tokens: Arc::default(),
+            secrets: store.clone(),
+            store,
+            manifest,
+            dir,
+        }
+    }
+
+    impl Installed {
+        /// What a sign-in with the packaged registration leaves behind.
+        fn signed_in(&self) -> OAuthProvider {
+            self.store
+                .set(
+                    ENTRY,
+                    &format!(
+                        "{{\"v\":1,\"rt\":\"rt-1\",\"client_id\":\"{OLD}\",\"token_url\":\"https://login.example.com/t\"}}"
+                    ),
+                )
+                .unwrap();
+            self.manifest.oauth[0].clone()
+        }
+
+        async fn finish(&self, provider: &OAuthProvider, revocations: u64) -> CmdResult<()> {
+            finish_sign_in(
+                &self.core,
+                &self.tokens,
+                &self.secrets,
+                &self.dir,
+                ID,
+                provider,
+                revocations,
+            )
+            .await
+        }
+
+        async fn recorded(&self) -> bool {
+            self.core
+                .addon_secret_names(ID)
+                .await
+                .unwrap()
+                .iter()
+                .any(|n| n == NAME)
+        }
+
+        /// Starts a refresh that rotates the token, and returns while the provider has not answered yet.
+        fn refresh_in_flight(&self) -> std::thread::JoinHandle<()> {
+            let provider = self.signed_in();
+            let grant = AddonProvider::resolve(&provider, &OAuthConfig::default())
+                .unwrap()
+                .grant;
+            assert!(matches!(grant, Grant::Addon { .. }));
+            let (started, wait) = std::sync::mpsc::channel();
+            let post: PostForm = Arc::new(move |_, _| {
+                started.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok((200, r#"{"access_token":"at","refresh_token":"rt-2"}"#.to_string()))
+            });
+            let (tokens, secrets) = (self.tokens.clone(), self.secrets.clone());
+            let thread = std::thread::spawn(move || {
+                oauth::access_token(ID, &provider, &grant, secrets.as_ref(), &post, &tokens, 0).unwrap();
+            });
+            wait.recv().unwrap();
+            thread
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_sign_in_is_recorded_as_connected() {
+        let f = installed("ok").await;
+        let provider = f.signed_in();
+        f.finish(&provider, 0).await.unwrap();
+        assert!(f.recorded().await);
+        assert!(f.store.get(ENTRY).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_for_a_replaced_registration_is_cancelled() {
+        let f = installed("replaced").await;
+        let provider = f.signed_in();
+        let config = OAuthConfig {
+            client_id: NEW.into(),
+            tenant: None,
+        };
+        f.core
+            .set_addon_oauth_config(ID, "ms", Some(&config))
+            .await
+            .unwrap();
+        assert_eq!(f.finish(&provider, 0).await.unwrap_err().code, "cancelled");
+        assert!(!f.recorded().await);
+        assert_eq!(f.store.get(ENTRY).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_for_an_uninstalled_add_on_is_cancelled() {
+        let f = installed("gone").await;
+        let provider = f.signed_in();
+        f.core.delete_addon(ID).await.unwrap();
+        assert_eq!(f.finish(&provider, 0).await.unwrap_err().code, "cancelled");
+        assert!(!f.recorded().await);
+        assert_eq!(f.store.get(ENTRY).unwrap(), None);
+    }
+
+    /// The old sign-in finishes after the account was revoked and connected anew: the new grant is not its to delete.
+    #[tokio::test]
+    async fn a_late_cancelled_sign_in_leaves_a_newer_grant() {
+        let f = installed("newer").await;
+        let mut old = f.manifest.oauth[0].clone();
+        old.client_id = NEW.into();
+        f.tokens.revoke(ID, "ms", f.secrets.as_ref()).unwrap();
+        f.signed_in();
+        f.core.set_addon_secret_name(ID, NAME, true).await.unwrap();
+        assert_eq!(f.finish(&old, 0).await.unwrap_err().code, "cancelled");
+        assert!(f.recorded().await);
+        assert!(f.store.get(ENTRY).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_during_a_refresh_leaves_no_token() {
+        let f = installed("disconnect").await;
+        f.core.set_addon_secret_name(ID, NAME, true).await.unwrap();
+        let refresh = f.refresh_in_flight();
+        disconnect_account(&f.core, &f.tokens, &f.secrets, ID, "ms")
+            .await
+            .unwrap();
+        refresh.join().unwrap();
+        assert_eq!(f.store.get(ENTRY).unwrap(), None);
+        assert!(!f.recorded().await);
+    }
+
+    #[tokio::test]
+    async fn uninstalling_during_a_refresh_leaves_no_secret() {
+        let f = installed("uninstall").await;
+        // The account is not recorded (a sign-in that has not got that far), another secret is.
+        f.core
+            .set_addon_secret_name(ID, "secret:key", true)
+            .await
+            .unwrap();
+        f.store.set("addon:com.example.poc:secret:key", "k").unwrap();
+        let refresh = f.refresh_in_flight();
+        delete_secrets(&f.core, &f.tokens, &f.secrets, ID, &f.manifest.oauth)
+            .await
+            .unwrap();
+        refresh.join().unwrap();
+        assert!(f.store.0.lock().unwrap().is_empty());
+        // A sign-in started before stores nothing.
+        assert_eq!(f.tokens.revocations(ID, "ms"), 1);
+    }
+
+    #[tokio::test]
+    async fn an_update_that_changes_the_registration_signs_the_account_out() {
+        let f = installed("update").await;
+        f.signed_in();
+        f.core.set_addon_secret_name(ID, NAME, true).await.unwrap();
+        revoke_changed_accounts(&f.core, &f.tokens, &f.secrets, &f.manifest, &manifest(OLD))
+            .await
+            .unwrap();
+        assert!(f.recorded().await);
+        assert!(f.store.get(ENTRY).unwrap().is_some());
+        revoke_changed_accounts(&f.core, &f.tokens, &f.secrets, &f.manifest, &manifest(NEW))
+            .await
+            .unwrap();
+        assert!(!f.recorded().await);
+        assert_eq!(f.store.get(ENTRY).unwrap(), None);
     }
 }
 

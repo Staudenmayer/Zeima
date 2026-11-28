@@ -20,14 +20,14 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 use zeima_addon_sdk as sdk;
-use zeima_core::addon::{AddonManifest, Hook, OAuthProvider, Permission, SettingType};
+use zeima_core::addon::{AddonManifest, Hook, OAuthConfig, Permission, SettingType};
 use zeima_core::events::DomainEvent;
 use zeima_core::model::{EntryInput, EntrySource};
 use zeima_core::summary::Range;
 use zeima_core::AddonRecord;
 
 use crate::events::DataKind;
-use crate::oauth::{PostForm, TokenCache};
+use crate::oauth::{AddonProvider, PostForm, TokenCache};
 use crate::secrets::{entry_name, Keychain, Secrets};
 use crate::state::AppState;
 
@@ -67,6 +67,8 @@ pub struct Addons {
     pub tokens: Arc<TokenCache>,
     /// Running account sign-ins by addon id; sending cancels.
     sign_ins: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    /// One (re)load at a time, so that none puts back older account settings.
+    reloading: tokio::sync::Mutex<()>,
     /// Publishers the server's registry names (their keys are trusted next to the built-in ones).
     publishers: Mutex<Vec<crate::registry::Publisher>>,
     /// What the person's organizations allow.
@@ -205,7 +207,10 @@ struct HostCtx {
     addon_id: String,
     addon_name: String,
     granted: Vec<Permission>,
-    oauth: Vec<OAuthProvider>,
+    /// The accounts that are set up, resolved at load.
+    oauth: Vec<AddonProvider>,
+    /// Every account the manifest declares.
+    oauth_declared: Vec<String>,
 }
 
 impl HostCtx {
@@ -661,24 +666,36 @@ fn zeima_oauth_token(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDat
         u,
         Some(Permission::Network),
         |ctx, provider_id: String| {
-            let provider = ctx
-                .oauth
-                .iter()
-                .find(|p| p.id == provider_id)
-                .ok_or_else(|| extism::Error::msg(format!("no [[oauth]] provider '{provider_id}'")))?;
+            let Some(account) = ctx.oauth.iter().find(|a| a.provider.id == provider_id) else {
+                // Not set up yet: like not connected, so the add-on waits quietly.
+                if ctx.oauth_declared.contains(&provider_id) {
+                    return Ok(None);
+                }
+                return Err(extism::Error::msg(format!(
+                    "no [[oauth]] provider '{provider_id}'"
+                )));
+            };
+            let provider = &account.provider;
             let s = &ctx.services;
             let token = crate::oauth::access_token(
                 &ctx.addon_id,
                 provider,
+                &account.grant,
                 s.secrets.as_ref(),
                 &s.addon_post_form,
                 &s.tokens,
                 s.core.now_ms(),
             )
             .map_err(extism::Error::msg)?;
-            if token.is_none() {
+            let name = crate::oauth::secret_name(&provider.id);
+            // A grant that is kept belongs to a newer sign-in than this call: leave it recorded.
+            if token.is_none()
+                && s.secrets
+                    .get(&entry_name(&ctx.addon_id, &name))
+                    .map_err(extism::Error::msg)?
+                    .is_none()
+            {
                 // Not connected (any more): the Addons page shows it.
-                let name = crate::oauth::secret_name(&provider.id);
                 block_on(ctx.core().set_addon_secret_name(&ctx.addon_id, &name, false))?;
             }
             Ok(token)
@@ -752,6 +769,7 @@ fn build_plugin(
     dir: &Path,
     manifest: &AddonManifest,
     record: &AddonRecord,
+    accounts: &BTreeMap<String, OAuthConfig>,
 ) -> Result<Plugin, String> {
     // Hosts the person typed into a setting may be on their own network (a self-hosted server); the names in the
     // manifest may not (vendor/README-ZEIMA.md).
@@ -771,7 +789,12 @@ fn build_plugin(
         addon_id: manifest.id.clone(),
         addon_name: manifest.name.clone(),
         granted: record.granted.clone(),
-        oauth: manifest.oauth.clone(),
+        oauth: manifest
+            .oauth
+            .iter()
+            .filter_map(|p| AddonProvider::resolve(p, &accounts.get(&p.id).cloned().unwrap_or_default()))
+            .collect(),
+        oauth_declared: manifest.oauth.iter().map(|p| p.id.clone()).collect(),
     });
     PluginBuilder::new(wasm_manifest)
         .with_wasi(false)
@@ -987,7 +1010,8 @@ impl Addons {
     }
 
     /// (Re)loads an addon if it is enabled, otherwise unloads it.
-    pub fn reload(&self, app: &AppHandle, record: &AddonRecord) {
+    pub async fn reload(&self, app: &AppHandle, record: &AddonRecord) {
+        let _one_at_a_time = self.reloading.lock().await;
         self.unload(&record.id);
         if !record.enabled {
             self.set_error(&record.id, None);
@@ -1000,10 +1024,13 @@ impl Addons {
             self.set_error(&record.id, Some(reason));
             return;
         }
+        let accounts = app.state::<AppState>().core.addon_oauth_config(&record.id).await;
         let result = addons_dir(app).map_err(|e| e.to_string()).and_then(|dir| {
             let dir = dir.join(&record.id);
             let manifest = read_manifest(&dir)?;
-            let plugin = build_plugin(&HostServices::for_app(app), &dir, &manifest, record)?;
+            let accounts = accounts.map_err(|e| e.to_string())?;
+            let services = HostServices::for_app(app);
+            let plugin = build_plugin(&services, &dir, &manifest, record, &accounts)?;
             Ok(Loaded {
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
@@ -1344,7 +1371,7 @@ pub fn start(app: &AppHandle) {
         match state.core.list_addons().await {
             Ok(records) => {
                 for record in records {
-                    addons.reload(&app, &record);
+                    addons.reload(&app, &record).await;
                 }
             }
             Err(err) => eprintln!("could not list addons: {err}"),
@@ -1513,7 +1540,8 @@ mod tests {
             }),
             tokens: Arc::new(TokenCache::default()),
         };
-        let plugin = build_plugin(&services, &dir, &manifest, &record).unwrap();
+        let accounts = core.addon_oauth_config(&manifest.id).await.unwrap();
+        let plugin = build_plugin(&services, &dir, &manifest, &record, &accounts).unwrap();
         let addons = Addons::default();
         addons.loaded.lock().unwrap().insert(
             manifest.id.clone(),
@@ -1589,6 +1617,40 @@ mod tests {
         f.addons.tick(T0, chrono_tz::UTC).await;
         let items = f.addons.timeline(&request).await;
         assert_eq!(items[0].1.title, format!("token=at-1 key=key-{T0}"));
+    }
+
+    /// A call that cannot use the stored grant, because it is of another registration, leaves the account recorded.
+    #[tokio::test]
+    async fn a_grant_of_another_registration_stays_connected() {
+        let Some(f) = load(HOST_TEST, &[Permission::Network]).await else {
+            return;
+        };
+        let id = "dev.zeima.host-test";
+        let stored = r#"{"v":1,"rt":"rt-new","client_id":"newer","token_url":"https://login.example.com/t"}"#;
+        f.secrets
+            .set("addon:dev.zeima.host-test:oauth:demo", stored)
+            .unwrap();
+        f.core
+            .set_addon_secret_name(id, "oauth:demo", true)
+            .await
+            .unwrap();
+        let request = sdk::TimelineRequest {
+            range: sdk::Range {
+                from: T0,
+                to: T0 + 24 * HOUR,
+            },
+            timezone: "UTC".into(),
+        };
+        assert_eq!(f.addons.timeline(&request).await[0].1.title, "token= key=");
+        assert_eq!(f.addons.error(id), None);
+        assert!(f
+            .core
+            .addon_secret_names(id)
+            .await
+            .unwrap()
+            .contains(&"oauth:demo".to_string()));
+        let kept = f.secrets.get("addon:dev.zeima.host-test:oauth:demo").unwrap();
+        assert_eq!(kept.as_deref(), Some(stored));
     }
 
     #[tokio::test]
@@ -2064,6 +2126,10 @@ mod tests {
         let Some(f) = load("dev.zeima.microsoft-calendar-1.0.0.zip", &[Permission::Network]).await else {
             return;
         };
+        // The package has no app registration, so the account is not set up: the add-on gets no token (a grant
+        // that is still there is not used) and waits without an error.
+        let grant = "addon:dev.zeima.microsoft-calendar:oauth:microsoft";
+        f.secrets.set(grant, "rt-1").unwrap();
         assert!(f.addons.tick(T0, chrono_tz::UTC).await);
         assert_eq!(f.addons.error(id), None);
         f.addons
@@ -2090,5 +2156,7 @@ mod tests {
         assert!(!f.addons.focused(T0 + 30_000));
         assert!(f.addons.focused(T0 + 61_000));
         assert!(f.addons.tick(T0 + 61_000, chrono_tz::UTC).await);
+        assert_eq!(f.addons.error(id), None);
+        assert_eq!(f.secrets.get(grant).unwrap().as_deref(), Some("rt-1"));
     }
 }
