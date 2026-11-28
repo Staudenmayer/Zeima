@@ -283,12 +283,34 @@ async fn addon_records_and_storage() {
     let mut settings = std::collections::BTreeMap::new();
     settings.insert("delimiter".to_string(), ";".to_string());
     core.set_addon_settings("com.example.a", &settings).await.unwrap();
-    // Updating keeps enabled and settings.
+    assert!(core.addon_oauth_config("com.example.a").await.unwrap().is_empty());
+    let account = zeima_core::addon::OAuthConfig {
+        client_id: "abc".into(),
+        tenant: Some("contoso.com".into()),
+    };
+    for provider in ["one", "two"] {
+        core.set_addon_oauth_config("com.example.a", provider, Some(&account))
+            .await
+            .unwrap();
+    }
+    core.set_addon_oauth_config("com.example.a", "two", None)
+        .await
+        .unwrap();
+    assert!(core.addon_oauth_config("com.example.none").await.is_err());
+    assert!(core
+        .set_addon_oauth_config("com.example.none", "one", Some(&account))
+        .await
+        .is_err());
+    // Updating keeps enabled, settings and what was entered for accounts.
     let a = core.save_addon("com.example.a", "1.1.0", &[]).await.unwrap();
     assert!(a.enabled);
     assert_eq!(a.version, "1.1.0");
     assert_eq!(a.settings["delimiter"], ";");
     assert!(a.granted.is_empty());
+    assert_eq!(
+        core.addon_oauth_config("com.example.a").await.unwrap(),
+        [("one".to_string(), account)].into()
+    );
 
     core.addon_kv_set("com.example.a", "sync/token", Some("abc"))
         .await
@@ -335,4 +357,6 @@ async fn addon_records_and_storage() {
         None
     );
     assert!(core.addon_secret_names("com.example.a").await.unwrap().is_empty());
+    core.save_addon("com.example.a", "1.1.0", &[]).await.unwrap();
+    assert!(core.addon_oauth_config("com.example.a").await.unwrap().is_empty());
 }

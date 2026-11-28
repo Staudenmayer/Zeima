@@ -2,18 +2,20 @@
 //! code flow with PKCE in the system browser and a loopback redirect
 //! (RFC 8252). The refresh token is kept in the keychain under
 //! `oauth:<provider>`; access tokens only in memory. Addons never see the
-//! refresh token.
+//! refresh token. An add-on's refresh token is stored with the client id and
+//! token endpoint it was issued to and is only ever sent there. A grant is
+//! only written or deleted under [`TokenCache`]'s lock.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use zeima_core::addon::OAuthProvider;
+use zeima_core::addon::{OAuthConfig, OAuthProvider};
 
 use crate::secrets::{entry_name, SecretStore};
 
@@ -28,6 +30,118 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// The `addon_secret` name of a provider's refresh token.
 pub fn secret_name(provider_id: &str) -> String {
     format!("oauth:{provider_id}")
+}
+
+/// What a refresh token belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub client_id: String,
+    pub token_url: String,
+}
+
+impl Binding {
+    pub fn of(provider: &OAuthProvider) -> Self {
+        Self {
+            client_id: provider.client_id.clone(),
+            token_url: provider.token_url.clone(),
+        }
+    }
+}
+
+/// How a provider's refresh token is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    /// The Zeima account: the bare token.
+    Account,
+    /// An add-on's account: the token with its [`Binding`]. `packaged` is what the installed manifest resolves to
+    /// on its own; a bare token (stored by an earlier version) counts as bound to that.
+    Addon { packaged: Option<Binding> },
+}
+
+/// An add-on's account, ready to sign in to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddonProvider {
+    pub provider: OAuthProvider,
+    pub grant: Grant,
+}
+
+impl AddonProvider {
+    /// `None` while the manifest's provider is not set up with `config`.
+    pub fn resolve(declared: &OAuthProvider, config: &OAuthConfig) -> Option<Self> {
+        let packaged = declared.resolve(&OAuthConfig::default()).ok();
+        Some(Self {
+            provider: declared.resolve(config).ok()?,
+            grant: Grant::Addon {
+                packaged: packaged.as_ref().map(Binding::of),
+            },
+        })
+    }
+}
+
+/// The keychain value of an add-on's refresh token.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGrant {
+    v: u32,
+    rt: String,
+    client_id: String,
+    token_url: String,
+}
+
+impl Grant {
+    /// What to store for `refresh_token`, issued to `provider`.
+    fn seal(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<String, String> {
+        match self {
+            Self::Account => Ok(refresh_token.to_string()),
+            Self::Addon { .. } => serde_json::to_string(&StoredGrant {
+                v: 1,
+                rt: refresh_token.to_string(),
+                client_id: provider.client_id.clone(),
+                token_url: provider.token_url.clone(),
+            })
+            .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// What a stored value is to `provider`.
+    fn open(&self, provider: &OAuthProvider, stored: &str) -> Opened {
+        let Self::Addon { packaged } = self else {
+            return Opened::Token(stored.to_string());
+        };
+        let wanted = Binding::of(provider);
+        if stored.starts_with('{') {
+            return match serde_json::from_str::<StoredGrant>(stored) {
+                Ok(grant) if grant.v == 1 => {
+                    let binding = Binding {
+                        client_id: grant.client_id,
+                        token_url: grant.token_url,
+                    };
+                    if binding == wanted {
+                        Opened::Token(grant.rt)
+                    } else {
+                        Opened::Foreign
+                    }
+                }
+                _ => Opened::Unusable,
+            };
+        }
+        if packaged.as_ref() == Some(&wanted) {
+            Opened::Token(stored.to_string())
+        } else {
+            Opened::Unusable
+        }
+    }
+}
+
+/// A stored value, seen by one provider.
+enum Opened {
+    /// The refresh token, which may be sent to the provider.
+    Token(String),
+    /// A grant of another app registration. It may be newer than the caller (a call of the add-on as it was loaded
+    /// before a new sign-in), so it is neither sent nor deleted.
+    Foreign,
+    /// Nothing that can ever be used.
+    Unusable,
 }
 
 /// POSTs a form; returns status and body. Injected so tests need no network.
@@ -418,34 +532,54 @@ fn refresh(
 // Connecting and access tokens
 // --------------------------------------------------------------------------
 
-/// Access tokens in memory: (addon, provider) → (token, valid until ms).
+/// What a cached access token is for: add-on, provider, client id and token endpoint, so that another app
+/// registration never gets a token of the previous one.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    addon_id: String,
+    provider_id: String,
+    client_id: String,
+    token_url: String,
+}
+
+impl CacheKey {
+    fn of(addon_id: &str, provider: &OAuthProvider) -> Self {
+        Self {
+            addon_id: addon_id.to_string(),
+            provider_id: provider.id.clone(),
+            client_id: provider.client_id.clone(),
+            token_url: provider.token_url.clone(),
+        }
+    }
+}
+
+/// Access tokens in memory: key → (token, valid until ms).
 #[derive(Default)]
 pub struct TokenCache {
-    tokens: Mutex<HashMap<(String, String), (String, i64)>>,
+    tokens: Mutex<HashMap<CacheKey, (String, i64)>>,
     /// One refresh at a time. Refresh tokens are rotated (each is good once):
     /// when several requests find the cache empty together (at startup) and
     /// all refresh with the same token, all but the first are refused and the
     /// account would be disconnected.
     refreshing: Mutex<()>,
+    /// How often each (add-on, provider) was revoked. A sign-in that was started before the latest time stores
+    /// nothing. Changes only while `refreshing` is held.
+    revocations: Mutex<HashMap<(String, String), u64>>,
 }
 
 impl TokenCache {
-    fn key(addon_id: &str, provider_id: &str) -> (String, String) {
-        (addon_id.to_string(), provider_id.to_string())
-    }
-
-    fn get(&self, addon_id: &str, provider_id: &str, now: i64) -> Option<String> {
+    fn get(&self, addon_id: &str, provider: &OAuthProvider, now: i64) -> Option<String> {
         let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&Self::key(addon_id, provider_id))
+        map.get(&CacheKey::of(addon_id, provider))
             .filter(|(_, until)| *until > now)
             .map(|(token, _)| token.clone())
     }
 
-    fn put(&self, addon_id: &str, provider_id: &str, token: &TokenResponse, now: i64) {
+    fn put(&self, addon_id: &str, provider: &OAuthProvider, token: &TokenResponse, now: i64) {
         let lifetime = token.expires_in.unwrap_or(DEFAULT_EXPIRES_IN_S) * 1000;
         let until = now + (lifetime - EXPIRY_MARGIN_MS).max(0);
         self.tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            Self::key(addon_id, provider_id),
+            CacheKey::of(addon_id, provider),
             (token.access_token.clone(), until),
         );
     }
@@ -454,24 +588,77 @@ impl TokenCache {
         self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(a, p), _| !(a == addon_id && provider_id.is_none_or(|id| id == p)));
+            .retain(|k, _| !(k.addon_id == addon_id && provider_id.is_none_or(|id| id == k.provider_id)));
+    }
+
+    /// How often the provider's grant has been revoked.
+    pub fn revocations(&self, addon_id: &str, provider_id: &str) -> u64 {
+        let map = self.revocations.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&(addon_id.to_string(), provider_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Deletes a provider's grant and its access tokens, after a refresh that may be running (which would store
+    /// the rotated token again); a sign-in still running stores nothing. Blocks.
+    pub fn revoke(&self, addon_id: &str, provider_id: &str, secrets: &dyn SecretStore) -> Result<(), String> {
+        let _no_refresh = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        self.revoke_locked(addon_id, provider_id, secrets)
+    }
+
+    /// [`Self::revoke`], unless that happened since `seen` revocations (a grant stored now is a newer one).
+    /// Returns whether it revoked. Blocks.
+    pub fn revoke_unless_revoked_since(
+        &self,
+        addon_id: &str,
+        provider_id: &str,
+        seen: u64,
+        secrets: &dyn SecretStore,
+    ) -> Result<bool, String> {
+        let _no_refresh = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.revocations(addon_id, provider_id) != seen {
+            return Ok(false);
+        }
+        self.revoke_locked(addon_id, provider_id, secrets)?;
+        Ok(true)
+    }
+
+    fn revoke_locked(
+        &self,
+        addon_id: &str,
+        provider_id: &str,
+        secrets: &dyn SecretStore,
+    ) -> Result<(), String> {
+        *self
+            .revocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((addon_id.to_string(), provider_id.to_string()))
+            .or_default() += 1;
+        self.forget(addon_id, Some(provider_id));
+        secrets.delete(&entry_name(addon_id, &secret_name(provider_id)))
     }
 }
 
 /// Signs in through the browser and stores the refresh token in the
 /// keychain. `open` opens the URL in the browser; `cancel` ends the wait.
+/// Fails with `cancelled` and stores nothing if the account is revoked
+/// meanwhile. Returns the account's [`TokenCache::revocations`] it was made
+/// under.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect(
     addon_id: &str,
     provider: &OAuthProvider,
+    grant: &Grant,
     secrets: Arc<dyn SecretStore>,
     post: PostForm,
-    cache: &TokenCache,
+    cache: &Arc<TokenCache>,
     now: i64,
     open: impl FnOnce(&str) -> Result<(), String>,
     cancel: tokio::sync::oneshot::Receiver<()>,
     pages: &Pages,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    let revocations = cache.revocations(addon_id, &provider.id);
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("could not open the sign-in port: {e}"))?;
@@ -491,55 +678,75 @@ pub async fn connect(
 
     let name = entry_name(addon_id, &secret_name(&provider.id));
     let provider_owned = provider.clone();
-    let token = tauri::async_runtime::spawn_blocking(move || {
+    let grant = grant.clone();
+    let (addon, cache) = (addon_id.to_string(), cache.clone());
+    tauri::async_runtime::spawn_blocking(move || {
         let token =
             exchange_code(&post, &provider_owned, &code, &verifier, &redirect).map_err(|e| e.to_string())?;
         let refresh_token = token.refresh_token.as_deref().ok_or(
             "the provider sent no refresh token (scope offline_access, or for Google access_type = offline)",
         )?;
-        secrets.set(&name, refresh_token)?;
-        Ok::<_, String>(token)
+        let sealed = grant.seal(&provider_owned, refresh_token)?;
+        let _no_refresh = cache.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.revocations(&addon, &provider_owned.id) != revocations {
+            return Err("cancelled".to_string());
+        }
+        secrets.set(&name, &sealed)?;
+        cache.put(&addon, &provider_owned, &token, now);
+        Ok(revocations)
     })
     .await
-    .map_err(|e| e.to_string())??;
-    cache.put(addon_id, &provider.id, &token, now);
-    Ok(())
+    .map_err(|e| e.to_string())?
 }
 
 /// A valid access token, refreshed with the stored refresh token when
-/// needed. `None` if the account is not connected or the provider revoked
-/// the grant (the refresh token is then deleted). Blocks.
+/// needed. `None` if the account is not connected, the provider revoked
+/// the grant (it is deleted), or the stored token belongs to another client
+/// id or token endpoint (it is not sent; it is kept if it says what it was
+/// issued to, deleted otherwise). Blocks.
 pub fn access_token(
     addon_id: &str,
     provider: &OAuthProvider,
+    grant: &Grant,
     secrets: &dyn SecretStore,
     post: &PostForm,
     cache: &TokenCache,
     now: i64,
 ) -> Result<Option<String>, String> {
-    if let Some(token) = cache.get(addon_id, &provider.id, now) {
+    if let Some(token) = cache.get(addon_id, provider, now) {
         return Ok(Some(token));
     }
     let _one_at_a_time = cache.refreshing.lock().unwrap_or_else(|e| e.into_inner());
     // Whoever was ahead of us has refreshed already.
-    if let Some(token) = cache.get(addon_id, &provider.id, now) {
+    if let Some(token) = cache.get(addon_id, provider, now) {
         return Ok(Some(token));
     }
     let name = entry_name(addon_id, &secret_name(&provider.id));
     // A second round only when another instance rotated the token meanwhile.
     for _ in 0..2 {
-        let Some(refresh_token) = secrets.get(&name)? else {
+        let Some(stored) = secrets.get(&name)? else {
             return Ok(None);
+        };
+        let refresh_token = match grant.open(provider, &stored) {
+            Opened::Token(token) => token,
+            // Issued to another app registration: it goes nowhere.
+            Opened::Foreign => return Ok(None),
+            Opened::Unusable => {
+                secrets.delete(&name)?;
+                cache.forget(addon_id, Some(&provider.id));
+                return Ok(None);
+            }
         };
         match refresh(post, provider, &refresh_token) {
             Ok(token) => {
                 // The new access token first: if keeping the rotated refresh
                 // token fails, this session still works.
-                cache.put(addon_id, &provider.id, &token, now);
+                cache.put(addon_id, provider, &token, now);
                 // Providers may rotate the refresh token; the old one is dead then.
                 if let Some(new) = token.refresh_token.as_deref().filter(|t| *t != refresh_token) {
-                    if secrets.set(&name, new).is_err() {
-                        secrets.set(&name, new)?;
+                    let new = grant.seal(provider, new)?;
+                    if secrets.set(&name, &new).is_err() {
+                        secrets.set(&name, &new)?;
                     }
                 }
                 return Ok(Some(token.access_token));
@@ -547,7 +754,7 @@ pub fn access_token(
             Err(TokenError::Revoked(_)) => {
                 // Only the token we used is dead; a newer one (stored by
                 // another instance) is not ours to delete.
-                if secrets.get(&name)?.as_deref() == Some(refresh_token.as_str()) {
+                if secrets.get(&name)?.as_deref() == Some(stored.as_str()) {
                     secrets.delete(&name)?;
                     return Ok(None);
                 }
@@ -709,7 +916,20 @@ mod tests {
             scopes: vec!["offline_access".into(), "Calendars.Read".into()],
             auth_params: [("prompt".to_string(), "select_account".to_string())].into(),
             redirect_host: None,
+            configurable: None,
         }
+    }
+
+    /// The add-on grant of [`provider`] as it is packaged.
+    fn grant() -> Grant {
+        Grant::Addon {
+            packaged: Some(Binding::of(&provider())),
+        }
+    }
+
+    /// A stored value bound to [`provider`].
+    fn bound(refresh_token: &str) -> String {
+        grant().seal(&provider(), refresh_token).unwrap()
     }
 
     fn pages() -> Pages {
@@ -802,7 +1022,7 @@ mod tests {
             200,
             r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600}"#,
         )]);
-        let cache = TokenCache::default();
+        let cache = Arc::new(TokenCache::default());
         let (_tx, cancel) = tokio::sync::oneshot::channel();
         let mut url = String::new();
         let open = |u: &str| {
@@ -813,6 +1033,7 @@ mod tests {
         connect(
             "dev.a",
             &provider(),
+            &grant(),
             secrets.clone(),
             post,
             &cache,
@@ -836,11 +1057,19 @@ mod tests {
             q["code_challenge"].clone()
         });
         assert!(form["redirect_uri"].starts_with("http://127.0.0.1:"));
+        // Stored with what it was issued to.
+        let stored: serde_json::Value =
+            serde_json::from_str(&secrets.get("addon:dev.a:oauth:ms").unwrap().unwrap()).unwrap();
         assert_eq!(
-            secrets.get("addon:dev.a:oauth:ms").unwrap().as_deref(),
-            Some("rt-1")
+            stored,
+            serde_json::json!({
+                "v": 1,
+                "rt": "rt-1",
+                "client_id": "client-1",
+                "token_url": "https://login.example.com/token",
+            })
         );
-        assert_eq!(cache.get("dev.a", "ms", 2_000).as_deref(), Some("at-1"));
+        assert_eq!(cache.get("dev.a", &provider(), 2_000).as_deref(), Some("at-1"));
     }
 
     #[tokio::test]
@@ -855,9 +1084,10 @@ mod tests {
         let err = connect(
             "dev.a",
             &provider(),
+            &grant(),
             secrets.clone(),
             post,
-            &TokenCache::default(),
+            &Arc::default(),
             0,
             open,
             cancel,
@@ -878,9 +1108,10 @@ mod tests {
         let err = connect(
             "dev.a",
             &provider(),
+            &grant(),
             Arc::new(MemorySecrets::default()),
             post,
-            &TokenCache::default(),
+            &Arc::default(),
             0,
             |_| Ok(()),
             cancel,
@@ -905,26 +1136,23 @@ mod tests {
         ]);
         // Not connected.
         assert_eq!(
-            access_token("dev.a", &p, &secrets, &post, &cache, 0).unwrap(),
+            access_token("dev.a", &p, &grant(), &secrets, &post, &cache, 0).unwrap(),
             None
         );
 
         secrets.set("addon:dev.a:oauth:ms", "rt-1").unwrap();
         assert_eq!(
-            access_token("dev.a", &p, &secrets, &post, &cache, 0)
+            access_token("dev.a", &p, &grant(), &secrets, &post, &cache, 0)
                 .unwrap()
                 .as_deref(),
             Some("at-2")
         );
         assert_eq!(seen.lock().unwrap()[0]["refresh_token"], "rt-1");
-        // Rotated refresh token is kept.
-        assert_eq!(
-            secrets.get("addon:dev.a:oauth:ms").unwrap().as_deref(),
-            Some("rt-2")
-        );
+        // Rotated refresh token is kept, with the binding.
+        assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), Some(bound("rt-2")));
         // Cached until a minute before it expires (120 s).
         assert_eq!(
-            access_token("dev.a", &p, &secrets, &post, &cache, 59_000)
+            access_token("dev.a", &p, &grant(), &secrets, &post, &cache, 59_000)
                 .unwrap()
                 .as_deref(),
             Some("at-2")
@@ -932,7 +1160,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
         // Expired and the grant revoked: disconnected.
         assert_eq!(
-            access_token("dev.a", &p, &secrets, &post, &cache, 61_000).unwrap(),
+            access_token("dev.a", &p, &grant(), &secrets, &post, &cache, 61_000).unwrap(),
             None
         );
         assert_eq!(seen.lock().unwrap()[1]["refresh_token"], "rt-2");
@@ -966,7 +1194,7 @@ mod tests {
             .map(|_| {
                 let (secrets, cache, post) = (secrets.clone(), cache.clone(), post.clone());
                 std::thread::spawn(move || {
-                    access_token("dev.a", &provider(), secrets.as_ref(), &post, &cache, 0)
+                    access_token("dev.a", &provider(), &grant(), secrets.as_ref(), &post, &cache, 0)
                 })
             })
             .collect();
@@ -974,10 +1202,7 @@ mod tests {
             assert_eq!(t.join().unwrap().unwrap().as_deref(), Some("at-2"));
         }
         assert_eq!(used.lock().unwrap().len(), 1);
-        assert_eq!(
-            secrets.get("addon:dev.a:oauth:ms").unwrap().as_deref(),
-            Some("rt-2")
-        );
+        assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), Some(bound("rt-2")));
     }
 
     /// An instance that lost the race to rotate must not delete the winner's token.
@@ -1002,6 +1227,7 @@ mod tests {
         let got = access_token(
             "dev.a",
             &provider(),
+            &grant(),
             store.as_ref(),
             &post,
             &TokenCache::default(),
@@ -1021,8 +1247,191 @@ mod tests {
         let secrets = MemorySecrets::default();
         secrets.set("addon:dev.a:oauth:ms", "rt-1").unwrap();
         let (post, _) = fake_post(vec![(503, "busy")]);
-        let err = access_token("dev.a", &provider(), &secrets, &post, &TokenCache::default(), 0).unwrap_err();
+        let cache = TokenCache::default();
+        let err = access_token("dev.a", &provider(), &grant(), &secrets, &post, &cache, 0).unwrap_err();
         assert_eq!(err, "Microsoft 365: token endpoint answered 503");
         assert!(secrets.get("addon:dev.a:oauth:ms").unwrap().is_some());
+    }
+
+    fn must_not_post() -> PostForm {
+        Arc::new(|url, _| panic!("a request to {url}"))
+    }
+
+    /// A call that still holds the previous registration must not delete the grant a new sign-in stored.
+    #[test]
+    fn a_grant_of_another_registration_is_kept_and_not_sent() {
+        let other_client = OAuthProvider {
+            client_id: "client-2".into(),
+            ..provider()
+        };
+        let other_tenant = OAuthProvider {
+            token_url: "https://login.example.com/contoso.com/token".into(),
+            ..provider()
+        };
+        let other_grant = |p: &OAuthProvider| grant().seal(p, "rt-1").unwrap();
+        for stored in [other_grant(&other_client), other_grant(&other_tenant)] {
+            let secrets = MemorySecrets::default();
+            secrets.set("addon:dev.a:oauth:ms", &stored).unwrap();
+            let cache = TokenCache::default();
+            let newer = OAuthProvider {
+                client_id: "client-newer".into(),
+                ..provider()
+            };
+            let token = serde_json::from_str(r#"{"access_token":"at-newer"}"#).unwrap();
+            cache.put("dev.a", &newer, &token, 0);
+            let got = access_token(
+                "dev.a",
+                &provider(),
+                &grant(),
+                &secrets,
+                &must_not_post(),
+                &cache,
+                0,
+            );
+            assert_eq!(got.unwrap(), None, "{stored}");
+            assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), Some(stored));
+            assert_eq!(cache.get("dev.a", &newer, 0).as_deref(), Some("at-newer"));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_grant_is_deleted_without_a_request() {
+        for stored in [
+            bound("rt-1").replace("\"v\":1", "\"v\":2"),
+            "{not json".to_string(),
+        ] {
+            let secrets = MemorySecrets::default();
+            secrets.set("addon:dev.a:oauth:ms", &stored).unwrap();
+            let cache = TokenCache::default();
+            let got = access_token(
+                "dev.a",
+                &provider(),
+                &grant(),
+                &secrets,
+                &must_not_post(),
+                &cache,
+                0,
+            );
+            assert_eq!(got.unwrap(), None, "{stored}");
+            assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), None, "{stored}");
+        }
+    }
+
+    /// A bare token is the packaged registration's; with another one, or none packaged, it goes nowhere.
+    #[test]
+    fn a_bare_token_belongs_to_the_packaged_values() {
+        let entered = OAuthProvider {
+            client_id: "client-2".into(),
+            ..provider()
+        };
+        for (provider, grant) in [
+            (entered.clone(), grant()),
+            (entered, Grant::Addon { packaged: None }),
+            (provider(), Grant::Addon { packaged: None }),
+        ] {
+            let secrets = MemorySecrets::default();
+            secrets.set("addon:dev.a:oauth:ms", "rt-1").unwrap();
+            let got = access_token(
+                "dev.a",
+                &provider,
+                &grant,
+                &secrets,
+                &must_not_post(),
+                &TokenCache::default(),
+                0,
+            );
+            assert_eq!(got.unwrap(), None);
+            assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), None);
+        }
+        // With the packaged values it works (and the account's token stays bare when rotated).
+        let answer = r#"{"access_token":"at","refresh_token":"rt-2","expires_in":300}"#;
+        for (grant, kept) in [(grant(), bound("rt-2")), (Grant::Account, "rt-2".to_string())] {
+            let secrets = MemorySecrets::default();
+            secrets.set("addon:dev.a:oauth:ms", "rt-1").unwrap();
+            let (post, seen) = fake_post(vec![(200, answer)]);
+            let cache = TokenCache::default();
+            let got = access_token("dev.a", &provider(), &grant, &secrets, &post, &cache, 0).unwrap();
+            assert_eq!(got.as_deref(), Some("at"));
+            assert_eq!(seen.lock().unwrap()[0]["refresh_token"], "rt-1");
+            assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), Some(kept));
+        }
+    }
+
+    #[test]
+    fn another_registration_gets_no_cached_token_and_revoking_removes_everything() {
+        let secrets = MemorySecrets::default();
+        secrets.set("addon:dev.a:oauth:ms", &bound("rt-1")).unwrap();
+        let (post, _) = fake_post(vec![(200, r#"{"access_token":"at","expires_in":3600}"#)]);
+        let cache = TokenCache::default();
+        access_token("dev.a", &provider(), &grant(), &secrets, &post, &cache, 0).unwrap();
+        assert_eq!(cache.get("dev.a", &provider(), 0).as_deref(), Some("at"));
+        let entered = OAuthProvider {
+            client_id: "client-2".into(),
+            ..provider()
+        };
+        assert_eq!(cache.get("dev.a", &entered, 0), None);
+        cache.revoke("dev.a", "ms", &secrets).unwrap();
+        assert_eq!(cache.get("dev.a", &provider(), 0), None);
+        assert_eq!(secrets.get("addon:dev.a:oauth:ms").unwrap(), None);
+    }
+
+    /// Disconnecting (or uninstalling) while the code is being exchanged: nothing may be stored afterwards.
+    #[tokio::test]
+    async fn a_sign_in_revoked_during_the_exchange_stores_nothing() {
+        let secrets = Arc::new(MemorySecrets::default());
+        let cache = Arc::new(TokenCache::default());
+        let (during, store) = (cache.clone(), secrets.clone());
+        let post: PostForm = Arc::new(move |_, _| {
+            during.revoke("dev.a", "ms", store.as_ref()).unwrap();
+            Ok((
+                200,
+                r#"{"access_token":"at-1","refresh_token":"rt-1"}"#.to_string(),
+            ))
+        });
+        let (_tx, cancel) = tokio::sync::oneshot::channel();
+        let open = |u: &str| {
+            tokio::spawn(browser(u.to_string(), Some("the-code")));
+            Ok(())
+        };
+        let result = connect(
+            "dev.a",
+            &provider(),
+            &grant(),
+            secrets.clone(),
+            post,
+            &cache,
+            0,
+            open,
+            cancel,
+            &pages(),
+        )
+        .await;
+        assert_eq!(result.err().as_deref(), Some("cancelled"));
+        assert!(secrets.0.lock().unwrap().is_empty());
+        assert_eq!(cache.get("dev.a", &provider(), 0), None);
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_uses_the_entered_client_id_and_tenant() {
+        let manifest = zeima_core::addon::AddonManifest::parse(
+            "id = \"com.example.poc\"\nname = \"p\"\nversion = \"1.0.0\"\nauthor = \"x\"\nwasm = \"a.wasm\"\npermissions = [\"network\"]\nallowed_hosts = [\"api.example.com\"]\n[[oauth]]\nid = \"ms\"\nname = \"M\"\nauth_url = \"https://login.example.com/{tenant}/authorize\"\ntoken_url = \"https://login.example.com/{tenant}/token\"\n[oauth.configurable]\nclient_id = true\ntenant = { default = \"common\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            AddonProvider::resolve(&manifest.oauth[0], &OAuthConfig::default()),
+            None
+        );
+        let config = OAuthConfig {
+            client_id: "12345678-90ab-cdef-1234-567890abcdef".into(),
+            tenant: Some("contoso.com".into()),
+        };
+        let account = AddonProvider::resolve(&manifest.oauth[0], &config).unwrap();
+        // Nothing is packaged, so a bare token belongs to nothing.
+        assert_eq!(account.grant, Grant::Addon { packaged: None });
+        let url = authorize_url(&account.provider, "http://127.0.0.1:1", "s", "v").unwrap();
+        let url = url::Url::parse(&url).unwrap();
+        assert_eq!(url.path(), "/contoso.com/authorize");
+        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["client_id"], config.client_id);
     }
 }

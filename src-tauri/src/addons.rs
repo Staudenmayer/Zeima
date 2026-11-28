@@ -20,14 +20,14 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 use zeima_addon_sdk as sdk;
-use zeima_core::addon::{AddonManifest, Hook, OAuthProvider, Permission, SettingType};
+use zeima_core::addon::{AddonManifest, Hook, OAuthConfig, Permission, SettingType};
 use zeima_core::events::DomainEvent;
 use zeima_core::model::{EntryInput, EntrySource};
 use zeima_core::summary::Range;
 use zeima_core::AddonRecord;
 
 use crate::events::DataKind;
-use crate::oauth::{PostForm, TokenCache};
+use crate::oauth::{AddonProvider, PostForm, TokenCache};
 use crate::secrets::{entry_name, Keychain, Secrets};
 use crate::state::AppState;
 
@@ -39,6 +39,10 @@ const SUGGEST_TIMEOUT: Duration = Duration::from_millis(800);
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Most timeline items taken from one addon per request.
 const MAX_TIMELINE_ITEMS: usize = 500;
+/// Most outside answers taken from one addon for one meeting.
+const MAX_EXTERNAL_RESPONSES: usize = 300;
+/// Focusing the window syncs an addon at most this often.
+const FOCUS_PAUSE_MS: i64 = 60_000;
 /// Longest secret key.
 const MAX_SECRET_KEY_BYTES: usize = 256;
 /// 64 KiB pages: 1024 = 64 MiB per plugin.
@@ -63,6 +67,8 @@ pub struct Addons {
     pub tokens: Arc<TokenCache>,
     /// Running account sign-ins by addon id; sending cancels.
     sign_ins: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    /// One (re)load at a time, so that none puts back older account settings.
+    reloading: tokio::sync::Mutex<()>,
     /// Publishers the server's registry names (their keys are trusted next to the built-in ones).
     publishers: Mutex<Vec<crate::registry::Publisher>>,
     /// What the person's organizations allow.
@@ -92,6 +98,59 @@ pub fn read_manifest(dir: &Path) -> Result<AddonManifest, String> {
 /// Shows a desktop notification (title, body).
 pub type NotifyFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// A member of an organization as its server lists them.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct OrgPerson {
+    pub id: String,
+    pub name: Option<String>,
+    /// A server may leave an address out.
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// The members of an organization (by its id), from its server.
+pub type PeopleFn = Arc<dyn Fn(&str) -> Result<Vec<OrgPerson>, String> + Send + Sync>;
+
+/// How long a fetched list of members is used again.
+const PEOPLE_TTL: Duration = Duration::from_secs(10 * 60);
+
+type PeopleCache = Mutex<HashMap<String, (std::time::Instant, Vec<OrgPerson>)>>;
+
+/// [`PeopleFn`] of the running app: asks the signed-in server, remembering the answer for a while.
+fn server_people(app: AppHandle) -> PeopleFn {
+    static CACHE: std::sync::OnceLock<PeopleCache> = std::sync::OnceLock::new();
+    Arc::new(move |org_id| {
+        let (server, token) = block_on(crate::account::current_token(&app))?
+            .ok_or_else(|| "sign in to read the people of the organization".to_string())?;
+        let key = format!("{server}|{org_id}");
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some((at, people)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            if at.elapsed() < PEOPLE_TTL {
+                return Ok(people.clone());
+            }
+        }
+        // The id comes from this device's database; keep it to one path segment.
+        if !org_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("unexpected organization id".into());
+        }
+        let (discovery, _) = crate::account::discover(&server)?;
+        let url = format!(
+            "{}/v1/orgs/{org_id}/directory",
+            discovery.api_url.trim_end_matches('/')
+        );
+        let (status, text) = crate::org::call("GET", &url, &token, None)?;
+        if status != 200 {
+            return Err(format!("the server answered {status} for the directory"));
+        }
+        let people: Vec<OrgPerson> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (std::time::Instant::now(), people.clone()));
+        Ok(people)
+    })
+}
+
 /// What the host functions use besides the core; the app passes Tauri
 /// based ones, tests their own.
 #[derive(Clone)]
@@ -100,6 +159,9 @@ pub struct HostServices {
     pub notify: NotifyFn,
     /// Called after an addon created an entry, so windows reload.
     pub entries_changed: Arc<dyn Fn() + Send + Sync>,
+    /// Called after an addon answered a meeting.
+    pub meetings_changed: Arc<dyn Fn() + Send + Sync>,
+    pub people: PeopleFn,
     pub secrets: Secrets,
     /// HTTP for the account sign-in's token requests.
     pub post_form: PostForm,
@@ -112,6 +174,7 @@ impl HostServices {
     pub fn for_app(app: &AppHandle) -> Self {
         let notify_app = app.clone();
         let changed_app = app.clone();
+        let meetings_app = app.clone();
         Self {
             core: app.state::<AppState>().core.clone(),
             secrets: Arc::new(Keychain),
@@ -127,6 +190,13 @@ impl HostServices {
                     crate::commands::changed(&app, &[DataKind::Entry]).await;
                 });
             }),
+            meetings_changed: Arc::new(move || {
+                let app = meetings_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::commands::changed(&app, &[DataKind::Timeline]).await;
+                });
+            }),
+            people: server_people(app.clone()),
         }
     }
 }
@@ -137,7 +207,10 @@ struct HostCtx {
     addon_id: String,
     addon_name: String,
     granted: Vec<Permission>,
-    oauth: Vec<OAuthProvider>,
+    /// The accounts that are set up, resolved at load.
+    oauth: Vec<AddonProvider>,
+    /// Every account the manifest declares.
+    oauth_declared: Vec<String>,
 }
 
 impl HostCtx {
@@ -266,6 +339,25 @@ fn date_range(range: &sdk::DateRange) -> Result<(chrono::NaiveDate, chrono::Naiv
     Ok((from, to))
 }
 
+/// Every workspace the person can read: personal, then the organizations'.
+fn cores(ctx: &HostCtx) -> Vec<Arc<zeima_core::Core>> {
+    block_on(crate::workspaces::cores_of(&ctx.services.core))
+}
+
+fn zeima_list_workspaces(
+    p: &mut CurrentPlugin,
+    i: &[Val],
+    o: &mut [Val],
+    u: UserData<HostCtx>,
+) -> HostResult {
+    host(p, i, o, u, None, |ctx, (): ()| {
+        Ok(cores(ctx)
+            .iter()
+            .map(|c| c.ctx().workspace_id.clone())
+            .collect::<Vec<_>>())
+    })
+}
+
 fn zeima_list_meetings(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
     host(
         p,
@@ -274,18 +366,95 @@ fn zeima_list_meetings(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserD
         u,
         Some(Permission::MeetingsRead),
         |ctx, range: sdk::Range| {
-            // Meetings exist in an organization's workspace; elsewhere there are none.
-            let list = if ctx.core().ctx().shared {
-                block_on(ctx.core().meetings_between(range.from, range.to))?
-            } else {
-                Vec::new()
-            };
-            let mut list = convert::<_, Vec<sdk::MeetingOccurrence>>(list)?;
-            let me = ctx.core().ctx().user_id.clone();
-            for o in &mut list {
-                o.is_organizer = o.meeting.user_id == me;
+            // Meetings exist in organizations' workspaces; the personal one has none.
+            let mut all = Vec::new();
+            for core in cores(ctx).iter().filter(|c| c.ctx().shared) {
+                let list = block_on(core.meetings_between(range.from, range.to))?;
+                let mut list = convert::<_, Vec<sdk::MeetingOccurrence>>(list)?;
+                for o in &mut list {
+                    o.is_organizer = o.meeting.user_id == core.ctx().user_id;
+                }
+                all.extend(list);
             }
-            Ok(list)
+            all.sort_by(|a, b| (a.start_at, &a.meeting.id).cmp(&(b.start_at, &b.meeting.id)));
+            Ok(all)
+        },
+    )
+}
+
+/// The organization workspace that holds a meeting the person takes part in.
+fn meeting_in(
+    ctx: &HostCtx,
+    id: &str,
+) -> Result<(Arc<zeima_core::Core>, zeima_core::Meeting), extism::Error> {
+    for core in cores(ctx).into_iter().filter(|c| c.ctx().shared) {
+        match block_on(core.get_meeting(id)) {
+            Ok(m) => {
+                let me = &core.ctx().user_id;
+                if m.user_id != *me && !m.attendee_ids.contains(me) {
+                    break;
+                }
+                return Ok((core, m));
+            }
+            Err(zeima_core::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(extism::Error::msg("no meeting of yours has that id"))
+}
+
+fn zeima_meeting_people(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserData<HostCtx>) -> HostResult {
+    host(
+        p,
+        i,
+        o,
+        u,
+        Some(Permission::PeopleRead),
+        |ctx, meeting_id: String| {
+            let (core, meeting) = meeting_in(ctx, &meeting_id)?;
+            let workspace = &core.ctx().workspace_id;
+            let org_id = block_on(core.workspaces())?
+                .into_iter()
+                .find(|w| w.id == *workspace)
+                .and_then(|w| w.org_id)
+                .ok_or_else(|| extism::Error::msg("the meeting belongs to no organization"))?;
+            let known = (ctx.services.people)(&org_id).map_err(extism::Error::msg)?;
+            // Only the people of this meeting, never the whole directory.
+            Ok(std::iter::once(&meeting.user_id)
+                .chain(&meeting.attendee_ids)
+                .map(|id| {
+                    let found = known.iter().find(|p| p.id == *id);
+                    sdk::Person {
+                        user_id: id.clone(),
+                        name: found.and_then(|p| p.name.clone()),
+                        email: found.and_then(|p| p.email.clone()),
+                        is_me: *id == core.ctx().user_id,
+                        is_organizer: *id == meeting.user_id,
+                    }
+                })
+                .collect::<Vec<_>>())
+        },
+    )
+}
+
+fn zeima_respond_to_meeting(
+    p: &mut CurrentPlugin,
+    i: &[Val],
+    o: &mut [Val],
+    u: UserData<HostCtx>,
+) -> HostResult {
+    host(
+        p,
+        i,
+        o,
+        u,
+        Some(Permission::MeetingsRespond),
+        |ctx, answer: sdk::MeetingAnswer| {
+            let (core, _) = meeting_in(ctx, &answer.meeting_id)?;
+            let status: zeima_core::RsvpStatus = answer.status.parse()?;
+            block_on(core.respond_to_meeting(&answer.meeting_id, status, answer.occurrence_at))?;
+            (ctx.services.meetings_changed)();
+            Ok(())
         },
     )
 }
@@ -299,15 +468,21 @@ fn zeima_list_absences(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserD
         Some(Permission::AbsencesRead),
         |ctx, range: sdk::DateRange| {
             let (from, to) = date_range(&range)?;
-            let mut list = convert::<_, Vec<sdk::Absence>>(block_on(ctx.core().list_absences(from, to))?)?;
-            let types = block_on(ctx.core().list_absence_types())?;
-            for a in &mut list {
-                if let Some(t) = types.iter().find(|t| t.id == a.type_id) {
-                    a.type_name = t.name.clone();
-                    a.type_key = t.key.clone();
+            let mut all = Vec::new();
+            for core in cores(ctx) {
+                let mut list = convert::<_, Vec<sdk::Absence>>(block_on(core.list_absences(from, to))?)?;
+                let types = block_on(core.list_absence_types())?;
+                for a in &mut list {
+                    a.workspace_id = core.ctx().workspace_id.clone();
+                    if let Some(t) = types.iter().find(|t| t.id == a.type_id) {
+                        a.type_name = t.name.clone();
+                        a.type_key = t.key.clone();
+                    }
                 }
+                all.extend(list);
             }
-            Ok(list)
+            all.sort_by(|a, b| (&a.start_date, &a.id).cmp(&(&b.start_date, &b.id)));
+            Ok(all)
         },
     )
 }
@@ -491,24 +666,36 @@ fn zeima_oauth_token(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDat
         u,
         Some(Permission::Network),
         |ctx, provider_id: String| {
-            let provider = ctx
-                .oauth
-                .iter()
-                .find(|p| p.id == provider_id)
-                .ok_or_else(|| extism::Error::msg(format!("no [[oauth]] provider '{provider_id}'")))?;
+            let Some(account) = ctx.oauth.iter().find(|a| a.provider.id == provider_id) else {
+                // Not set up yet: like not connected, so the add-on waits quietly.
+                if ctx.oauth_declared.contains(&provider_id) {
+                    return Ok(None);
+                }
+                return Err(extism::Error::msg(format!(
+                    "no [[oauth]] provider '{provider_id}'"
+                )));
+            };
+            let provider = &account.provider;
             let s = &ctx.services;
             let token = crate::oauth::access_token(
                 &ctx.addon_id,
                 provider,
+                &account.grant,
                 s.secrets.as_ref(),
                 &s.addon_post_form,
                 &s.tokens,
                 s.core.now_ms(),
             )
             .map_err(extism::Error::msg)?;
-            if token.is_none() {
+            let name = crate::oauth::secret_name(&provider.id);
+            // A grant that is kept belongs to a newer sign-in than this call: leave it recorded.
+            if token.is_none()
+                && s.secrets
+                    .get(&entry_name(&ctx.addon_id, &name))
+                    .map_err(extism::Error::msg)?
+                    .is_none()
+            {
                 // Not connected (any more): the Addons page shows it.
-                let name = crate::oauth::secret_name(&provider.id);
                 block_on(ctx.core().set_addon_secret_name(&ctx.addon_id, &name, false))?;
             }
             Ok(token)
@@ -582,6 +769,7 @@ fn build_plugin(
     dir: &Path,
     manifest: &AddonManifest,
     record: &AddonRecord,
+    accounts: &BTreeMap<String, OAuthConfig>,
 ) -> Result<Plugin, String> {
     // Hosts the person typed into a setting may be on their own network (a self-hosted server); the names in the
     // manifest may not (vendor/README-ZEIMA.md).
@@ -601,7 +789,12 @@ fn build_plugin(
         addon_id: manifest.id.clone(),
         addon_name: manifest.name.clone(),
         granted: record.granted.clone(),
-        oauth: manifest.oauth.clone(),
+        oauth: manifest
+            .oauth
+            .iter()
+            .filter_map(|p| AddonProvider::resolve(p, &accounts.get(&p.id).cloned().unwrap_or_default()))
+            .collect(),
+        oauth_declared: manifest.oauth.iter().map(|p| p.id.clone()).collect(),
     });
     PluginBuilder::new(wasm_manifest)
         .with_wasi(false)
@@ -686,7 +879,34 @@ fn build_plugin(
             data.clone(),
             zeima_secret_set,
         )
-        .with_function(sdk::host_fns::OAUTH_TOKEN, [PTR], [PTR], data, zeima_oauth_token)
+        .with_function(
+            sdk::host_fns::OAUTH_TOKEN,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_oauth_token,
+        )
+        .with_function(
+            sdk::host_fns::LIST_WORKSPACES,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_list_workspaces,
+        )
+        .with_function(
+            sdk::host_fns::MEETING_PEOPLE,
+            [PTR],
+            [PTR],
+            data.clone(),
+            zeima_meeting_people,
+        )
+        .with_function(
+            sdk::host_fns::RESPOND_TO_MEETING,
+            [PTR],
+            [PTR],
+            data,
+            zeima_respond_to_meeting,
+        )
         .build()
         .map_err(|e| format!("could not load {}: {e}", manifest.wasm))
 }
@@ -790,7 +1010,8 @@ impl Addons {
     }
 
     /// (Re)loads an addon if it is enabled, otherwise unloads it.
-    pub fn reload(&self, app: &AppHandle, record: &AddonRecord) {
+    pub async fn reload(&self, app: &AppHandle, record: &AddonRecord) {
+        let _one_at_a_time = self.reloading.lock().await;
         self.unload(&record.id);
         if !record.enabled {
             self.set_error(&record.id, None);
@@ -803,10 +1024,13 @@ impl Addons {
             self.set_error(&record.id, Some(reason));
             return;
         }
+        let accounts = app.state::<AppState>().core.addon_oauth_config(&record.id).await;
         let result = addons_dir(app).map_err(|e| e.to_string()).and_then(|dir| {
             let dir = dir.join(&record.id);
             let manifest = read_manifest(&dir)?;
-            let plugin = build_plugin(&HostServices::for_app(app), &dir, &manifest, record)?;
+            let accounts = accounts.map_err(|e| e.to_string())?;
+            let services = HostServices::for_app(app);
+            let plugin = build_plugin(&services, &dir, &manifest, record, &accounts)?;
             Ok(Loaded {
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
@@ -960,6 +1184,58 @@ impl Addons {
         }
     }
 
+    /// Participants' answers from other systems for one date of a meeting: (addon id, addon name, answer).
+    pub async fn meeting_responses(
+        &self,
+        request: &sdk::MeetingResponsesRequest,
+    ) -> Vec<(String, String, sdk::ExternalResponse)> {
+        let input = serde_json::to_string(request).unwrap_or_default();
+        let mut out = Vec::new();
+        for addon in self.loaded() {
+            if !addon.manifest.hooks.contains(&Hook::MeetingResponses) {
+                continue;
+            }
+            let Some(json) = self
+                .call(&addon, "meeting_responses", input.clone(), TIMELINE_TIMEOUT)
+                .await
+            else {
+                continue;
+            };
+            match serde_json::from_str::<Vec<sdk::ExternalResponse>>(&json) {
+                Ok(list) => out.extend(
+                    list.into_iter()
+                        .take(MAX_EXTERNAL_RESPONSES)
+                        .map(|r| (addon.manifest.id.clone(), addon.manifest.name.clone(), r)),
+                ),
+                Err(e) => self.set_error(&addon.manifest.id, Some(format!("meeting_responses: {e}"))),
+            }
+        }
+        out
+    }
+
+    /// The app's window got the focus: addons with `sync_on_focus` are due again if their last
+    /// tick is at least a minute old. Returns whether any is.
+    pub fn focused(&self, now: i64) -> bool {
+        let wanting: Vec<_> = self
+            .loaded()
+            .into_iter()
+            .filter(|a| a.manifest.sync_on_focus)
+            .collect();
+        let mut last = self.last_tick.lock().unwrap_or_else(|e| e.into_inner());
+        let mut due = false;
+        for addon in wanting {
+            let id = &addon.manifest.id;
+            if last
+                .get(id)
+                .is_none_or(|at| now.saturating_sub(*at) >= FOCUS_PAUSE_MS)
+            {
+                last.remove(id);
+                due = true;
+            }
+        }
+        due
+    }
+
     /// `schedule.tick` for addons whose interval has passed; returns
     /// whether any ran (their timeline items may have changed).
     pub async fn tick(&self, now: i64, tz: chrono_tz::Tz) -> bool {
@@ -1095,7 +1371,7 @@ pub fn start(app: &AppHandle) {
         match state.core.list_addons().await {
             Ok(records) => {
                 for record in records {
-                    addons.reload(&app, &record);
+                    addons.reload(&app, &record).await;
                 }
             }
             Err(err) => eprintln!("could not list addons: {err}"),
@@ -1188,6 +1464,20 @@ mod tests {
         _dir: PathBuf,
     }
 
+    fn test_people() -> Vec<super::OrgPerson> {
+        [
+            ("alice", "Alice", "alice@example.com"),
+            ("bob", "Bob", "bob@example.com"),
+        ]
+        .into_iter()
+        .map(|(id, name, email)| super::OrgPerson {
+            id: id.into(),
+            name: Some(name.into()),
+            email: Some(email.into()),
+        })
+        .collect()
+    }
+
     /// Loads a built example addon with `granted`; `None` if not built.
     async fn load(package: &str, granted: &[Permission]) -> Option<Fixture> {
         load_with(package, granted, &[]).await
@@ -1238,6 +1528,9 @@ mod tests {
             core: core.clone(),
             notify: Arc::new(move |t, b| sink.lock().unwrap().push((t.to_string(), b.to_string()))),
             entries_changed: Arc::new(|| {}),
+            meetings_changed: Arc::new(|| {}),
+            // The organization's server in tests: two members with addresses.
+            people: Arc::new(|_| Ok(test_people())),
             secrets: secrets.clone(),
             // Every refresh succeeds.
             post_form: Arc::new(|_, _| Err("unused".into())),
@@ -1247,7 +1540,8 @@ mod tests {
             }),
             tokens: Arc::new(TokenCache::default()),
         };
-        let plugin = build_plugin(&services, &dir, &manifest, &record).unwrap();
+        let accounts = core.addon_oauth_config(&manifest.id).await.unwrap();
+        let plugin = build_plugin(&services, &dir, &manifest, &record, &accounts).unwrap();
         let addons = Addons::default();
         addons.loaded.lock().unwrap().insert(
             manifest.id.clone(),
@@ -1323,6 +1617,40 @@ mod tests {
         f.addons.tick(T0, chrono_tz::UTC).await;
         let items = f.addons.timeline(&request).await;
         assert_eq!(items[0].1.title, format!("token=at-1 key=key-{T0}"));
+    }
+
+    /// A call that cannot use the stored grant, because it is of another registration, leaves the account recorded.
+    #[tokio::test]
+    async fn a_grant_of_another_registration_stays_connected() {
+        let Some(f) = load(HOST_TEST, &[Permission::Network]).await else {
+            return;
+        };
+        let id = "dev.zeima.host-test";
+        let stored = r#"{"v":1,"rt":"rt-new","client_id":"newer","token_url":"https://login.example.com/t"}"#;
+        f.secrets
+            .set("addon:dev.zeima.host-test:oauth:demo", stored)
+            .unwrap();
+        f.core
+            .set_addon_secret_name(id, "oauth:demo", true)
+            .await
+            .unwrap();
+        let request = sdk::TimelineRequest {
+            range: sdk::Range {
+                from: T0,
+                to: T0 + 24 * HOUR,
+            },
+            timezone: "UTC".into(),
+        };
+        assert_eq!(f.addons.timeline(&request).await[0].1.title, "token= key=");
+        assert_eq!(f.addons.error(id), None);
+        assert!(f
+            .core
+            .addon_secret_names(id)
+            .await
+            .unwrap()
+            .contains(&"oauth:demo".to_string()));
+        let kept = f.secrets.get("addon:dev.zeima.host-test:oauth:demo").unwrap();
+        assert_eq!(kept.as_deref(), Some(stored));
     }
 
     #[tokio::test]
@@ -1708,5 +2036,127 @@ mod tests {
             )
             .await;
         assert!(f.notifications.lock().unwrap().is_empty());
+    }
+
+    /// A signed-in person (`alice`) with an organization's workspace holding a meeting
+    /// organized by `bob`; returns the handle on that workspace and the meeting's id.
+    async fn organization(f: &Fixture) -> (zeima_core::Core, String) {
+        f.core
+            .adopt_org_workspace("ws-org", "org-1", "Acme", "alice", "Alice")
+            .await
+            .unwrap();
+        f.core
+            .set_meta(crate::workspaces::ACCOUNT_USER_KEY, "alice")
+            .await
+            .unwrap();
+        f.core
+            .adopt_org_workspace("ws-org", "org-1", "Acme", "bob", "Bob")
+            .await
+            .unwrap();
+        let bob = f.core.scoped("ws-org", "bob");
+        let meeting = bob
+            .create_meeting(zeima_core::MeetingInput {
+                title: "Planning".into(),
+                start_at: T0 + HOUR,
+                end_at: T0 + 2 * HOUR,
+                tz: Some("UTC".into()),
+                location: None,
+                room_id: None,
+                online_url: None,
+                project_id: None,
+                activity_id: None,
+                tag_ids: Vec::new(),
+                billable: false,
+                cost_center_id: None,
+                note: String::new(),
+                rrule: None,
+                attendee_ids: vec!["alice".into()],
+            })
+            .await
+            .unwrap();
+        (f.core.scoped("ws-org", "alice"), meeting.id)
+    }
+
+    const MEETING_PERMISSIONS: [Permission; 3] = [
+        Permission::MeetingsRead,
+        Permission::MeetingsRespond,
+        Permission::PeopleRead,
+    ];
+
+    #[tokio::test]
+    async fn addons_see_and_answer_the_meetings_of_organizations() {
+        let Some(f) = load(HOST_TEST, &MEETING_PERMISSIONS).await else {
+            return;
+        };
+        let (alice, meeting) = organization(&f).await;
+        let seen = f.addons.suggest("meetings").await;
+        assert_eq!(f.addons.error("dev.zeima.host-test"), None);
+        assert_eq!(
+            seen[0].1.label,
+            "Planning organizer=false answer= bob <bob@example.com>, alice <alice@example.com> me"
+        );
+        f.addons.suggest(&format!("answer {meeting}")).await;
+        assert_eq!(f.addons.error("dev.zeima.host-test"), None);
+        let after = alice.meetings_between(T0, T0 + 24 * HOUR).await.unwrap();
+        assert_eq!(after[0].my_status, Some(zeima_core::RsvpStatus::Accepted));
+    }
+
+    #[tokio::test]
+    async fn answering_and_reading_people_need_their_permissions() {
+        let Some(f) = load(HOST_TEST, &[Permission::MeetingsRead]).await else {
+            return;
+        };
+        let (alice, meeting) = organization(&f).await;
+        let id = "dev.zeima.host-test";
+        f.addons.suggest("meetings").await;
+        assert!(f.addons.error(id).unwrap().contains("permission 'people:read'"));
+        f.addons.suggest(&format!("answer {meeting}")).await;
+        assert!(f
+            .addons
+            .error(id)
+            .unwrap()
+            .contains("permission 'meetings:respond'"));
+        let after = alice.meetings_between(T0, T0 + 24 * HOUR).await.unwrap();
+        assert_eq!(after[0].my_status, None);
+    }
+
+    #[tokio::test]
+    async fn the_microsoft_addon_loads_and_waits_for_an_account() {
+        let id = "dev.zeima.microsoft-calendar";
+        let Some(f) = load("dev.zeima.microsoft-calendar-1.0.0.zip", &[Permission::Network]).await else {
+            return;
+        };
+        // The package has no app registration, so the account is not set up: the add-on gets no token (a grant
+        // that is still there is not used) and waits without an error.
+        let grant = "addon:dev.zeima.microsoft-calendar:oauth:microsoft";
+        f.secrets.set(grant, "rt-1").unwrap();
+        assert!(f.addons.tick(T0, chrono_tz::UTC).await);
+        assert_eq!(f.addons.error(id), None);
+        f.addons
+            .dispatch_app_event(
+                "absence.changed",
+                serde_json::json!({ "change": "deleted", "absenceId": "a" }),
+            )
+            .await;
+        let request = sdk::TimelineRequest {
+            range: sdk::Range {
+                from: T0,
+                to: T0 + 24 * HOUR,
+            },
+            timezone: "UTC".into(),
+        };
+        assert!(f.addons.timeline(&request).await.is_empty());
+        let request = sdk::MeetingResponsesRequest {
+            meeting_id: "m".into(),
+            occurrence_at: T0,
+        };
+        assert!(f.addons.meeting_responses(&request).await.is_empty());
+        assert_eq!(f.addons.error(id), None);
+        // Focusing the window makes it due again, but not within a minute.
+        assert!(!f.addons.focused(T0 + 30_000));
+        assert!(f.addons.focused(T0 + 61_000));
+        assert!(f.addons.tick(T0 + 61_000, chrono_tz::UTC).await);
+        assert_eq!(f.addons.error(id), None);
+        assert_eq!(f.secrets.get(grant).unwrap().as_deref(), Some("rt-1"));
     }
 }

@@ -96,6 +96,11 @@
         "$ref": "#/$defs/SettingField"
       }
     },
+    "sync_on_focus": {
+      "description": "Also run `schedule.tick` when the app's window gets the focus (at most\nonce a minute).",
+      "type": "boolean",
+      "default": false
+    },
     "version": {
       "description": "`MAJOR.MINOR.PATCH`.",
       "type": "string"
@@ -114,6 +119,20 @@
     "author"
   ],
   "$defs": {
+    "ClientIdFormat": {
+      "oneOf": [
+        {
+          "description": "A GUID, as Microsoft uses.",
+          "type": "string",
+          "const": "uuid"
+        },
+        {
+          "description": "1 to 128 letters, digits, `.`, `_` and `-`.",
+          "type": "string",
+          "const": "token"
+        }
+      ]
+    },
     "ExportFormatDef": {
       "type": "object",
       "properties": {
@@ -179,8 +198,42 @@
           "description": "Items shown in the timesheet calendar, e.g. calendar events.",
           "type": "string",
           "const": "timeline.events"
+        },
+        {
+          "description": "Answers participants gave elsewhere, shown beside a meeting.",
+          "type": "string",
+          "const": "meeting.responses"
         }
       ]
+    },
+    "OAuthConfigurable": {
+      "description": "`[oauth.configurable]`: the parts of a provider entered in the app after installing.",
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "description": "The person may enter the client id.",
+          "type": "boolean",
+          "default": false
+        },
+        "client_id_format": {
+          "description": "What a client id has to look like.",
+          "$ref": "#/$defs/ClientIdFormat",
+          "default": "uuid"
+        },
+        "tenant": {
+          "description": "Declares `{tenant}`, a path segment of `auth_url` and `token_url` the person may set.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TenantParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "OAuthProvider": {
       "description": "An account the user can connect on the Addons page (OAuth 2\nauthorization code flow with PKCE in the system browser). The app keeps\nthe refresh token in the OS keychain; the addon only gets access tokens\n(`host::oauth_token`).",
@@ -199,13 +252,27 @@
           "type": "string"
         },
         "client_id": {
-          "type": "string"
+          "description": "May be empty only if `configurable.client_id` is set: the person then enters it in the app.",
+          "type": "string",
+          "default": ""
         },
         "client_secret": {
           "description": "Only for providers that require one for desktop apps (Google);\nit is not secret in an app that users install.",
           "type": [
             "string",
             "null"
+          ],
+          "default": null
+        },
+        "configurable": {
+          "description": "What the person may set about this account in the app (their own app registration).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OAuthConfigurable"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         },
@@ -242,8 +309,7 @@
         "id",
         "name",
         "auth_url",
-        "token_url",
-        "client_id"
+        "token_url"
       ]
     },
     "Permission": {
@@ -276,6 +342,16 @@
           "description": "Read the person's meetings and what they answered (organization workspaces).",
           "type": "string",
           "const": "meetings:read"
+        },
+        {
+          "description": "Answer meetings in the person's name.",
+          "type": "string",
+          "const": "meetings:respond"
+        },
+        {
+          "description": "Read names and email addresses of the people in the person's meetings.",
+          "type": "string",
+          "const": "people:read"
         },
         {
           "description": "Read the person's absences and their approval status.",
@@ -382,6 +458,20 @@
           "const": "password"
         }
       ]
+    },
+    "TenantParam": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "description": "Used while the person has not entered a tenant.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

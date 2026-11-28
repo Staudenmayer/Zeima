@@ -173,11 +173,22 @@ export const commands = {
 	 *  authorized until the user removes it there).
 	 */
 	addonOauthDisconnect: (id: string, providerId: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_oauth_disconnect", { id, providerId })),
+	/**  The app registration of each of the add-on's accounts. */
+	addonOauthConfig: (id: string) => typedError<AddonOAuthSetup[], CmdError>(__TAURI_INVOKE("addon_oauth_config", { id })),
+	/**
+	 *  Sets the app registration an account signs in with, after the person confirms it. An empty client id or tenant
+	 *  means the package's own. Signs the account out.
+	 */
+	addonOauthConfigure: (id: string, providerId: string, clientId: string, tenant: string | null) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_oauth_configure", { id, providerId, clientId, tenant })),
+	/**  Removes what was entered for an account, after the person confirms it. Signs the account out. */
+	addonOauthReset: (id: string, providerId: string) => typedError<AddonInfo, CmdError>(__TAURI_INVOKE("addon_oauth_reset", { id, providerId })),
 	/**
 	 *  Items of all addons overlapping `[from, to)` (unix ms; `f64` because
 	 *  IPC numbers are JS numbers).
 	 */
 	addonTimeline: (from: number | null, to: number | null) => typedError<AddonTimelineItem[], CmdError>(__TAURI_INVOKE("addon_timeline", { from, to })),
+	/**  What addons know about the participants' answers to one date of a meeting. */
+	addonMeetingResponses: (meetingId: string, occurrenceAt: number | null) => typedError<AddonMeetingResponse[], CmdError>(__TAURI_INVOKE("addon_meeting_responses", { meetingId, occurrenceAt })),
 	accountStatus: () => typedError<AccountStatus, CmdError>(__TAURI_INVOKE("account_status")),
 	/**
 	 *  Sets (or, with `None`, clears) the server. Checks that it is a Zeima
@@ -395,6 +406,8 @@ export type AddonInfo = {
 	error: string | null,
 	/**  `[[oauth]]` providers with a connected account. */
 	connected: string[],
+	/**  An `[[oauth]]` provider lacks a client id or tenant, so it cannot be connected yet. */
+	needsSetup: boolean,
 	/**  Who made it, as far as the app can tell. */
 	signature: SignatureCheck,
 	/**  Why an organization the person belongs to does not let it run (and it is not running). */
@@ -429,12 +442,42 @@ export type AddonManifest = {
 	hooks?: Hook[],
 	/**  Interval for `schedule.tick`, at least 1. */
 	schedule_minutes?: number | null,
+	/**
+	 *  Also run `schedule.tick` when the app's window gets the focus (at most
+	 *  once a minute).
+	 */
+	sync_on_focus?: boolean,
 	/**  Formats offered in the report export menu (`report.export`). */
 	export_formats?: ExportFormatDef[],
 	/**  Settings form, in display order. */
 	settings?: SettingField[],
 	/**  Accounts the user can connect (needs `network`). */
 	oauth?: OAuthProvider[],
+};
+
+/**  A participant's answer another system knows (`meeting.responses`). */
+export type AddonMeetingResponse = {
+	addonId: string,
+	addonName: string,
+	userId: string | null,
+	name: string | null,
+	email: string | null,
+	/**  `accepted`, `tentative`, `declined` or `none`. */
+	status: string,
+};
+
+/**  A provider's app registration as it is in effect. */
+export type AddonOAuthSetup = {
+	providerId: string,
+	name: string,
+	/**  Empty if there is none. */
+	clientId: string,
+	tenant: string | null,
+	source: OAuthConfigSource,
+	tenantSupported: boolean,
+	clientIdConfigurable: boolean,
+	/**  It can be connected. */
+	configured: boolean,
 };
 
 /**  A package the user picked, before installing. */
@@ -635,6 +678,12 @@ export type BulkResult = {
 	changed: number,
 	skippedLocked: number,
 };
+
+export type ClientIdFormat = 
+/**  A GUID, as Microsoft uses. */
+"uuid" | 
+/**  1 to 128 letters, digits, `.`, `_` and `-`. */
+"token";
 
 export type CmdError = {
 	/**  Stable code: not_found, validation, conflict, database, … */
@@ -838,7 +887,9 @@ export type Hook = "entry.started" | "entry.stopped" | "entry.created" | "entry.
 /**  Called every `schedule_minutes`. */
 "schedule.tick" | 
 /**  Items shown in the timesheet calendar, e.g. calendar events. */
-"timeline.events";
+"timeline.events" | 
+/**  Answers participants gave elsewhere, shown beside a meeting. */
+"meeting.responses";
 
 export type IdTotal = {
 	id: string,
@@ -984,6 +1035,25 @@ export type NumberFormat =
 /**  `7,5` */
 "comma";
 
+/**  Where the values in effect come from. */
+export type OAuthConfigSource = 
+/**  Entered in the app. */
+"user" | 
+/**  The package's own. */
+"packaged" | 
+/**  There are none. */
+"none";
+
+/**  `[oauth.configurable]`: the parts of a provider entered in the app after installing. */
+export type OAuthConfigurable = {
+	/**  The person may enter the client id. */
+	client_id?: boolean,
+	/**  What a client id has to look like. */
+	client_id_format?: ClientIdFormat,
+	/**  Declares `{tenant}`, a path segment of `auth_url` and `token_url` the person may set. */
+	tenant?: TenantParam | null,
+};
+
 /**
  *  An account the user can connect on the Addons page (OAuth 2
  *  authorization code flow with PKCE in the system browser). The app keeps
@@ -999,7 +1069,8 @@ export type OAuthProvider = {
 	auth_url: string,
 	/**  `https://` token endpoint. */
 	token_url: string,
-	client_id: string,
+	/**  May be empty only if `configurable.client_id` is set: the person then enters it in the app. */
+	client_id?: string,
 	/**
 	 *  Only for providers that require one for desktop apps (Google);
 	 *  it is not secret in an app that users install.
@@ -1017,6 +1088,8 @@ export type OAuthProvider = {
 	 *  `http://<host>:<port>` with a free port.
 	 */
 	redirect_host?: string | null,
+	/**  What the person may set about this account in the app (their own app registration). */
+	configurable?: OAuthConfigurable | null,
 };
 
 /**  A place people work from, with room for `capacity` people a day. */
@@ -1083,6 +1156,10 @@ export type Permission =
 "activities:read" | "tags:read" | "cost-centers:read" | 
 /**  Read the person's meetings and what they answered (organization workspaces). */
 "meetings:read" | 
+/**  Answer meetings in the person's name. */
+"meetings:respond" | 
+/**  Read names and email addresses of the people in the person's meetings. */
+"people:read" | 
 /**  Read the person's absences and their approval status. */
 "absences:read" | 
 /**  Read work days: target, worked time, balance, holidays. */
@@ -1501,6 +1578,11 @@ export type TeamMember = {
 	tags: IdTotal[],
 	/**  Per cost center, longest first. */
 	costCenters: IdTotal[],
+};
+
+export type TenantParam = {
+	/**  Used while the person has not entered a tenant. */
+	default?: string | null,
 };
 
 export type TimeEntry = {

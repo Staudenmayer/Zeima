@@ -15,6 +15,7 @@ import { fromInputs, toDateInput, toTimeInput } from '@/lib/time'
 import { useAccountStore } from '@/stores/account'
 import { useOrgStore } from '@/stores/org'
 import ActivitySelect from './ActivitySelect.vue'
+import ExternalAnswers from './ExternalAnswers.vue'
 import MultiSelect from './MultiSelect.vue'
 import ProjectSelect from './ProjectSelect.vue'
 import TagPicker from './TagPicker.vue'
@@ -175,6 +176,7 @@ function setBillable(v: boolean) {
         @update:model-value="setAttendees"
       />
     </div>
+    <ExternalAnswers :occurrence="occurrence" />
     <TagPicker :model-value="form.tagIds" :project-id="form.projectId" @update:model-value="setTags" />
     <Textarea v-model="form.note" rows="2" :placeholder="$t('meetings.note')" :aria-label="$t('meetings.note')" @change="save({ note: form.note })" />
     <label class="flex items-center gap-2 text-xs">

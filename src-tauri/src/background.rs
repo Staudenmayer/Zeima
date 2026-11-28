@@ -66,6 +66,19 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
+/// The main window got the focus: addons that ask for it sync now.
+pub fn focus_sync(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let addons = app.state::<addons::Addons>();
+        let now = state.core.now_ms();
+        if addons.focused(now) && addons.tick(now, state.core.tz().unwrap_or(chrono_tz::UTC)).await {
+            timeline_changed(&app);
+        }
+    });
+}
+
 /// Addon timeline items may have changed; the timesheet reloads them.
 pub fn timeline_changed(app: &AppHandle) {
     let _ = DataChanged {

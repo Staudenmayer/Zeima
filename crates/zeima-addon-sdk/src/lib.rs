@@ -10,11 +10,12 @@
 //! | `report.export` | `export_report` | [`ExportRequest`] | [`ExportResult`] |
 //! | `quickswitch.suggest` | `quickswitch_suggest` | [`SuggestRequest`] | `Vec<`[`Suggestion`]`>` |
 //! | `timeline.events` | `timeline_events` | [`TimelineRequest`] | `Vec<`[`TimelineEvent`]`>` |
+//! | `meeting.responses` | `meeting_responses` | [`MeetingResponsesRequest`] | `Vec<`[`ExternalResponse`]`>` |
 //!
 //! Inside those functions the addon can call the host API in [`host`]
 //! (with the `guest` feature), limited to the manifest's permissions: entries,
 //! projects, activities, tags, cost centers, meetings, absences and work days
-//! can be read, entries created, desktop notifications shown, and the addon has
+//! can be read, entries created, meetings answered, desktop notifications shown, and the addon has
 //! its own storage, keychain secrets and OAuth tokens.
 //! Settings from the manifest's form arrive as Extism config strings:
 //! `extism_pdk::config::get("key")`.
@@ -272,6 +273,55 @@ pub struct Absence {
     /// Account id of whoever decided.
     pub decided_by: Option<String>,
     pub decision_note: String,
+    /// The workspace the absence belongs to (see [`host::list_workspaces`]).
+    pub workspace_id: String,
+}
+
+/// A person of a meeting: its organizer or someone asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Person {
+    /// Account id, as in [`Meeting::attendee_ids`].
+    pub user_id: String,
+    pub name: Option<String>,
+    /// `None` if the server did not say.
+    pub email: Option<String>,
+    /// This is the person using the app.
+    pub is_me: bool,
+    pub is_organizer: bool,
+}
+
+/// The person's own answer, given through [`host::respond_to_meeting`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MeetingAnswer {
+    pub meeting_id: String,
+    /// `accepted`, `tentative` or `declined`.
+    pub status: String,
+    /// The start of one date of a repeating meeting (unix ms); `None` for the whole series.
+    pub occurrence_at: Option<i64>,
+}
+
+/// Input of `meeting_responses`: the meeting the person is looking at.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MeetingResponsesRequest {
+    pub meeting_id: String,
+    /// Start (unix ms) of the date shown.
+    pub occurrence_at: i64,
+}
+
+/// What a participant answered in another system (a calendar service). Shown
+/// beside the meeting; it does not change the answers Zeima keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalResponse {
+    /// The Zeima account, if the addon knows it.
+    pub user_id: Option<String>,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// `accepted`, `tentative`, `declined` or `none` (not answered yet).
+    pub status: String,
 }
 
 /// A warning on a work day: `{ "kind": "exceedsDailyMax", "maxMinutes": 600 }`,
@@ -488,6 +538,9 @@ pub mod host_fns {
     pub const SECRET_GET: &str = "zeima_secret_get";
     pub const SECRET_SET: &str = "zeima_secret_set";
     pub const OAUTH_TOKEN: &str = "zeima_oauth_token";
+    pub const LIST_WORKSPACES: &str = "zeima_list_workspaces";
+    pub const MEETING_PEOPLE: &str = "zeima_meeting_people";
+    pub const RESPOND_TO_MEETING: &str = "zeima_respond_to_meeting";
 }
 
 /// The host API. Each call fails (and the hook with it) if the manifest
@@ -516,6 +569,9 @@ pub mod host {
         fn zeima_secret_get(key: Json<String>) -> Json<Option<String>>;
         fn zeima_secret_set(write: Json<SecretWrite>) -> Json<()>;
         fn zeima_oauth_token(provider: Json<String>) -> Json<Option<String>>;
+        fn zeima_list_workspaces(unit: Json<()>) -> Json<Vec<String>>;
+        fn zeima_meeting_people(meeting_id: Json<String>) -> Json<Vec<Person>>;
+        fn zeima_respond_to_meeting(answer: Json<MeetingAnswer>) -> Json<()>;
     }
 
     /// Entries overlapping `range` (`entries:read`).
@@ -548,6 +604,27 @@ pub mod host {
     /// (`meetings:read`). Empty outside an organization's workspace.
     pub fn list_meetings(range: Range) -> FnResult<Vec<MeetingOccurrence>> {
         Ok(unsafe { zeima_list_meetings(Json(range)) }?.0)
+    }
+
+    /// Ids of the workspaces this device can read right now (the personal one
+    /// and those of organizations while signed in). Tells apart "deleted" from
+    /// "not readable at the moment". No permission needed.
+    pub fn list_workspaces() -> FnResult<Vec<String>> {
+        Ok(unsafe { zeima_list_workspaces(Json(())) }?.0)
+    }
+
+    /// The organizer and the people asked to a meeting, with names and email
+    /// addresses as the organization's server gives them (`people:read`).
+    /// Needs the server; fails while it cannot be reached.
+    pub fn meeting_people(meeting_id: &str) -> FnResult<Vec<Person>> {
+        Ok(unsafe { zeima_meeting_people(Json(meeting_id.to_string())) }?.0)
+    }
+
+    /// Records the person's own answer to a meeting they are asked to
+    /// (`meetings:respond`). No `meeting.changed` event is sent back.
+    pub fn respond_to_meeting(answer: MeetingAnswer) -> FnResult<()> {
+        unsafe { zeima_respond_to_meeting(Json(answer)) }?;
+        Ok(())
     }
 
     /// The person's own absences overlapping the dates, with their approval

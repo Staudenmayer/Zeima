@@ -692,8 +692,8 @@ describe.skipIf(!(await reachable()))('organizations', () => {
       expect(rows.length).toBeGreaterThanOrEqual(4)
       expect(rows.find((r) => r.id === MEMBER)).toMatchObject({ name: 'Max', departments: ['dev'], jobTitle: 'Engineer', jobDescription: 'Builds things' })
       expect(rows.find((r) => r.id === MANAGER)).toMatchObject({ departments: [], jobTitle: 'Team lead', jobDescription: null })
-      // Email addresses follow the member list: a plain member sees their own only, others see everybody's.
-      expect(rows.filter((r) => r.email !== null).map((r) => r.id)).toEqual([MEMBER])
+      // Colleagues may write to each other (and invite each other from a calendar): everyone sees every address.
+      expect(rows.every((r) => typeof r.email === 'string')).toBe(true)
       expect((await dir(ADMIN, 'admin')).every((r) => typeof r.email === 'string')).toBe(true)
 
       // Taking a description away leaves its people without one.
@@ -710,34 +710,16 @@ describe.skipIf(!(await reachable()))('organizations', () => {
   })
 
   describe('directory email addresses', () => {
-    it('are shown to group-scoped readers only for people sharing a group', async () => {
+    it('are shown to every member, whatever their role may read of the member list', async () => {
       await reset()
-      const g = (await call('POST', `/v1/orgs/${ORG}/groups`, ADMIN, 'admin', { name: 'dev' })).json()
-      await call('PUT', `/v1/orgs/${ORG}/groups/${g.id}/members/${MEMBER}`, ADMIN, 'admin')
-      await call('PUT', `/v1/orgs/${ORG}/groups/${g.id}/members/${MANAGER}`, ADMIN, 'admin')
-      const res = await app.inject({
-        method: 'GET',
-        url: `/v1/orgs/${ORG}/directory`,
-        headers: await as(MANAGER, 'manager', { groups: [`/orgs/${ORG}/groups/dev`] }),
-      })
-      const rows = res.json() as { id: string; email: string | null }[]
-      expect(rows.length).toBeGreaterThanOrEqual(4)
-      expect(rows.filter((r) => r.email !== null).map((r) => r.id).sort()).toEqual([MANAGER, MEMBER].sort())
-    })
-
-    it('are shown to own-scoped and scopeless readers for themselves only, even with group-mates', async () => {
-      await reset()
-      const g = (await call('POST', `/v1/orgs/${ORG}/groups`, ADMIN, 'admin', { name: 'dev' })).json()
-      await call('PUT', `/v1/orgs/${ORG}/groups/${g.id}/members/${MEMBER}`, ADMIN, 'admin')
-      await call('PUT', `/v1/orgs/${ORG}/groups/${g.id}/members/${MANAGER}`, ADMIN, 'admin')
       for (const [name, permissions] of [['Self reader', { 'member.read': 'own' }], ['Nothing', {}]] as const) {
         const key = (await call('POST', `/v1/orgs/${ORG}/roles`, OWNER, 'owner', { name, permissions })).json().key as string
         expect((await call('PATCH', `/v1/orgs/${ORG}/members/${MEMBER}`, OWNER, 'owner', { role: key })).statusCode).toBe(200)
-        const res = await app.inject({ method: 'GET', url: `/v1/orgs/${ORG}/directory`, headers: await as(MEMBER, key, { groups: [`/orgs/${ORG}/groups/dev`] }) })
+        const res = await app.inject({ method: 'GET', url: `/v1/orgs/${ORG}/directory`, headers: await as(MEMBER, key, {}) })
         expect(res.statusCode).toBe(200)
         const rows = res.json() as { id: string; email: string | null }[]
         expect(rows.length).toBeGreaterThanOrEqual(4)
-        expect(rows.filter((r) => r.email !== null).map((r) => r.id)).toEqual([MEMBER])
+        expect(rows.every((r) => r.email !== null)).toBe(true)
       }
     })
   })

@@ -929,7 +929,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       schema: {
         tags: ['organizations'],
         summary: 'The coworkers: name, email, departments and job description',
-        description: 'Every member may ask. Accounts that were deactivated are left out.',
+        description: 'Every member may ask and sees everybody\'s email address. Accounts that were deactivated are left out.',
         security: SECURITY,
         params: OrgParams,
         response: { 200: Type.Array(DirectoryEntry), ...problems(401, 403, 503) },
@@ -940,11 +940,6 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       actorIn({ user: request.user! }, orgId)
       const db = database()
       const members = (await listMembers(db, orgId)).filter((m) => m.active)
-      // Email addresses follow the member list's rule: someone who may see only themselves does not get everybody's.
-      const readScope = scopeOf(actorIn({ user: request.user! }, orgId), 'member.read')
-      const mine = actorIn({ user: request.user! }, orgId).user.orgs[orgId]!
-      // 'org' sees all, 'group' the people sharing a department, anyone else (own scope, or none) only themselves.
-      const visible = readScope === 'org' ? null : new Set(readScope === 'group' ? await sharingGroups(db, orgId, mine.groups) : [])
       const jobs = new Map((await jobsOf(db, orgId)).map((j) => [j.id, j]))
       const held = await db
         .select({ userId: schema.kcOrgMember.userId, jobId: schema.kcOrgMember.jobId })
@@ -965,7 +960,7 @@ export const orgRoutes: FastifyPluginAsyncTypebox<{ rateDivisor?: () => number }
       const pictures = await avatarsOf(db, members.map((m) => m.id))
       return members.map((m) => {
         const job = jobs.get(jobOf.get(m.id) ?? '')
-        return { id: m.id, name: m.name, email: visible === null || visible.has(m.id) || m.id === request.user!.id ? m.email : null, avatar: pictures.get(m.id) ?? null, departments: departments.get(m.id) ?? [], jobId: job?.id ?? null, jobTitle: job?.name ?? null, jobDescription: job?.description || null }
+        return { id: m.id, name: m.name, email: m.email, avatar: pictures.get(m.id) ?? null, departments: departments.get(m.id) ?? [], jobId: job?.id ?? null, jobTitle: job?.name ?? null, jobDescription: job?.description || null }
       })
     },
   )

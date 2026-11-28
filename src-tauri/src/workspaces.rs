@@ -74,13 +74,18 @@ pub async fn workspace_list(state: State<'_, AppState>) -> CmdResult<Vec<Workspa
 
 /// Every workspace the person can track time in, each as a handle.
 async fn all(state: &AppState) -> Vec<Arc<Core>> {
-    let mut cores = vec![state.core.clone()];
-    if let Ok(Some(user)) = state.core.get_meta(ACCOUNT_USER_KEY).await {
-        if let Ok(list) = state.core.workspaces().await {
+    cores_of(&state.core).await
+}
+
+/// [`all_cores`] starting from the personal core (the add-on host has no app state in tests).
+pub async fn cores_of(personal: &Arc<Core>) -> Vec<Arc<Core>> {
+    let mut cores = vec![personal.clone()];
+    if let Ok(Some(user)) = personal.get_meta(ACCOUNT_USER_KEY).await {
+        if let Ok(list) = personal.workspaces().await {
             cores.extend(
                 list.into_iter()
                     .filter(|w| w.kind == "org")
-                    .map(|w| Arc::new(state.core.scoped(&w.id, &user))),
+                    .map(|w| Arc::new(personal.scoped(&w.id, &user))),
             );
         }
     }

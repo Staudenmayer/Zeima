@@ -8,7 +8,7 @@ This guide walks through a complete export-format addon, then documents everythi
 - [`recent-notes`](../addons/recent-notes): events, storage, quick-switch options and notifications.
 - [`day-digest`](../addons/day-digest): reads meetings, absences, work days and activities, uses the local date and time of a tick, and reacts to `meeting.changed` and `absence.changed`.
 
-[`ics-calendar`](../addons/ics-calendar) shows an ICS feed in the timesheet (network with a user-entered address, `schedule.tick`, `timeline.events`, storage). [`host-test`](../addons/host-test) is a test fixture for secrets, accounts and timeline items; it is short enough to read as an example too.
+[`microsoft-calendar`](../addons/microsoft-calendar) is the largest one: an OAuth account, two-way sync of meeting answers, writing to another service and `meeting.responses` ([its documentation](microsoft-365.md)). [`ics-calendar`](../addons/ics-calendar) shows an ICS feed in the timesheet (network with a user-entered address, `schedule.tick`, `timeline.events`, storage). [`host-test`](../addons/host-test) is a test fixture for secrets, accounts and timeline items; it is short enough to read as an example too.
 
 ## Quick start: an export format
 
@@ -183,6 +183,7 @@ The install dialog lists the permissions in plain words ("Read your meetings and
 | `hooks` | | What the addon reacts to (see [Hooks](#hooks)). |
 | `host_settings` | | Keys of text settings whose value is an address the addon may request (a calendar feed, a self-hosted server). The host of each value is allowed in addition to `allowed_hosts`, so the user decides where the addon connects; the install dialog says so. Counts as the `network` host requirement. |
 | `schedule_minutes` | with `schedule.tick` | Interval for `schedule.tick`, at least 1. |
+| `sync_on_focus` | | `true` also runs `schedule.tick` when Zeima's main window gets the focus, at most once a minute. Needs `schedule.tick`. |
 | `[[export_formats]]` | with `report.export` | `id`, `name` (menu label), `extension` (without dot). |
 | `[[settings]]` | | Fields of the addon's settings form (see [Settings](#settings)). |
 | `[[oauth]]` | | Accounts the user can connect, such as Microsoft 365 or Google (see [Accounts](#accounts-oauth)). Needs `network`. |
@@ -207,6 +208,7 @@ Each hook calls one exported function. Declare only the hooks you implement: Zei
 | `report.export` | `export_report` | `ExportRequest` | `ExportResult { content }` |
 | `quickswitch.suggest` | `quickswitch_suggest` | `SuggestRequest { query }` | `Vec<Suggestion>` |
 | `timeline.events` | `timeline_events` | `TimelineRequest { range, timezone }` | `Vec<TimelineEvent>` |
+| `meeting.responses` | `meeting_responses` | `MeetingResponsesRequest { meetingId, occurrenceAt }` | `Vec<ExternalResponse>` |
 
 All inputs and outputs are JSON with camelCase fields; the SDK types handle the conversion. Unknown fields are ignored, so addons keep working when Zeima adds fields.
 
@@ -235,6 +237,8 @@ Return the whole file as `content`; Zeima asks the user where to save it.
 
 Read the items from your own storage, not from the network: the call has 2 seconds, and the timesheet waits for it. Fetch and cache them in `schedule.tick` instead. After each tick the timesheet reloads the items, so new events show up without the user doing anything. At most 500 items per call are used; items that end before they start are dropped.
 
+**Participants' answers.** `meeting_responses` is called when the person opens a meeting (it needs `meetings:read`). Return what participants answered in another system as `ExternalResponse`s: `status` (`accepted`, `tentative`, `declined` or `none`) and, as far as known, `userId`, `name` and `email`. Zeima lists them under your addon's name; they do not change Zeima's own answers. The call has 2 seconds, so answer from storage.
+
 ## Host API
 
 The SDK's `host` module calls back into Zeima. Each call fails, and the hook with it, if the permission named here was not granted.
@@ -248,6 +252,9 @@ The SDK's `host` module calls back into Zeima. Each call fails, and the hook wit
 | `host::list_cost_centers()` | `cost-centers:read` | All cost centers |
 | `host::list_meetings(range)` | `meetings:read` | The person's meetings overlapping `range` (unix ms), one item per date, with the answers |
 | `host::list_absences(date_range)` | `absences:read` | The person's own absences overlapping the dates, with their approval status |
+| `host::meeting_people(meeting_id)` | `people:read` | The organizer and the people asked, with name and email address from the organization's directory. Needs the server |
+| `host::respond_to_meeting(answer)` | `meetings:respond` | – (records the person's own answer; no `meeting.changed` is sent for it) |
+| `host::list_workspaces()` | none | Ids of the workspaces that can be read now |
 | `host::list_work_days(date_range)` | `work:read` | Target, worked time, balance, holiday and warnings for each local day (at most 366 days) |
 | `host::create_entry(new_entry)` | `entries:write` | The created entry |
 | `host::notify(title, body)` | `notify` | – (the title is prefixed with your addon's name) |
@@ -259,8 +266,8 @@ The SDK's `host` module calls back into Zeima. Each call fails, and the hook wit
 
 **Meetings, absences and work days.** These read what the person sees in the timesheet, the absence list and the balance:
 
-- `list_meetings(Range { from, to })` returns `MeetingOccurrence`s: one per date a meeting happens, with the `meeting` (title, place, online link, activity, project, tags, attendees, repeat rule, `cancelled`), the `startAt` / `endAt` of that date, the `responses` of everyone (`accepted`, `tentative`, `declined`, per series or per date), the person's own `myStatus` for this date, their `seriesStatus`, `myDateAnswer` (they answered this date on its own) and `isOrganizer`. A person counts as taking part if they organize it or did not decline it. Meetings exist only in an organization's workspace; in a personal workspace the list is empty.
-- `list_absences(DateRange { from, to })` takes local dates (`2026-10-05`, both inclusive) and returns the person's own `Absence`s: `typeId`, `typeName` and `typeKey` (`vacation`, `sick`, … or `None` for a custom type), `startDate`, `endDate`, `halfDay` (`am` / `pm`), `status` (`requested`, `approved`, `rejected`), `note` and the decision (`decidedBy`, `decisionNote`). Requests that wait for a decision and rejected ones are included: look at `status`.
+- `list_meetings(Range { from, to })` returns `MeetingOccurrence`s: one per date a meeting happens, with the `meeting` (title, place, online link, activity, project, tags, attendees, repeat rule, `cancelled`), the `startAt` / `endAt` of that date, the `responses` of everyone (`accepted`, `tentative`, `declined`, per series or per date), the person's own `myStatus` for this date, their `seriesStatus`, `myDateAnswer` (they answered this date on its own) and `isOrganizer`. A person counts as taking part if they organize it or did not decline it. Meetings exist only in organizations' workspaces; the list covers all of them, whichever the person is working in, and is empty without one.
+- `list_absences(DateRange { from, to })` takes local dates (`2026-10-05`, both inclusive) and returns the person's own `Absence`s from every workspace: `workspaceId`, `typeId`, `typeName` and `typeKey` (`vacation`, `sick`, … or `None` for a custom type), `startDate`, `endDate`, `halfDay` (`am` / `pm`), `status` (`requested`, `approved`, `rejected`), `note` and the decision (`decidedBy`, `decisionNote`). Requests that wait for a decision and rejected ones are included: look at `status`.
 - `list_work_days(DateRange { from, to })` returns a `WorkDay` per date: `targetMs`, `workedMs`, `netMs` (after break deductions), `deltaMs`, `adjustmentMs`, `breakTakenMs`, `breakRequiredMs`, `breakDeductedMs`, `firstStart`, `lastEnd`, `holiday` (a name if it is a public holiday), `absenceTypeIds` and `warnings` (`exceedsDailyMax`, `restTooShort`, `breakTooShort`, each as JSON with a `kind`). It is the same result `day.closed` sends.
 
 **Created entries** must be finished (`startAt` and `endAt`). They are validated like manual entries and recorded with source `addon`. `costCenterId: None` resolves the cost center like a manual entry would.
@@ -284,7 +291,7 @@ id = "microsoft"                     # letters, digits, _
 name = "Microsoft 365"               # shown on the Addons page
 auth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-client_id = "00000000-0000-0000-0000-000000000000"
+client_id = "11111111-2222-3333-4444-555555555555"   # your app registration
 scopes = ["offline_access", "Calendars.Read"]
 ```
 
@@ -302,7 +309,41 @@ How it works:
 - The refresh token is stored in the OS keychain. Access tokens are kept in memory only and renewed shortly before they expire. Your addon never sees the refresh token.
 - `host::oauth_token` returns `None` while the account is not connected. If the provider rejects the refresh token (`invalid_grant`, for example after a password change), Zeima deletes it and the Addons page shows the account as not connected again. Treat `None` as "do nothing until the user connects".
 - After connecting, the addon's next `schedule.tick` runs within 30 seconds instead of waiting for the full interval, so the first sync starts right away.
+- `auth_params` adds provider-specific query parameters to the sign-in page's address, such as `prompt` or `access_type`. It must not set the parameters of the flow itself, in any letter case: `response_type`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method`, `scope` (use `scopes`), `client_secret`, `request`, `request_uri` and `response_mode`.
 - Uninstalling the addon or clicking **Disconnect** deletes the refresh token. The provider may still list Zeima as an authorized app until the user removes it there.
+
+### Letting the person enter the app registration
+
+One package can work with whatever app registration the person has. Declare what they may enter under `[oauth.configurable]`, right after the provider's own fields:
+
+```toml
+[[oauth]]
+id = "microsoft"
+name = "Microsoft 365"
+auth_url = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
+token_url = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+client_id = ""
+scopes = ["offline_access", "User.Read"]
+redirect_host = "localhost"
+
+[oauth.configurable]
+client_id = true                    # entered on the Addons page
+client_id_format = "uuid"           # or "token"; default "uuid"
+tenant = { default = "common" }     # declares {tenant}
+```
+
+| Field | Meaning |
+|---|---|
+| `client_id` | `true` lets the person enter the client id. Only then may `client_id` be empty (the all-zero GUID counts as empty). A value in the manifest is used until the person enters their own; a `client_secret` is not sent with theirs. |
+| `client_id_format` | `uuid` (a GUID), or `token` (1 to 128 letters, digits, `.`, `_`, `-`). |
+| `tenant` | Declares the `{tenant}` placeholder. `default` is used until the person enters a tenant; without a default they must. |
+
+`{tenant}` must be a whole path segment, in both `auth_url` and `token_url`; it cannot be part of the scheme, host, query or fragment, and no other placeholder exists. A tenant is `common`, `organizations`, `consumers`, a GUID or a domain name.
+
+- The Addons page shows **Set up** until the values are complete; **Connect** is disabled until then, and `host::oauth_token` returns `None`.
+- Setting or resetting the values asks the person to confirm in a native dialog, signs the account out and reloads the add-on.
+- Values are stored per device, per add-on and provider. They are kept across updates, removed on uninstall and not passed to the add-on.
+- A refresh token is only ever sent with the client id and to the token endpoint it was issued to. If either changes (also through an update of the add-on), Zeima does not send the token any more and the person connects again. Changing the values in the app, or an update that changes them, deletes the token. A sign-in that is still running at that moment is cancelled.
 
 Register Zeima as a **public client** (desktop/mobile app) with the provider:
 
@@ -339,7 +380,9 @@ Values reach the addon as Extism config strings. Read them with `extism_pdk::con
 | `activities:read` | `host::list_activities` |
 | `tags:read` | `host::list_tags` |
 | `cost-centers:read` | `host::list_cost_centers` |
-| `meetings:read` | `host::list_meetings`; the `meeting.changed` hook |
+| `meetings:read` | `host::list_meetings`; the `meeting.changed` and `meeting.responses` hooks |
+| `meetings:respond` | `host::respond_to_meeting` |
+| `people:read` | `host::meeting_people` |
 | `absences:read` | `host::list_absences`; the `absence.changed` hook |
 | `work:read` | `host::list_work_days` |
 | `notify` | `host::notify` |
@@ -359,6 +402,8 @@ When a call fails or hits a limit, Zeima shows the error on the Addons page and 
 ## Versioning
 
 Increase `version` with every release. Installing a package with the same `id` replaces the old version; settings and storage are kept. Use `min_app_version` when you rely on features of a newer Zeima: the meeting, absence and work-day calls, the activities call and the `meeting.changed` / `absence.changed` hooks need `1.0.0`, and so does the local date and time in `Tick`. Within a major version of the SDK, new fields are only ever added, never removed or renamed.
+
+**Added for the Microsoft 365 addon.** `host::meeting_people`, `respond_to_meeting` and `list_workspaces`; the types `Person`, `MeetingAnswer`, `MeetingResponsesRequest` and `ExternalResponse`; `Absence.workspaceId`; the `meeting.responses` hook and `sync_on_focus`. An app without them refuses to install an addon that names the new permissions, hook or manifest field.
 
 **Changes in 1.0.** The SDK gained `host::list_activities`, `list_meetings`, `list_absences` and `list_work_days` with the types `Activity`, `Meeting`, `MeetingOccurrence`, `MeetingResponse`, `Absence`, `WorkDay` and `DateRange`; the events `meeting.changed` and `absence.changed` (with the `Event` helpers `change`, `meeting_id`, `meeting`, `status`, `occurrence_at`, `absence_id`, `absence`, `day`); and `timezone`, `localDate` and `localTime` on `Tick`. Tag groups no longer exist in the app: `Tag.group_name` is still read from old data, but do not rely on it.
 

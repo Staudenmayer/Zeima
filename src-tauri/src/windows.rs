@@ -46,11 +46,15 @@ pub async fn toggle_main(app: &AppHandle) {
     }
 }
 
-/// Closing the main window hides it; the app keeps running in the tray.
+/// Closing the main window hides it; the app keeps running in the tray. Focusing it
+/// lets addons with `sync_on_focus` sync.
 pub fn hide_main_on_close(app: &AppHandle) {
     let Some(window) = main_window(app) else { return };
     let handle = app.clone();
     window.on_window_event(move |event| {
+        if let WindowEvent::Focused(true) = event {
+            crate::background::focus_sync(&handle);
+        }
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             let handle = handle.clone();

@@ -6,6 +6,7 @@ import { computed, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 import { commands, type AddonTimelineItem, type Meeting, type MeetingOccurrence, type RsvpStatus } from '@/bindings'
 import PersonPopover from '@/components/time/PersonPopover.vue'
+import ExternalAnswers from '@/components/time/ExternalAnswers.vue'
 import MeetingQuickEdit from '@/components/time/MeetingQuickEdit.vue'
 import UserAvatar from '@/components/time/UserAvatar.vue'
 import { Button } from '@/components/ui/button'
@@ -165,6 +166,7 @@ async function chooseScope(only: boolean) {
               </li>
             </ul>
           </div>
+          <ExternalAnswers :occurrence="occurrence" />
           <div v-if="mayAnswer && !quickEdit" class="grid gap-1.5">
             <h3 v-if="!quickEdit" class="text-xs font-medium text-muted-foreground">{{ $t('meetings.answer') }}</h3>
             <div v-if="!quickEdit" class="flex flex-wrap items-center gap-1">

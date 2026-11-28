@@ -2,7 +2,7 @@
 
 The Rust SDK for Zeima addons: the types of every hook input and host call, the names of the host functions, and (with the `guest` feature, on `wasm32`) the `host` module an addon calls into.
 
-An addon is a WASM module plus an `addon.toml`. Start with the developer guide, [`docs/addons.md`](../../docs/addons.md). Working examples are in [`addons/`](../../addons): `csv-export` (report format), `recent-notes` (events, storage, quick switch), `ics-calendar` (timeline, network), `day-digest` (meetings, absences, work days, `meeting.changed`).
+An addon is a WASM module plus an `addon.toml`. Start with the developer guide, [`docs/addons.md`](../../docs/addons.md). Working examples are in [`addons/`](../../addons): `csv-export` (report format), `recent-notes` (events, storage, quick switch), `ics-calendar` (timeline, network), `day-digest` (meetings, absences, work days, `meeting.changed`), `microsoft-calendar` (OAuth account, two-way sync, `meeting.responses`).
 
 ```toml
 [dependencies]

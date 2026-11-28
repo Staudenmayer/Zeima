@@ -476,7 +476,7 @@ pub async fn refresh_rules(app: &AppHandle) -> Result<Vec<OrgRule>, CmdError> {
     let state = app.state::<AppState>();
     if let Ok(records) = state.core.list_addons().await {
         for record in records {
-            addons.reload(app, &record);
+            addons.reload(app, &record).await;
         }
     }
     Ok(rules)

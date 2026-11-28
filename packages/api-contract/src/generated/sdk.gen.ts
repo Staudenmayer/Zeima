@@ -304,7 +304,7 @@ export const patchV1OrgsByOrgIdJobsByJobId = <ThrowOnError extends boolean = tru
 /**
  * The coworkers: name, email, departments and job description
  *
- * Every member may ask. Accounts that were deactivated are left out.
+ * Every member may ask and sees everybody's email address. Accounts that were deactivated are left out.
  */
 export const getV1OrgsByOrgIdDirectory = <ThrowOnError extends boolean = true>(options: Options<GetV1OrgsByOrgIdDirectoryData, ThrowOnError>): RequestResult<GetV1OrgsByOrgIdDirectoryResponses, GetV1OrgsByOrgIdDirectoryErrors, ThrowOnError> => (options.client ?? client).get<GetV1OrgsByOrgIdDirectoryResponses, GetV1OrgsByOrgIdDirectoryErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

@@ -3,10 +3,11 @@ import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
 import { AlertTriangle, CircleCheck, Download, Globe, KeyRound, Loader2, Lock, Plus, Puzzle, Settings2, Trash2 } from '@lucide/vue'
-import { commands, type AddonInfo, type AddonPackage, type OAuthProvider, type OrgRule, type RegistryAddon } from '@/bindings'
+import { commands, type AddonInfo, type AddonOAuthSetup, type AddonPackage, type OAuthProvider, type OrgRule, type RegistryAddon } from '@/bindings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import AddonAccountDialog from '@/components/time/AddonAccountDialog.vue'
 import AddonConsentDialog from '@/components/time/AddonConsentDialog.vue'
 import RegistryDialog from '@/components/time/RegistryDialog.vue'
 import SignatureBadge from '@/components/time/SignatureBadge.vue'
@@ -39,6 +40,7 @@ const addons = ref<AddonInfo[]>([])
 async function load() {
   try {
     addons.value = await call(commands.addonList())
+    await Promise.all(addons.value.map(loadSetups))
   } catch (err) {
     toast.error(errorMessage(err))
   }
@@ -118,6 +120,40 @@ function openSettings(addon: AddonInfo) {
 
 function replace(next: AddonInfo) {
   addons.value = addons.value.map((a) => (a.record.id === next.record.id ? next : a))
+}
+
+// The app registration of each account, by addon id.
+const setups = ref<Record<string, AddonOAuthSetup[]>>({})
+async function loadSetups(addon: AddonInfo) {
+  if (!addon.manifest?.oauth?.length) return
+  try {
+    setups.value[addon.record.id] = await call(commands.addonOauthConfig(addon.record.id))
+  } catch (err) {
+    toast.error(errorMessage(err))
+  }
+}
+function setupOf(addon: AddonInfo, provider: OAuthProvider) {
+  return setups.value[addon.record.id]?.find((s) => s.providerId === provider.id) ?? null
+}
+function isConfigured(addon: AddonInfo, provider: OAuthProvider) {
+  return setupOf(addon, provider)?.configured ?? !addon.needsSetup
+}
+function isConfigurable(addon: AddonInfo, provider: OAuthProvider) {
+  const setup = setupOf(addon, provider)
+  return !!setup && (setup.clientIdConfigurable || setup.tenantSupported)
+}
+
+const settingUp = ref<{ addon: AddonInfo; provider: OAuthProvider; setup: AddonOAuthSetup } | null>(null)
+const setupOpen = ref(false)
+function openSetup(addon: AddonInfo, provider: OAuthProvider) {
+  const setup = setupOf(addon, provider)
+  if (!setup) return
+  settingUp.value = { addon, provider, setup }
+  setupOpen.value = true
+}
+async function setupSaved(next: AddonInfo) {
+  replace(next)
+  await loadSetups(next)
 }
 
 // Accounts: sign-in runs in the browser; the call resolves when it is done.
@@ -237,27 +273,41 @@ async function remove() {
         >
           <KeyRound class="size-4 shrink-0 text-muted-foreground" />
           <span class="font-medium">{{ provider.name }}</span>
+          <Badge v-if="isConfigurable(addon, provider) && isConfigured(addon, provider)" variant="outline">{{ $t(`addons.setup.source.${setupOf(addon, provider)?.source}`) }}</Badge>
           <template v-if="signingIn === `${addon.record.id}/${provider.id}`">
             <span class="flex items-center gap-1.5 text-muted-foreground">
               <Loader2 class="size-3.5 animate-spin" /> {{ $t('addons.waitingForSignIn') }}
             </span>
             <Button size="sm" variant="ghost" class="ml-auto" @click="cancelSignIn(addon)">{{ $t('common.cancel') }}</Button>
           </template>
+          <template v-else-if="!isConfigured(addon, provider)">
+            <span class="text-amber-700 dark:text-amber-400">{{ $t('addons.setup.notSetUp') }}</span>
+            <span class="ml-auto flex items-center gap-1">
+              <Button v-if="addon.connected.includes(provider.id)" size="sm" variant="ghost" :disabled="!addon.loaded" @click="askDisconnect(addon, provider)">{{ $t('addons.disconnect') }}</Button>
+              <Button v-if="isConfigurable(addon, provider)" size="sm" variant="outline" @click="openSetup(addon, provider)">{{ $t('addons.setup.setUp') }}</Button>
+              <Button size="sm" variant="outline" disabled>{{ $t('addons.connect') }}</Button>
+            </span>
+          </template>
           <template v-else-if="addon.connected.includes(provider.id)">
             <span class="flex items-center gap-1 text-green-700 dark:text-green-400">
               <CircleCheck class="size-3.5" /> {{ $t('addons.connected') }}
             </span>
-            <Button size="sm" variant="ghost" class="ml-auto" @click="askDisconnect(addon, provider)">{{ $t('addons.disconnect') }}</Button>
+            <span class="ml-auto flex items-center gap-1">
+              <Button v-if="isConfigurable(addon, provider)" size="sm" variant="ghost" @click="openSetup(addon, provider)">{{ $t('addons.setup.change') }}</Button>
+              <Button size="sm" variant="ghost" @click="askDisconnect(addon, provider)">{{ $t('addons.disconnect') }}</Button>
+            </span>
           </template>
           <template v-else>
             <span class="text-muted-foreground">{{ $t('addons.notConnected') }}</span>
-            <Button
-              size="sm"
-              variant="outline"
-              class="ml-auto"
-              :disabled="!addon.loaded || signingIn !== null"
-              @click="connect(addon, provider)"
-            >{{ $t('addons.connect') }}</Button>
+            <span class="ml-auto flex items-center gap-1">
+              <Button v-if="isConfigurable(addon, provider)" size="sm" variant="ghost" @click="openSetup(addon, provider)">{{ $t('addons.setup.change') }}</Button>
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="!addon.loaded || signingIn !== null"
+                @click="connect(addon, provider)"
+              >{{ $t('addons.connect') }}</Button>
+            </span>
           </template>
         </div>
       </section>
@@ -303,6 +353,13 @@ async function remove() {
   <RegistryDialog v-model:open="offeringOpen" :addon="offering" @installed="offeredInstalled" />
   <AddonConsentDialog v-model:open="consentOpen" :pkg="pkg" @installed="installed" />
   <AddonSettingsDialog v-model:open="settingsOpen" :addon="settingsFor" @saved="load" />
+  <AddonAccountDialog
+    v-model:open="setupOpen"
+    :addon="settingUp?.addon ?? null"
+    :provider="settingUp?.provider ?? null"
+    :setup="settingUp?.setup ?? null"
+    @saved="setupSaved"
+  />
   <ConfirmDialog
     v-model:open="disconnectOpen"
     :title="$t('addons.disconnectConfirm', { name: disconnecting?.provider.name ?? '' })"
