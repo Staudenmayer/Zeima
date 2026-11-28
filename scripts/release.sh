@@ -14,12 +14,14 @@
 #   --skip-ci      do not require a green CI run for this commit
 #   --yes          do not ask before tagging and pushing
 #   --watch        after pushing, follow the release build until it ends
+#   --jenkins      CI and releases run on Jenkins (docs/jenkins.md): require its commit status instead of a GitHub
+#                  Actions run, and do not look for GitHub secrets or variables
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # ------------------------------------------------------------------ arguments
 version=""
-dry_run=0 skip_tests=0 skip_ci=0 assume_yes=0 watch=0
+dry_run=0 skip_tests=0 skip_ci=0 assume_yes=0 watch=0 jenkins=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=1 ;;
@@ -27,13 +29,18 @@ for arg in "$@"; do
     --skip-ci) skip_ci=1 ;;
     --yes | -y) assume_yes=1 ;;
     --watch) watch=1 ;;
-    -h | --help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --jenkins) jenkins=1 ;;
+    -h | --help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "Unknown option: $arg (see --help)" >&2; exit 1 ;;
     *) version="${arg#v}" ;;
   esac
 done
 if [[ -z "$version" ]]; then
-  echo "Usage: $0 <version> [--dry-run] [--skip-tests] [--skip-ci] [--yes] [--watch]   e.g. $0 1.2.3" >&2
+  echo "Usage: $0 <version> [--dry-run] [--skip-tests] [--skip-ci] [--yes] [--watch] [--jenkins]   e.g. $0 1.2.3" >&2
+  exit 1
+fi
+if ((jenkins && watch)); then
+  echo "--watch follows GitHub Actions only; watch the tag's job in Jenkins instead." >&2
   exit 1
 fi
 tag="v$version"
@@ -70,7 +77,27 @@ if [[ "$current" == "$version" ]]; then warn "the version is already $version; t
 
 # ----------------------------------------------------- 2. GitHub: CI, secrets
 step "GitHub (CI result, secrets)"
-if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+if ((jenkins)); then
+  sha=$(git rev-parse HEAD)
+  if ((skip_ci)); then
+    warn "CI result not checked (--skip-ci)"
+  elif ! command -v gh >/dev/null || ! gh auth status >/dev/null 2>&1; then
+    bad "gh (GitHub CLI) is missing or not logged in: the Jenkins commit status could not be checked"
+  else
+    context="continuous-integration/jenkins/branch"
+    # The combined status holds the newest state of each context.
+    if ! state=$(gh api "repos/{owner}/{repo}/commits/$sha/status?per_page=100" --jq ".statuses[] | select(.context == \"$context\") | .state"); then
+      bad "could not read the commit status of $sha"
+    elif [[ "$state" == success ]]; then
+      ok "Jenkins CI passed for this commit"
+    elif [[ -z "$state" ]]; then
+      bad "no $context status for this commit ($sha); push it and wait for Jenkins (or use --skip-ci)"
+    else
+      bad "Jenkins CI did not pass for this commit: $context is '$state'"
+    fi
+  fi
+  ok "secrets and variables live in Jenkins and are not checked here (docs/jenkins.md)"
+elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
   sha=$(git rev-parse HEAD)
   if ((skip_ci)); then
     warn "CI result not checked (--skip-ci)"
@@ -164,7 +191,11 @@ ok "pushed main and $tag"
 
 repo_url=$(gh repo view --json url --jq .url 2>/dev/null || true)
 echo
-echo "Pushed $tag. The build starts now${repo_url:+: $repo_url/actions}"
+if ((jenkins)); then
+  echo "Pushed $tag. Jenkins builds it once it has seen the tag (webhook or scan)."
+else
+  echo "Pushed $tag. The build starts now${repo_url:+: $repo_url/actions}"
+fi
 echo "When it is done the release is at ${repo_url:+$repo_url/releases/tag/$tag}"
 
 # ------------------------------------------------------------ 5. follow the build
