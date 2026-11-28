@@ -1,0 +1,10 @@
+# Jenkins' replacement for deploy/compose.ci.yml, for builds that share one Docker host:
+# - the Keycloak admin port is chosen by Docker (loopback only) instead of 18080;
+# - the images that docker-compose.yml tags with a fixed name get a per-build tag.
+services:
+  keycloak:
+    image: zeima-keycloak:${ZEIMA_VERSION:?set by ci/jenkins/selfhosted.sh}
+    ports:
+      - "127.0.0.1::8080"
+  caddy:
+    image: zeima-caddy:${ZEIMA_VERSION}
