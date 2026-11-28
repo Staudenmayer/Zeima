@@ -238,9 +238,12 @@ pub async fn schedule_delete(app: AppHandle, state: State<'_, AppState>, id: Str
 /// on this device; it does not wait for them.
 fn addon_event(app: &AppHandle, hook: &'static str, fields: serde_json::Value) {
     let app = app.clone();
+    // The workspace it happened in, as it is now.
+    let workspace = app.state::<AppState>().data().ctx().workspace_id.clone();
     tauri::async_runtime::spawn(async move {
+        let core = app.state::<AppState>().core.clone();
         app.state::<crate::addons::Addons>()
-            .dispatch_app_event(hook, fields)
+            .dispatch_app_event(&core, &workspace, hook, fields)
             .await;
     });
 }

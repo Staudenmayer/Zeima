@@ -45,6 +45,8 @@ pub struct AddonInfo {
     pub blocked: Option<String>,
     /// The `secret` settings; the values are never sent here.
     pub secrets: Vec<AddonSecretStatus>,
+    /// It belongs to an account that is not signed in: it does not run and can only be removed.
+    pub paused: bool,
 }
 
 /// Whether a secret setting has a value for the address in effect.
@@ -149,6 +151,61 @@ fn invalid(message: impl ToString) -> CmdError {
     }
 }
 
+fn other_account() -> CmdError {
+    CmdError::other(
+        "addon_other_account",
+        "this add-on belongs to another account: sign in as that account, or remove it",
+    )
+}
+
+/// Refuses an installed add-on that belongs to an account that is not signed in. Every command that uses an add-on
+/// calls this; only removing it does not.
+async fn ensure_active(core: &Core, id: &str) -> CmdResult<()> {
+    core.get_addon(id).await?;
+    if core.addon_active(id).await? {
+        Ok(())
+    } else {
+        Err(other_account())
+    }
+}
+
+/// Binds the add-on to the signed-in account as it saves a connection; `expected` is who was signed in when the
+/// person started (see [`Core::claim_addon`]).
+async fn claim(core: &Core, id: &str, expected: Option<&str>) -> CmdResult<()> {
+    if core.claim_addon(id, expected).await? {
+        Ok(())
+    } else {
+        Err(other_account())
+    }
+}
+
+/// For [`oauth::connect`]: claims the add-on for whoever started the sign-in (`expected`) before the grant is stored;
+/// the browser may answer after the account changed, and then nothing is stored. Fails with the error code.
+fn claim_before_store(
+    core: Arc<Core>,
+    id: String,
+    expected: Option<String>,
+) -> impl FnOnce(&oauth::TokenResponse) -> Result<(), String> + Send + 'static {
+    move |_| tauri::async_runtime::block_on(claim(&core, &id, expected.as_deref())).map_err(|e| e.code)
+}
+
+/// What to tell the person before an add-on that already holds a connection made on this device becomes the
+/// signed-in account's; `None` if that is not about to happen.
+async fn claim_notice(core: &Core, id: &str, de: bool) -> CmdResult<Option<String>> {
+    if core.addon_identity().await?.is_none()
+        || core.get_addon(id).await?.owner.is_some()
+        || core.addon_secret_names(id).await?.is_empty()
+    {
+        return Ok(None);
+    }
+    let account = zeima_core::addon::display_safe(&core.addon_identity_name().await?.unwrap_or_default());
+    Ok(Some(if de {
+        format!("Dieses Addon hat bereits eine gespeicherte Verbindung. Sie gehört ab jetzt {account} und ist pausiert, solange dieses Konto nicht angemeldet ist.")
+    } else {
+        format!("This add-on already holds a saved connection. It will belong to {account} from now on and is paused while that account is not signed in.")
+    }))
+}
+
 async fn info(app: &AppHandle, addons: &Addons, record: AddonRecord) -> AddonInfo {
     let manifest = addons_dir(app)
         .ok()
@@ -178,7 +235,8 @@ async fn info(app: &AppHandle, addons: &Addons, record: AddonRecord) -> AddonInf
         Some(m) => secret_status(core, m, &record).await,
         None => Vec::new(),
     };
-    AddonInfo {
+    let info = AddonInfo {
+        paused: false,
         secrets,
         needs_setup,
         signature,
@@ -188,7 +246,24 @@ async fn info(app: &AppHandle, addons: &Addons, record: AddonRecord) -> AddonInf
         error: addons.error(&record.id),
         manifest,
         record,
+    };
+    if core.addon_active(&info.record.id).await.unwrap_or(false) {
+        info
+    } else {
+        paused(info)
     }
+}
+
+/// A paused add-on as the list shows it: nothing of the owner's connection or settings.
+fn paused(mut info: AddonInfo) -> AddonInfo {
+    info.paused = true;
+    info.record.settings.clear();
+    info.connected.clear();
+    info.secrets.clear();
+    info.needs_setup = false;
+    info.loaded = false;
+    info.error = None;
+    info
 }
 
 // --------------------------------------------------------------------------
@@ -600,6 +675,10 @@ pub(crate) async fn install_package(
         return Err(invalid(reason));
     }
     let Package { manifest, wasm, .. } = package;
+    // An update would hand new code the owner's connection.
+    if state.core.get_addon(&manifest.id).await.is_ok() {
+        ensure_active(&state.core, &manifest.id).await?;
+    }
     // An older build is refused: a signature says who made a package, not that it is the newest, and old builds have known flaws.
     if let Ok(installed) = state.core.get_addon(&manifest.id).await {
         if version_older(&manifest.version, &installed.version) {
@@ -667,6 +746,10 @@ pub(crate) async fn install_package(
     crate::registry::write_signature(&staging, &signature).map_err(io_err)?;
     let old_manifest = read_manifest(&target).ok();
     let _secrets_unchanging = addons.secret_lock.lock().await;
+    // While the question was open, the account may have changed.
+    if existing.is_some() {
+        ensure_active(&state.core, &manifest.id).await?;
+    }
     addons.unload(&manifest.id);
     let _ = std::fs::remove_dir_all(&target);
     std::fs::rename(&staging, &target).map_err(io_err)?;
@@ -730,6 +813,7 @@ pub async fn addon_set_enabled(
     enabled: bool,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
+    ensure_active(&state.core, &id).await?;
     let record = state.core.set_addon_enabled(&id, enabled).await?;
     addons.reload(&app, &record).await;
     Ok(info(&app, &addons, record).await)
@@ -790,6 +874,7 @@ pub async fn addon_save_settings(
         clean.insert(field.key.clone(), value);
     }
     let secrets_unchanging = addons.secret_lock.lock().await;
+    ensure_active(&state.core, &id).await?;
     let notes_were_on = notes_on(&manifest, &state.core.get_addon(&id).await?);
     let record = state.core.set_addon_settings(&id, &clean).await?;
     let services = HostServices::for_app(&app);
@@ -916,6 +1001,7 @@ async fn disconnect_account(
 /// Records a finished sign-in as connected, if it is still wanted: the add-on is installed, still signs in with the
 /// app registration the sign-in used, and the account was not revoked meanwhile (`revocations`, from
 /// [`oauth::connect`]). Otherwise the grant is removed and the sign-in counts as cancelled.
+#[allow(clippy::too_many_arguments)]
 async fn finish_sign_in(
     core: &Core,
     tokens: &Arc<TokenCache>,
@@ -924,6 +1010,7 @@ async fn finish_sign_in(
     id: &str,
     signed_in: &OAuthProvider,
     revocations: u64,
+    expected: Option<&str>,
 ) -> CmdResult<()> {
     let cancelled = || CmdError::other("cancelled", "the account changed during the sign-in");
     let name = oauth::secret_name(&signed_in.id);
@@ -941,7 +1028,8 @@ async fn finish_sign_in(
             current = declared.resolve(&config).ok().map(|p| Binding::of(&p));
         }
     }
-    if current != Some(Binding::of(signed_in)) {
+    // Nor if someone else is signed in by now.
+    if current != Some(Binding::of(signed_in)) || !core.claim_addon(id, expected).await.unwrap_or(false) {
         let (tokens, secrets) = (tokens.clone(), secrets.clone());
         let (addon, account) = (id.to_string(), signed_in.id.clone());
         let revoked = tauri::async_runtime::spawn_blocking(move || {
@@ -1052,8 +1140,29 @@ pub async fn addon_oauth_connect(
     provider_id: String,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
+    ensure_active(&state.core, &id).await?;
+    // Who the connection is for: asked again before it is stored.
+    let expected = state.core.addon_identity().await?;
     let account = find_provider(&state, &addons, &id, &provider_id).await?;
     let provider = account.provider;
+    let de = state.settings().language() == "de";
+    if let Some(notice) = claim_notice(&state.core, &id, de).await? {
+        let (title, yes, no) = if de {
+            ("Konto verbinden?", "Verbinden", "Abbrechen")
+        } else {
+            ("Connect account?", "Connect", "Cancel")
+        };
+        let name = addons.manifest(&id).map(|m| m.name).unwrap_or_else(|| id.clone());
+        let text = format!(
+            "{} — {}\n\n{notice}",
+            zeima_core::addon::display_safe(&name),
+            zeima_core::addon::display_safe(&provider.name)
+        );
+        if !ask_native(&app, title, text, yes, no).await {
+            return Err(CmdError::other("cancelled", "not connected"));
+        }
+        ensure_active(&state.core, &id).await?;
+    }
     let services = HostServices::for_app(&app);
     let cancel = addons.begin_sign_in(&id);
     let pages = sign_in_pages(state.settings().language());
@@ -1069,12 +1178,14 @@ pub async fn addon_oauth_connect(
         move |url| crate::trust::open_link(&opener, url),
         cancel,
         &pages,
+        claim_before_store(state.core.clone(), id.clone(), expected.clone()),
     )
     .await;
     addons.end_sign_in(&id);
     let revocations = match result {
         Ok(revocations) => revocations,
         Err(e) if e == "cancelled" => return Err(CmdError::other("cancelled", e)),
+        Err(e) if e == other_account().code => return Err(other_account()),
         Err(e) => return Err(CmdError::other("oauth", format!("{}: {e}", provider.name))),
     };
     let dir = addons_dir(&app).map_err(io_err)?.join(&id);
@@ -1086,6 +1197,7 @@ pub async fn addon_oauth_connect(
         &id,
         &provider,
         revocations,
+        expected.as_deref(),
     )
     .await?;
     // Sync right away instead of at the next interval.
@@ -1115,6 +1227,7 @@ pub async fn addon_oauth_disconnect(
     provider_id: String,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
+    ensure_active(&state.core, &id).await?;
     // Also while not set up: an earlier grant can still be there.
     provider_of(declared_providers(&addons, &id)?, &provider_id)?;
     let services = HostServices::for_app(&app);
@@ -1200,6 +1313,7 @@ pub async fn addon_oauth_config(
     id: String,
 ) -> CmdResult<Vec<AddonOAuthSetup>> {
     ensure_addon_id(&id)?;
+    ensure_active(&state.core, &id).await?;
     let manifest = installed_manifest(&app, &state, &id).await?;
     let config = state.core.addon_oauth_config(&id).await?;
     Ok(manifest
@@ -1261,6 +1375,7 @@ async fn change_oauth_config(
     entered: Option<(String, Option<String>)>,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(id)?;
+    ensure_active(&state.core, id).await?;
     let manifest = installed_manifest(app, state, id).await?;
     let provider = provider_of(manifest.oauth.clone(), provider_id)?;
     if !provider.is_configurable() {
@@ -1288,6 +1403,7 @@ async fn change_oauth_config(
     if !ask_native(app, title, text, yes, no).await {
         return Err(CmdError::other("cancelled", "not changed"));
     }
+    ensure_active(&state.core, id).await?;
     state
         .core
         .set_addon_oauth_config(id, provider_id, config.as_ref())
@@ -1420,6 +1536,8 @@ pub async fn addon_secret_set(
     value: String,
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
+    ensure_active(&state.core, &id).await?;
+    let expected = state.core.addon_identity().await?;
     let manifest = installed_manifest(&app, &state, &id).await?;
     let record = state.core.get_addon(&id).await?;
     let origin = secret_origin(&manifest, &record, &key)?;
@@ -1437,7 +1555,10 @@ pub async fn addon_secret_set(
     } else {
         ("Save secret?", "Save", "Cancel")
     };
-    let text = secret_text(&manifest.name, &label, &origin, de);
+    let mut text = secret_text(&manifest.name, &label, &origin, de);
+    if let Some(notice) = claim_notice(&state.core, &id, de).await? {
+        text = format!("{text}\n\n{notice}");
+    }
     if !ask_native(&app, title, text, yes, no).await {
         return Err(CmdError::other("cancelled", "not saved"));
     }
@@ -1448,6 +1569,8 @@ pub async fn addon_secret_set(
     if secret_origin(&manifest, &record, &key)? != origin {
         return Err(secret_error(&key, "the address changed; enter it again"));
     }
+    // First: from here on only this account reaches what is stored.
+    claim(&state.core, &id, expected.as_deref()).await?;
     let services = HostServices::for_app(&app);
     crate::addon_secrets::store(&state.core, &services.secrets, &id, &key, &origin, value)
         .await
@@ -1470,6 +1593,7 @@ pub async fn addon_secret_clear(
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
     let _secrets_unchanging = addons.secret_lock.lock().await;
+    ensure_active(&state.core, &id).await?;
     let services = HostServices::for_app(&app);
     crate::addon_secrets::clear(&state.core, &services.secrets, &id, &key)
         .await
@@ -1496,7 +1620,7 @@ fn tick_now(app: &AppHandle, addons: &Addons, id: &str) {
     });
 }
 
-/// Revokes the consents given for another address than the one in effect (all of them with `all`). While the note
+/// Revokes the signed-in account's consents given for another address than the one in effect (all of them with `all`). While the note
 /// setting is off no consent covers notes: turning it on asks again.
 async fn drop_stale_consents(
     core: &Core,
@@ -1509,15 +1633,19 @@ async fn drop_stale_consents(
         .as_ref()
         .and_then(|o| crate::addon_secrets::origin_of(manifest, record, &o.bound_to).ok());
     let notes_on = notes_on(manifest, record);
-    for (workspace, consent) in core.addon_org_consents(&record.id).await? {
+    let Some(owner) = core.addon_identity().await? else {
+        return Ok(());
+    };
+    for (workspace, consent) in core.addon_org_consents(&record.id, &owner).await? {
         if all || current.as_ref() != Some(&consent.origin) {
-            core.set_addon_org_consent(&record.id, &workspace, None).await?;
+            core.set_addon_org_consent(&record.id, &owner, &workspace, None)
+                .await?;
         } else if consent.notes && !notes_on {
             let consent = AddonOrgConsent {
                 notes: false,
                 ..consent
             };
-            core.set_addon_org_consent(&record.id, &workspace, Some(&consent))
+            core.set_addon_org_consent(&record.id, &owner, &workspace, Some(&consent))
                 .await?;
         }
     }
@@ -1562,7 +1690,10 @@ async fn ask_org_notes(app: &AppHandle, state: &AppState, addons: &Addons, id: &
     } else {
         ("Send organization notes?", "Allow", "Without notes")
     };
-    let consents = state.core.addon_org_consents(id).await?;
+    let Some(owner) = state.core.addon_identity().await? else {
+        return Ok(());
+    };
+    let consents = state.core.addon_org_consents(id, &owner).await?;
     for org in list.iter().filter(|o| o.blocked.is_none()) {
         let Some(consent) = consents.get(&org.workspace_id).filter(|c| !c.notes) else {
             continue;
@@ -1572,9 +1703,10 @@ async fn ask_org_notes(app: &AppHandle, state: &AppState, addons: &Addons, id: &
             continue;
         }
         let _unchanging = addons.secret_lock.lock().await;
-        // While the question was open, the setting or the consent may have changed.
+        // While the question was open, the account, the setting or the consent may have changed.
+        claim(&state.core, id, Some(&owner)).await?;
         let record = state.core.get_addon(id).await?;
-        let now = state.core.addon_org_consents(id).await?;
+        let now = state.core.addon_org_consents(id, &owner).await?;
         if notes_on(&manifest, &record) && now.get(&org.workspace_id) == Some(consent) {
             let consent = AddonOrgConsent {
                 notes: true,
@@ -1582,7 +1714,7 @@ async fn ask_org_notes(app: &AppHandle, state: &AppState, addons: &Addons, id: &
             };
             state
                 .core
-                .set_addon_org_consent(id, &org.workspace_id, Some(&consent))
+                .set_addon_org_consent(id, &owner, &org.workspace_id, Some(&consent))
                 .await?;
         }
     }
@@ -1613,12 +1745,15 @@ async fn org_access(
         return Ok(Vec::new());
     };
     let current = crate::addon_secrets::origin_of(manifest, record, &org.bound_to).ok();
-    let consents = core.addon_org_consents(&record.id).await?;
+    // Only the signed-in account's organizations, and what it allowed itself.
+    let Some(identity) = core.addon_identity().await? else {
+        return Ok(Vec::new());
+    };
+    let consents = core.addon_org_consents(&record.id, &identity).await?;
     let (_, rules) = addons.trust_snapshot();
-    let readable: BTreeSet<String> = crate::workspaces::cores_of(core)
+    let readable: BTreeSet<String> = crate::workspaces::identity_cores(core, &identity)
         .await
         .iter()
-        .filter(|c| c.ctx().shared)
         .map(|c| c.ctx().workspace_id.clone())
         .collect();
     Ok(core
@@ -1647,6 +1782,7 @@ async fn org_access_of(
     addons: &Addons,
     id: &str,
 ) -> CmdResult<(AddonManifest, AddonRecord, Vec<AddonOrgAccess>)> {
+    ensure_active(&state.core, id).await?;
     let manifest = installed_manifest(app, state, id).await?;
     let record = state.core.get_addon(id).await?;
     let signature = crate::registry::installed_signature(&addons_dir(app).map_err(io_err)?.join(id));
@@ -1728,6 +1864,12 @@ pub async fn addon_org_allow(
             .map_err(|_| CmdError::other("addon_address_missing", "save a valid address first"))?;
         Ok((org.name.clone(), origin, notes_on(manifest, record)))
     };
+    ensure_active(&state.core, &id).await?;
+    let owner = state
+        .core
+        .addon_identity()
+        .await?
+        .ok_or_else(|| CmdError::other("signed_out", "sign in to allow an organization"))?;
     let (manifest, record, list) = org_access_of(&app, &state, &addons, &id).await?;
     let asked = ask(&manifest, &record, &list)?;
     let de = state.settings().language() == "de";
@@ -1736,7 +1878,10 @@ pub async fn addon_org_allow(
     } else {
         ("Send organization data?", "Allow", "Cancel")
     };
-    let text = org_consent_text(&manifest, &asked.0, &asked.1, asked.2, de);
+    let mut text = org_consent_text(&manifest, &asked.0, &asked.1, asked.2, de);
+    if let Some(notice) = claim_notice(&state.core, &id, de).await? {
+        text = format!("{text}\n\n{notice}");
+    }
     if !ask_native(&app, title, text, yes, no).await {
         return Err(CmdError::other("cancelled", "not allowed"));
     }
@@ -1750,9 +1895,10 @@ pub async fn addon_org_allow(
         origin: asked.1,
         notes: asked.2,
     };
+    claim(&state.core, &id, Some(&owner)).await?;
     state
         .core
-        .set_addon_org_consent(&id, &workspace_id, Some(&consent))
+        .set_addon_org_consent(&id, &owner, &workspace_id, Some(&consent))
         .await?;
     let record = state.core.get_addon(&id).await?;
     addons.reload(&app, &record).await;
@@ -1771,7 +1917,13 @@ pub async fn addon_org_revoke(
 ) -> CmdResult<AddonInfo> {
     ensure_addon_id(&id)?;
     let _unchanging = addons.secret_lock.lock().await;
-    state.core.set_addon_org_consent(&id, &workspace_id, None).await?;
+    ensure_active(&state.core, &id).await?;
+    if let Some(owner) = state.core.addon_identity().await? {
+        state
+            .core
+            .set_addon_org_consent(&id, &owner, &workspace_id, None)
+            .await?;
+    }
     let record = state.core.get_addon(&id).await?;
     addons.reload(&app, &record).await;
     Ok(info(&app, &addons, record).await)
@@ -1820,6 +1972,7 @@ pub async fn addon_entry_fields(addons: State<'_, Addons>) -> CmdResult<Vec<Addo
 #[tauri::command]
 #[specta::specta]
 pub async fn addon_field_search(
+    state: State<'_, AppState>,
     addons: State<'_, Addons>,
     addon_id: String,
     field: String,
@@ -1827,6 +1980,7 @@ pub async fn addon_field_search(
     project_id: Option<String>,
 ) -> CmdResult<Vec<AddonFieldOption>> {
     ensure_addon_id(&addon_id)?;
+    ensure_active(&state.core, &addon_id).await?;
     Ok(addons
         .field_search(&addon_id, &field, &query, project_id)
         .await
@@ -2039,6 +2193,8 @@ pub async fn report_export_addon(
     format_id: String,
     file_stem: String,
 ) -> CmdResult<Option<String>> {
+    ensure_addon_id(&addon_id)?;
+    ensure_active(&state.core, &addon_id).await?;
     let format = addons
         .export_formats()
         .into_iter()
@@ -2184,6 +2340,7 @@ mod tests {
             installed_at: 0,
             updated_at: 0,
             switched_on: Default::default(),
+            owner: None,
         };
         let update = consent_text(
             &manifest,
@@ -2419,6 +2576,7 @@ mod account_race_tests {
                 ID,
                 provider,
                 revocations,
+                None,
             )
             .await
         }
@@ -2504,6 +2662,152 @@ mod account_race_tests {
         assert!(f.store.get(ENTRY).unwrap().is_some());
     }
 
+    const ALICE: &str = "https://id.example.com|alice";
+    const BOB: &str = "https://id.example.com|bob";
+
+    impl Installed {
+        async fn sign_in(&self, identity: Option<&str>) {
+            self.core
+                .set_addon_identity(identity.map(|i| (i, "alice@example.com")))
+                .await
+                .unwrap();
+        }
+
+        /// A sign-in in the browser started by `expected`; `meanwhile` is who is signed in when it answers.
+        async fn browser_sign_in(
+            &self,
+            expected: Option<&'static str>,
+            meanwhile: Option<&'static str>,
+        ) -> Result<u64, String> {
+            let provider = self.manifest.oauth[0].clone();
+            let grant = AddonProvider::resolve(&provider, &OAuthConfig::default())
+                .unwrap()
+                .grant;
+            let post: PostForm =
+                Arc::new(|_, _| Ok((200, r#"{"access_token":"at","refresh_token":"rt-new"}"#.into())));
+            let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+            let core = Arc::new(self.core.scoped(&self.core.ctx().workspace_id, "u"));
+            let switch = core.clone();
+            oauth::connect(
+                ID,
+                &provider,
+                &grant,
+                self.secrets.clone(),
+                post,
+                &self.tokens,
+                0,
+                move |url| {
+                    let url = url::Url::parse(url).unwrap();
+                    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                    let redirect = url::Url::parse(&query["redirect_uri"]).unwrap();
+                    let state = query["state"].clone();
+                    tauri::async_runtime::spawn(async move {
+                        switch
+                            .set_addon_identity(meanwhile.map(|i| (i, "x")))
+                            .await
+                            .unwrap();
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let address = format!("127.0.0.1:{}", redirect.port().unwrap());
+                        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                        let request = format!("GET /?code=c&state={state} HTTP/1.1\r\nHost: x\r\n\r\n");
+                        stream.write_all(request.as_bytes()).await.unwrap();
+                        let mut answer = Vec::new();
+                        let _ = stream.read_to_end(&mut answer).await;
+                    });
+                    Ok(())
+                },
+                cancelled,
+                &sign_in_pages("en"),
+                claim_before_store(core, ID.into(), expected.map(String::from)),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_that_answers_after_the_account_changed_stores_nothing() {
+        for meanwhile in [Some(BOB), None] {
+            let f = installed(if meanwhile.is_some() { "switch" } else { "signout" }).await;
+            f.sign_in(Some(ALICE)).await;
+            let result = f.browser_sign_in(Some(ALICE), meanwhile).await;
+            assert_eq!(result.unwrap_err(), "addon_other_account");
+            assert_eq!(f.store.get(ENTRY).unwrap(), None);
+        }
+        // Nothing changed: stored, and the add-on is the account's.
+        let f = installed("same").await;
+        f.sign_in(Some(ALICE)).await;
+        f.browser_sign_in(Some(ALICE), Some(ALICE)).await.unwrap();
+        assert!(f.store.get(ENTRY).unwrap().is_some());
+        assert_eq!(f.core.get_addon(ID).await.unwrap().owner.as_deref(), Some(ALICE));
+        // Another account can neither replace the grant nor use the add-on.
+        f.sign_in(Some(BOB)).await;
+        let before = f.store.get(ENTRY).unwrap();
+        assert!(f.browser_sign_in(Some(BOB), Some(BOB)).await.is_err());
+        assert_eq!(f.store.get(ENTRY).unwrap(), before);
+        assert_eq!(
+            ensure_active(&f.core, ID).await.unwrap_err().code,
+            "addon_other_account"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_sign_in_is_cancelled_if_the_account_changed_since() {
+        let f = installed("recorded").await;
+        f.sign_in(Some(ALICE)).await;
+        let provider = f.signed_in();
+        f.sign_in(Some(BOB)).await;
+        let result = finish_sign_in(
+            &f.core,
+            &f.tokens,
+            &f.secrets,
+            &f.dir,
+            ID,
+            &provider,
+            0,
+            Some(ALICE),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert!(!f.recorded().await);
+        assert_eq!(f.store.get(ENTRY).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn claiming_a_connection_made_on_this_device_is_announced_and_a_paused_add_on_shows_nothing() {
+        let f = installed("notice").await;
+        f.core.set_addon_secret_name(ID, NAME, true).await.unwrap();
+        // Signed out nothing changes hands.
+        assert_eq!(claim_notice(&f.core, ID, false).await.unwrap(), None);
+        f.sign_in(Some(ALICE)).await;
+        let notice = claim_notice(&f.core, ID, false).await.unwrap().unwrap();
+        assert!(notice.contains("alice@example.com"), "{notice}");
+        claim(&f.core, ID, Some(ALICE)).await.unwrap();
+        assert_eq!(claim_notice(&f.core, ID, false).await.unwrap(), None);
+        f.sign_in(Some(BOB)).await;
+        assert_eq!(
+            claim(&f.core, ID, Some(BOB)).await.unwrap_err().code,
+            "addon_other_account"
+        );
+        let mut record = f.core.get_addon(ID).await.unwrap();
+        record
+            .settings
+            .insert("url".into(), "https://alice.example".into());
+        let shown = paused(AddonInfo {
+            record,
+            manifest: None,
+            loaded: true,
+            error: Some("alice's meeting".into()),
+            connected: vec!["ms".into()],
+            needs_setup: false,
+            signature: SignatureCheck::unsigned(),
+            blocked: None,
+            secrets: Vec::new(),
+            paused: false,
+        });
+        assert!(shown.paused && !shown.loaded && shown.error.is_none());
+        assert!(shown.record.settings.is_empty() && shown.connected.is_empty());
+    }
+
     #[tokio::test]
     async fn disconnecting_during_a_refresh_leaves_no_token() {
         let f = installed("disconnect").await;
@@ -2575,7 +2879,11 @@ mod id_tests {
             origin: "https://jira.example.com:443".into(),
             notes: true,
         };
-        core.set_addon_org_consent(id, "org", Some(&agreed))
+        core.set_addon_identity(Some(("https://id.example.com|u", "u")))
+            .await
+            .unwrap();
+        let owner = "https://id.example.com|u";
+        core.set_addon_org_consent(id, owner, "org", Some(&agreed))
             .await
             .unwrap();
         for (send_note, kept) in [("true", true), ("false", false), ("true", false)] {
@@ -2590,7 +2898,7 @@ mod id_tests {
                 .unwrap();
             // On again, the consent still says no: only the native question changes that.
             assert_eq!(
-                core.addon_org_consents(id).await.unwrap()["org"].notes,
+                core.addon_org_consents(id, owner).await.unwrap()["org"].notes,
                 kept,
                 "{send_note}"
             );

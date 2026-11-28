@@ -642,6 +642,7 @@ impl TokenCache {
 
 /// Signs in through the browser and stores the refresh token in the
 /// keychain. `open` opens the URL in the browser; `cancel` ends the wait.
+/// `before_store` sees the token first and can refuse it (nothing is stored).
 /// Fails with `cancelled` and stores nothing if the account is revoked
 /// meanwhile. Returns the account's [`TokenCache::revocations`] it was made
 /// under.
@@ -657,6 +658,7 @@ pub async fn connect(
     open: impl FnOnce(&str) -> Result<(), String>,
     cancel: tokio::sync::oneshot::Receiver<()>,
     pages: &Pages,
+    before_store: impl FnOnce(&TokenResponse) -> Result<(), String> + Send + 'static,
 ) -> Result<u64, String> {
     let revocations = cache.revocations(addon_id, &provider.id);
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -691,6 +693,7 @@ pub async fn connect(
         if cache.revocations(&addon, &provider_owned.id) != revocations {
             return Err("cancelled".to_string());
         }
+        before_store(&token)?;
         secrets.set(&name, &sealed)?;
         cache.put(&addon, &provider_owned, &token, now);
         Ok(revocations)
@@ -1041,6 +1044,7 @@ mod tests {
             open,
             cancel,
             &pages(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -1092,6 +1096,7 @@ mod tests {
             open,
             cancel,
             &pages(),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
@@ -1116,6 +1121,7 @@ mod tests {
             |_| Ok(()),
             cancel,
             &pages(),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
@@ -1404,6 +1410,7 @@ mod tests {
             open,
             cancel,
             &pages(),
+            |_| Ok(()),
         )
         .await;
         assert_eq!(result.err().as_deref(), Some("cancelled"));

@@ -51,6 +51,7 @@ const SERVER_WORDS: Record<string, string> = {
 }
 
 export function errorMessage(err: unknown): string {
+  if (err instanceof AppError && err.code === 'addon_other_account') return i18n.global.t('addons.paused.body')
   if (err instanceof AppError && err.field) return `${err.field}: ${err.message}`
   if (err instanceof Error) {
     // Said in the person's language, with what they tried (the permission's name).

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager, State};
 use zeima_core::addon::OAuthProvider;
+use zeima_core::Core;
 
 use crate::addons::{Addons, HostServices};
 use crate::commands::{CmdError, CmdResult};
@@ -217,6 +218,76 @@ pub fn user_from_token(token: &str) -> Option<AccountUser> {
     })
 }
 
+/// The account add-ons are bound to: `<issuer origin>|<user id>`. Not the e-mail address (it can be given to
+/// someone else), and the issuer because user ids are only unique there. `issuer` is the one the server's discovery
+/// named and [`discover`] checked: what a token says about itself is not signed for us, so a token naming another
+/// issuer gives no identity. The scheme and host in any case, a default port and a trailing slash do not matter.
+pub fn identity_from_token(token: &str, issuer: &str) -> Option<String> {
+    let user = user_from_token(token)?.id;
+    let trusted = url::Url::parse(issuer).ok()?;
+    let claimed = url::Url::parse(&issuer_from_token(token)?).ok()?;
+    let origin = trusted.origin();
+    if user.is_empty()
+        || !origin.is_tuple()
+        || claimed.origin() != origin
+        || claimed.path().trim_end_matches('/') != trusted.path().trim_end_matches('/')
+    {
+        return None;
+    }
+    Some(format!("{}|{user}", origin.ascii_serialization().to_lowercase()))
+}
+
+/// A token with the checked issuer of the sign-in it came from.
+type Issued<'a> = (&'a str, &'a str);
+
+/// Records who `token` is for as the signed-in account (`None`, or a token of another issuer: nobody).
+async fn set_identity(core: &Core, token: Option<Issued<'_>>) -> zeima_core::Result<()> {
+    let account = token.and_then(|(token, issuer)| {
+        let identity = identity_from_token(token, issuer)?;
+        let user = user_from_token(token)?;
+        let name = user.email.or(user.name).unwrap_or(user.id);
+        Some((identity, name))
+    });
+    let now = core.addon_identity().await?;
+    if now.as_deref() == account.as_ref().map(|a| a.0.as_str()) {
+        return Ok(());
+    }
+    core.set_addon_identity(account.as_ref().map(|(i, n)| (i.as_str(), n.as_str())))
+        .await
+}
+
+/// For [`oauth::connect`]: records who signed in before the grant is stored, so that it is known before the token can
+/// be used for anything. Blocks.
+fn identity_before_store(
+    core: Arc<Core>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    issuer: String,
+) -> impl FnOnce(&oauth::TokenResponse) -> Result<(), String> + Send + 'static {
+    move |token| {
+        tauri::async_runtime::block_on(async {
+            let _one_at_a_time = lock.lock().await;
+            set_identity(&core, Some((&token.access_token, &issuer))).await
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// [`set_identity`] for what a token request answered, unless the account was signed out since it started
+/// (`revocations`, taken before): a late answer must not bring the account back.
+async fn record_identity(
+    core: &Core,
+    lock: &tokio::sync::Mutex<()>,
+    tokens: &TokenCache,
+    revocations: u64,
+    token: Option<Issued<'_>>,
+) -> Result<(), String> {
+    let _one_at_a_time = lock.lock().await;
+    if tokens.revocations(ACCOUNT_ID, PROVIDER_ID) != revocations {
+        return Ok(());
+    }
+    set_identity(core, token).await.map_err(|e| e.to_string())
+}
+
 // --------------------------------------------------------------------------
 // Commands
 // --------------------------------------------------------------------------
@@ -237,11 +308,38 @@ pub(crate) async fn server_url(state: &AppState) -> CmdResult<Option<String>> {
     Ok(state.core.get_meta(SERVER_KEY).await?.filter(|s| !s.is_empty()))
 }
 
+/// [`access_token_blocking`], off the async threads, and records who is signed in by its answer.
+async fn fetch_token(app: &AppHandle, server: String) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let addons = app.state::<Addons>();
+    let services = HostServices::for_app(app);
+    let now = state.core.now_ms();
+    let revocations = addons.tokens.revocations(ACCOUNT_ID, PROVIDER_ID);
+    let (token, issuer) =
+        tauri::async_runtime::spawn_blocking(move || access_token_blocking(&services, &server, now))
+            .await
+            .map_err(|e| e.to_string())??;
+    record_identity(
+        &state.core,
+        &addons.identity_lock,
+        &addons.tokens,
+        revocations,
+        token.as_deref().map(|t| (t, issuer.as_str())),
+    )
+    .await?;
+    crate::addons::apply_identity(app);
+    Ok(token)
+}
+
 /// A valid access token for the API, refreshed when needed; `None` if not
-/// signed in (or the grant was revoked, which signs out). Blocks.
-fn access_token_blocking(services: &HostServices, server: &str, now: i64) -> Result<Option<String>, String> {
+/// signed in (or the grant was revoked, which signs out). With it, the checked issuer. Blocks.
+fn access_token_blocking(
+    services: &HostServices,
+    server: &str,
+    now: i64,
+) -> Result<(Option<String>, String), String> {
     let (discovery, oidc) = discover(server)?;
-    oauth::access_token(
+    let token = oauth::access_token(
         ACCOUNT_ID,
         &provider(&discovery, &oidc),
         &oauth::Grant::Account,
@@ -249,7 +347,8 @@ fn access_token_blocking(services: &HostServices, server: &str, now: i64) -> Res
         &services.post_form,
         &services.tokens,
         now,
-    )
+    )?;
+    Ok((token, discovery.issuer))
 }
 
 #[tauri::command]
@@ -264,7 +363,8 @@ pub async fn account_status(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         });
     };
     let services = HostServices::for_app(&app);
-    let now = state.core.now_ms();
+    let addons = app.state::<Addons>();
+    let revocations = addons.tokens.revocations(ACCOUNT_ID, PROVIDER_ID);
     // A refresh token in the keychain means signed in; the token fetch also
     // tells us who, and notices a revoked grant. An unreachable server
     // leaves the sign-in as it was.
@@ -276,16 +376,23 @@ pub async fn account_status(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         .map_err(|e| err("keychain", e))?
         .is_some();
     if !has_refresh {
+        record_identity(
+            &state.core,
+            &addons.identity_lock,
+            &addons.tokens,
+            revocations,
+            None,
+        )
+        .await
+        .map_err(|e| err("io", e))?;
+        crate::addons::apply_identity(&app);
         return Ok(AccountStatus {
             server_url: server,
             signed_in: false,
             user: None,
         });
     }
-    let token =
-        tauri::async_runtime::spawn_blocking(move || access_token_blocking(&services, &server_url, now))
-            .await
-            .map_err(|e| err("io", e))?;
+    let token = fetch_token(&app, server_url).await;
     Ok(match token {
         Ok(Some(token)) => AccountStatus {
             server_url: server,
@@ -328,7 +435,7 @@ pub async fn account_set_server(
         }
     };
     if new != server_url(&state).await? {
-        sign_out_inner(&addons).await?;
+        sign_out_inner(&app, &addons).await?;
         crate::license::clear(&app).await;
         crate::registry::forget_server_trust(&app);
         crate::sync::reset_join(&app).await;
@@ -375,9 +482,15 @@ pub async fn account_sign_in(
         move |url| crate::trust::open_link(&opener, url),
         cancel,
         &pages,
+        identity_before_store(
+            state.core.clone(),
+            addons.identity_lock.clone(),
+            discovery.issuer.clone(),
+        ),
     )
     .await;
     addons.end_sign_in(ACCOUNT_ID);
+    crate::addons::apply_identity(&app);
     match result {
         Ok(_) => {}
         Err(e) if e == "cancelled" => return Err(err("cancelled", e)),
@@ -395,8 +508,35 @@ pub async fn account_cancel(addons: State<'_, Addons>) -> CmdResult<()> {
     Ok(())
 }
 
-async fn sign_out_inner(addons: &Addons) -> CmdResult<()> {
-    revoke_grant(addons.tokens.clone(), Arc::new(Keychain)).await
+async fn sign_out_inner(app: &AppHandle, addons: &Addons) -> CmdResult<()> {
+    let core = app.state::<AppState>().core.clone();
+    let result = forget_account(
+        &core,
+        &addons.identity_lock,
+        addons.tokens.clone(),
+        Arc::new(Keychain),
+    )
+    .await;
+    crate::addons::apply_identity(app);
+    result
+}
+
+/// Unbinds add-ons from the account first, then deletes its grant.
+async fn forget_account(
+    core: &Core,
+    lock: &tokio::sync::Mutex<()>,
+    tokens: Arc<TokenCache>,
+    secrets: Secrets,
+) -> CmdResult<()> {
+    {
+        let _one_at_a_time = lock.lock().await;
+        set_identity(core, None).await?;
+    }
+    revoke_grant(tokens, secrets).await?;
+    // A token request that was answered in between.
+    let _one_at_a_time = lock.lock().await;
+    set_identity(core, None).await?;
+    Ok(())
 }
 
 /// Deletes the account's grant so that a refresh or sign-in still running cannot store it again.
@@ -416,7 +556,7 @@ pub async fn account_sign_out(
     state: State<'_, AppState>,
     addons: State<'_, Addons>,
 ) -> CmdResult<AccountStatus> {
-    sign_out_inner(&addons).await?;
+    sign_out_inner(&app, &addons).await?;
     crate::license::clear(&app).await;
     crate::registry::forget_server_trust(&app);
     crate::sync::reset_join(&app).await;
@@ -437,12 +577,7 @@ pub(crate) async fn current_token(app: &AppHandle) -> Result<Option<(String, Str
     else {
         return Ok(None);
     };
-    let services = HostServices::for_app(app);
-    let now = state.core.now_ms();
-    let probe = server.clone();
-    let token = tauri::async_runtime::spawn_blocking(move || access_token_blocking(&services, &probe, now))
-        .await
-        .map_err(|e| e.to_string())??;
+    let token = fetch_token(app, server.clone()).await?;
     Ok(token.map(|t| (server, t)))
 }
 
@@ -572,6 +707,168 @@ mod tests {
         assert_eq!(store.get(&entry).unwrap(), None);
         // A sign-in started before stores nothing.
         assert_eq!(tokens.revocations(ACCOUNT_ID, PROVIDER_ID), 1);
+    }
+
+    const ISSUER: &str = "https://id.example.com/realms/zeima";
+
+    fn token_of(issuer: &str, sub: &str) -> String {
+        jwt(&format!(
+            r#"{{"sub":"{sub}","iss":"{issuer}","email":"{sub}@example.com"}}"#
+        ))
+    }
+
+    #[test]
+    fn the_identity_is_the_issuers_origin_and_the_user_id() {
+        // The same issuer, however it is written.
+        for (claimed, trusted) in [
+            (ISSUER, ISSUER),
+            ("https://ID.Example.com:443/realms/zeima", ISSUER),
+            (ISSUER, "HTTPS://id.example.com/realms/zeima/"),
+            ("https://id.example.com/realms/zeima/", ISSUER),
+        ] {
+            assert_eq!(
+                identity_from_token(&token_of(claimed, "U1"), trusted).as_deref(),
+                Some("https://id.example.com|U1"),
+                "{claimed} {trusted}"
+            );
+        }
+        // Self-hosted on this machine, and a sign-in service below a path of a proxy.
+        for (issuer, identity) in [
+            ("http://localhost:8080/realms/zeima", "http://localhost:8080|u1"),
+            (
+                "https://zeima.example.com:8443/auth/realms/zeima",
+                "https://zeima.example.com:8443|u1",
+            ),
+        ] {
+            assert_eq!(
+                identity_from_token(&token_of(issuer, "u1"), issuer).as_deref(),
+                Some(identity)
+            );
+        }
+        assert_eq!(identity_from_token(&jwt(r#"{"sub":"u1"}"#), ISSUER), None);
+        assert_eq!(identity_from_token(&token_of("not a url", "u1"), ISSUER), None);
+    }
+
+    #[test]
+    fn a_token_naming_another_issuer_gives_no_identity() {
+        for claimed in [
+            "https://id.victim.example/realms/zeima",
+            "http://id.example.com/realms/zeima",
+            "https://id.example.com:8443/realms/zeima",
+            "https://id.example.com/realms/other",
+            "https://id.example.com/realms/Zeima",
+        ] {
+            assert_eq!(
+                identity_from_token(&token_of(claimed, "u1"), ISSUER),
+                None,
+                "{claimed}"
+            );
+        }
+    }
+
+    async fn memory_core() -> Arc<Core> {
+        let clock = Arc::new(zeima_core::clock::ManualClock::new(0));
+        Arc::new(Core::open_in_memory(clock).await.unwrap())
+    }
+
+    /// Another person's server answers with a token claiming the owner's issuer and user id.
+    #[tokio::test]
+    async fn a_foreign_server_cannot_wake_an_add_on_with_a_made_up_token() {
+        let core = memory_core().await;
+        let (lock, tokens) = (tokio::sync::Mutex::new(()), TokenCache::default());
+        let genuine = token_of(ISSUER, "alice");
+        record_identity(&core, &lock, &tokens, 0, Some((&genuine, ISSUER)))
+            .await
+            .unwrap();
+        core.save_addon("dev.a", "1.0.0", &[]).await.unwrap();
+        let owner = core.addon_identity().await.unwrap();
+        assert!(core.claim_addon("dev.a", owner.as_deref()).await.unwrap());
+        // A refresh gives the same identity.
+        record_identity(&core, &lock, &tokens, 0, Some((&genuine, ISSUER)))
+            .await
+            .unwrap();
+        assert!(core.addon_active("dev.a").await.unwrap());
+        let theirs = "https://id.attacker.example/realms/zeima";
+        record_identity(&core, &lock, &tokens, 0, Some((&genuine, theirs)))
+            .await
+            .unwrap();
+        assert_eq!(core.addon_identity().await.unwrap(), None);
+        assert!(!core.addon_active("dev.a").await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_records_the_account_only_while_holding_the_identity_lock() {
+        let core = memory_core().await;
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let before_store = identity_before_store(core.clone(), lock.clone(), ISSUER.into());
+        let held = lock.lock().await;
+        let response = serde_json::from_value(serde_json::json!({ "access_token": token_of(ISSUER, "u1") }));
+        let response: oauth::TokenResponse = response.unwrap();
+        let storing = tauri::async_runtime::spawn_blocking(move || before_store(&response));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(core.addon_identity().await.unwrap(), None);
+        drop(held);
+        storing.await.unwrap().unwrap();
+        assert_eq!(
+            core.addon_identity().await.unwrap().as_deref(),
+            Some("https://id.example.com|u1")
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_unbinds_first_and_a_late_token_does_not_bring_the_account_back() {
+        struct Watching(
+            crate::secrets::MemorySecrets,
+            Arc<Core>,
+            std::sync::Mutex<Vec<bool>>,
+        );
+        impl SecretStore for Watching {
+            fn get(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.get(name)
+            }
+            fn set(&self, name: &str, value: &str) -> Result<(), String> {
+                self.0.set(name, value)
+            }
+            fn delete(&self, name: &str) -> Result<(), String> {
+                let signed_in = tauri::async_runtime::block_on(self.1.addon_identity()).unwrap();
+                self.2.lock().unwrap().push(signed_in.is_some());
+                self.0.delete(name)
+            }
+        }
+        let core = Arc::new(
+            Core::open_in_memory(Arc::new(zeima_core::clock::ManualClock::new(0)))
+                .await
+                .unwrap(),
+        );
+        let lock = tokio::sync::Mutex::new(());
+        let tokens = Arc::new(TokenCache::default());
+        let token = token_of(ISSUER, "u1");
+        record_identity(&core, &lock, &tokens, 0, Some((&token, ISSUER)))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.addon_identity_name().await.unwrap().as_deref(),
+            Some("u1@example.com")
+        );
+        // The stored token is someone else's now.
+        let other = token_of(ISSUER, "u2");
+        record_identity(&core, &lock, &tokens, 0, Some((&other, ISSUER)))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.addon_identity().await.unwrap().as_deref(),
+            Some("https://id.example.com|u2")
+        );
+        let store = Arc::new(Watching(Default::default(), core.clone(), Default::default()));
+        forget_account(&core, &lock, tokens.clone(), store.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.2.lock().unwrap().as_slice(), [false]);
+        // A request that started before the sign-out answers now.
+        record_identity(&core, &lock, &tokens, 0, Some((&token, ISSUER)))
+            .await
+            .unwrap();
+        assert_eq!(core.addon_identity().await.unwrap(), None);
     }
 
     #[test]

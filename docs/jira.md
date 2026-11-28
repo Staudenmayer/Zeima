@@ -16,6 +16,8 @@
 
 **Data Center / Server: personal access token.** Create one in your Jira profile under *Personal Access Tokens*. Zeima sends it (`Authorization: Bearer`) to `/rest/api/2`.
 
+Saving the token or allowing an organization while signed in to Zeima makes the add-on that account's: it is then paused whenever that account is not signed in, and anyone else can only remove it (see [Which Zeima account an add-on belongs to](addons.md#which-zeima-account-an-add-on-belongs-to)). A token saved signed out stays the device's own and serves personal entries; organization entries still need a consent. Waiting worklogs stay queued while the add-on is paused.
+
 ## Use
 
 - **Entry dialog**: the *Jira issue* field searches as you type. An issue key (`ABC-12`, any case) looks that issue up; anything else asks Jira's issue picker. Picking an issue stores its key and summary on the entry and, if the note is empty, uses the summary as the note.
@@ -48,7 +50,7 @@ Off until you turn on **Send time entries to Jira as worklogs**.
 
 ### Organizations
 
-Entries of an organization's workspace are sent only if **both** *Which entries are sent* includes organizations **and** you allowed that organization under *Organization time entries* in the add-on settings. Zeima asks in a native window naming the organization and the server. Only then does the add-on receive anything from that workspace: your own entries that carry a Jira issue, with times and the issue (the note only if you turned that on and allowed it in Zeima's own window) and no project, activity or tags; after a link it knew of is removed it is told the entry's id and times so it can delete the worklog. The consent belongs to the address (changing scheme, host or port withdraws it), can be withdrawn there at any time, and is not offered if the organization's add-on rules refuse the add-on. Withdrawing it stops further sending; worklogs already in Jira stay. The worklog reference is written to the entry and syncs to the organization like the issue itself.
+Entries of an organization's workspace are sent only if **both** *Which entries are sent* includes organizations **and** you allowed that organization under *Organization time entries* in the add-on settings. Zeima asks in a native window naming the organization and the server. Only then does the add-on receive anything from that workspace: your own entries that carry a Jira issue, with times and the issue (the note only if you turned that on and allowed it in Zeima's own window) and no project, activity or tags; after a link it knew of is removed it is told the entry's id and times so it can delete the worklog. The consent belongs to your Zeima account and to the address (changing scheme, host or port withdraws it), can be withdrawn there at any time, and is not offered if the organization's add-on rules refuse the add-on. Withdrawing it stops further sending; worklogs already in Jira stay. The worklog reference is written to the entry and syncs to the organization like the issue itself.
 
 ## What leaves the device
 

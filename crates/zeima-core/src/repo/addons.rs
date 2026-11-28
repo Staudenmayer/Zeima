@@ -36,7 +36,16 @@ pub struct AddonRecord {
     /// When the add-on (`enabled`) or a yes/no setting (`setting:<key>`) was last switched on.
     #[serde(skip)]
     pub switched_on: BTreeMap<String, i64>,
+    /// The account the add-on's connection belongs to; `None`: the device's own.
+    #[serde(skip)]
+    pub owner: Option<String>,
 }
+
+/// `local_meta`: the signed-in Zeima account as add-ons are bound to it, `<issuer origin>|<user id>`; empty when
+/// signed out.
+const IDENTITY_KEY: &str = "addon_identity";
+/// `local_meta`: how to name that account to the person.
+const IDENTITY_NAME_KEY: &str = "addon_identity_name";
 
 /// What a person agreed to for one organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,7 @@ fn from_row(r: &SqliteRow) -> Result<AddonRecord> {
         installed_at: r.try_get("installed_at")?,
         updated_at: r.try_get("updated_at")?,
         switched_on: serde_json::from_str(&r.try_get::<String, _>("switched_on_json")?)?,
+        owner: r.try_get("owner")?,
     })
 }
 
@@ -283,13 +293,81 @@ impl Core {
         Ok(rows.into_iter().collect())
     }
 
-    /// Organization workspaces the person allowed the add-on to receive entries of, with what each consent covers.
-    pub async fn addon_org_consents(&self, addon_id: &str) -> Result<BTreeMap<String, AddonOrgConsent>> {
-        let rows: Vec<(String, String, bool)> =
-            sqlx::query_as("SELECT workspace_id, origin, notes FROM addon_org_consent WHERE addon_id = ?")
-                .bind(addon_id)
-                .fetch_all(self.pool())
-                .await?;
+    /// The signed-in account add-ons are bound to; `None` when signed out.
+    pub async fn addon_identity(&self) -> Result<Option<String>> {
+        Ok(self.get_meta(IDENTITY_KEY).await?.filter(|i| !i.is_empty()))
+    }
+
+    /// The name of that account, for questions to the person.
+    pub async fn addon_identity_name(&self) -> Result<Option<String>> {
+        Ok(self.get_meta(IDENTITY_NAME_KEY).await?.filter(|n| !n.is_empty()))
+    }
+
+    /// Records who is signed in (`(identity, name)`), or that nobody is.
+    pub async fn set_addon_identity(&self, account: Option<(&str, &str)>) -> Result<()> {
+        let (identity, name) = account.unwrap_or_default();
+        self.set_meta(IDENTITY_NAME_KEY, name).await?;
+        self.set_meta(IDENTITY_KEY, identity).await
+    }
+
+    /// Records the account an organization's workspace was last listed for (`None`: not known).
+    pub async fn set_org_identity(&self, workspace_id: &str, identity: Option<&str>) -> Result<()> {
+        self.set_meta(&org_identity_key(workspace_id), identity.unwrap_or_default())
+            .await
+    }
+
+    pub async fn org_identity(&self, workspace_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .get_meta(&org_identity_key(workspace_id))
+            .await?
+            .filter(|i| !i.is_empty()))
+    }
+
+    /// Whether the add-on may run: it is installed, and it is the device's own or belongs to the signed-in account.
+    pub async fn addon_active(&self, id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM addon WHERE id = ? AND (owner IS NULL
+                OR owner = (SELECT value FROM local_meta WHERE key = ?)))",
+        )
+        .bind(id)
+        .bind(IDENTITY_KEY)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
+    /// Binds the add-on to the account that is saving a connection (a secret, a sign-in, a consent). `expected` is who
+    /// was signed in when the person started that. `false`: refused, because someone else is signed in by now or the
+    /// add-on belongs to another account. Signed out, an add-on of nobody stays the device's own.
+    pub async fn claim_addon(&self, id: &str, expected: Option<&str>) -> Result<bool> {
+        if let Some(identity) = expected {
+            // One statement: the account cannot change between the check and the write.
+            sqlx::query(
+                "UPDATE addon SET owner = ?1, updated_at = ?2 WHERE id = ?3 AND owner IS NULL
+                   AND ?1 = (SELECT value FROM local_meta WHERE key = ?4)",
+            )
+            .bind(identity)
+            .bind(self.now_ms())
+            .bind(id)
+            .bind(IDENTITY_KEY)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(self.addon_identity().await?.as_deref() == expected && self.addon_active(id).await?)
+    }
+
+    /// Organization workspaces `owner` allowed the add-on to receive entries of, with what each consent covers.
+    pub async fn addon_org_consents(
+        &self,
+        addon_id: &str,
+        owner: &str,
+    ) -> Result<BTreeMap<String, AddonOrgConsent>> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT workspace_id, origin, notes FROM addon_org_consent WHERE addon_id = ? AND owner = ?",
+        )
+        .bind(addon_id)
+        .bind(owner)
+        .fetch_all(self.pool())
+        .await?;
         Ok(rows
             .into_iter()
             .map(|(workspace, origin, notes)| (workspace, AddonOrgConsent { origin, notes }))
@@ -300,16 +378,18 @@ impl Core {
     pub async fn set_addon_org_consent(
         &self,
         addon_id: &str,
+        owner: &str,
         workspace_id: &str,
         consent: Option<&AddonOrgConsent>,
     ) -> Result<()> {
         match consent {
             Some(consent) => {
                 sqlx::query(
-                    "INSERT INTO addon_org_consent (addon_id, workspace_id, origin, notes) VALUES (?, ?, ?, ?)
-                     ON CONFLICT (addon_id, workspace_id) DO UPDATE SET origin = excluded.origin, notes = excluded.notes",
+                    "INSERT INTO addon_org_consent (addon_id, owner, workspace_id, origin, notes) VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (addon_id, owner, workspace_id) DO UPDATE SET origin = excluded.origin, notes = excluded.notes",
                 )
                 .bind(addon_id)
+                .bind(owner)
                 .bind(workspace_id)
                 .bind(&consent.origin)
                 .bind(consent.notes)
@@ -318,11 +398,12 @@ impl Core {
             }
             None => {
                 for sql in [
-                    "DELETE FROM addon_org_consent WHERE addon_id = ? AND workspace_id = ?",
-                    "DELETE FROM addon_org_linked WHERE addon_id = ? AND workspace_id = ?",
+                    "DELETE FROM addon_org_consent WHERE addon_id = ? AND owner = ? AND workspace_id = ?",
+                    "DELETE FROM addon_org_linked WHERE addon_id = ? AND owner = ? AND workspace_id = ?",
                 ] {
                     sqlx::query(sql)
                         .bind(addon_id)
+                        .bind(owner)
                         .bind(workspace_id)
                         .execute(self.pool())
                         .await?;
@@ -337,18 +418,21 @@ impl Core {
     pub async fn set_addon_org_linked(
         &self,
         addon_id: &str,
+        owner: &str,
         workspace_id: &str,
         entry_id: &str,
         linked: bool,
     ) -> Result<()> {
         let sql = if linked {
-            "INSERT INTO addon_org_linked (addon_id, workspace_id, entry_id) VALUES (?, ?, ?)
-             ON CONFLICT (addon_id, workspace_id, entry_id) DO UPDATE SET removed = 0"
+            "INSERT INTO addon_org_linked (addon_id, owner, workspace_id, entry_id) VALUES (?, ?, ?, ?)
+             ON CONFLICT (addon_id, owner, workspace_id, entry_id) DO UPDATE SET removed = 0"
         } else {
-            "UPDATE addon_org_linked SET removed = 1 WHERE addon_id = ? AND workspace_id = ? AND entry_id = ?"
+            "UPDATE addon_org_linked SET removed = 1
+             WHERE addon_id = ? AND owner = ? AND workspace_id = ? AND entry_id = ?"
         };
         sqlx::query(sql)
             .bind(addon_id)
+            .bind(owner)
             .bind(workspace_id)
             .bind(entry_id)
             .execute(self.pool())
@@ -360,13 +444,16 @@ impl Core {
     pub async fn addon_org_linked(
         &self,
         addon_id: &str,
+        owner: &str,
         workspace_id: &str,
         entry_id: &str,
     ) -> Result<Option<bool>> {
         Ok(sqlx::query_scalar(
-            "SELECT removed FROM addon_org_linked WHERE addon_id = ? AND workspace_id = ? AND entry_id = ?",
+            "SELECT removed FROM addon_org_linked
+             WHERE addon_id = ? AND owner = ? AND workspace_id = ? AND entry_id = ?",
         )
         .bind(addon_id)
+        .bind(owner)
         .bind(workspace_id)
         .bind(entry_id)
         .fetch_optional(self.pool())
@@ -413,4 +500,9 @@ impl Core {
         .fetch_all(self.pool())
         .await?)
     }
+}
+
+/// `local_meta` key of the account an organization's workspace was listed for.
+pub(crate) fn org_identity_key(workspace_id: &str) -> String {
+    format!("org_identity:{workspace_id}")
 }

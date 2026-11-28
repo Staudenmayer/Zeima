@@ -25,6 +25,8 @@ No client secret is needed.
    - **Directory (tenant)**: leave it empty for `common`, which suits most cases. A single-tenant app needs its tenant (the ID or a domain such as `contoso.onmicrosoft.com`), otherwise the sign-in fails with `AADSTS50194`. `organizations` and `consumers` are accepted too.
 3. Confirm the question Zeima shows, then click **Connect**.
 
+Connect while signed in to Zeima: the add-on then belongs to that account, is paused whenever it is not signed in, and anyone else can only remove it (see [Which Zeima account an add-on belongs to](addons.md#which-zeima-account-an-add-on-belongs-to)). Meetings, absences and people of organizations reach the add-on only then. If it was connected while signed out, or with an earlier version of Zeima, press **Disconnect** and **Connect** again.
+
 Until it is set up, the add-on does nothing. **Change** edits the values and **Reset** removes them; both sign the connected account out. The values stay on this device, survive add-on updates and are deleted when the add-on is uninstalled. There is no organization-wide setting.
 
 If you used an earlier package that was built with a client id, set it up again after updating and connect once more.

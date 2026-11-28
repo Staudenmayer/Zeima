@@ -513,6 +513,12 @@ impl Plugin {
         Ok(plugin)
     }
 
+    /// Zeima patch: `gate` is asked before every HTTP request the plugin makes, also during a running call;
+    /// `false` refuses the request.
+    pub fn zeima_set_http_gate(&mut self, gate: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.current_plugin_mut().zeima_http_gate = Some(gate);
+    }
+
     // Resets the store and linker to avoid running into Wasmtime memory limits
     pub(crate) fn reset_store(
         &mut self,
@@ -522,6 +528,7 @@ impl Plugin {
             let engine = self.store.engine().clone();
             let internal = self.current_plugin_mut();
             let with_wasi = internal.wasi.is_some();
+            let zeima_http_gate = internal.zeima_http_gate.clone();
             self.store = Store::new(
                 &engine,
                 CurrentPlugin::new(
@@ -533,6 +540,7 @@ impl Plugin {
                 )?,
             );
             self.store.set_epoch_deadline(1);
+            self.store.data_mut().zeima_http_gate = zeima_http_gate;
 
             // A new store starts with no fuel. Restore the effective
             // initialization budget before relinking can execute WebAssembly.

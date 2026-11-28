@@ -332,6 +332,14 @@ pub(crate) fn http_request(
             )));
         }
 
+        // Zeima patch: the app may have withdrawn the plugin's right to the network since the call began.
+        if data.zeima_http_gate.as_ref().is_some_and(|open| !open()) {
+            return Err(Error::msg(format!(
+                "HTTP request to {} is not allowed now",
+                req.url
+            )));
+        }
+
         let agent = zeima_agent(&data.manifest.config, host_str);
         let mut r = ureq::http::request::Builder::new()
             .method(
