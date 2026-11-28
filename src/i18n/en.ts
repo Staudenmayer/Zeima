@@ -1179,6 +1179,10 @@ export default {
     hostFromSettings: 'Only the server whose address you enter in its settings',
     noPermissions: 'Nothing beyond its own storage and the data the app passes to it.',
     hooksTitle: 'It reacts to',
+    paused: {
+      title: 'Paused: set up by another account',
+      body: 'Sign in as the account that set it up to use it. Until then it does not run and can only be removed.',
+    },
     sandboxHint: 'Addons run in a sandbox: they can only use what is listed here, and the network only for the listed hosts.',
     install: 'Install',
     update: 'Update',

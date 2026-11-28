@@ -92,6 +92,26 @@ pub async fn cores_of(personal: &Arc<Core>) -> Vec<Arc<Core>> {
     cores
 }
 
+/// The organizations' workspaces whose data belongs to the signed-in account `identity`
+/// (`<issuer origin>|<user id>`): the app acts in them as that user and they were listed for that very sign-in.
+/// What add-ons may be given; [`cores_of`] is the app's own view, which outlives a sign-out.
+pub async fn identity_cores(personal: &Arc<Core>, identity: &str) -> Vec<Arc<Core>> {
+    let Some((_, user)) = identity.split_once('|') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for core in cores_of(personal).await {
+        let ctx = core.ctx();
+        if ctx.shared
+            && ctx.user_id == user
+            && matches!(personal.org_identity(&ctx.workspace_id).await, Ok(Some(i)) if i == identity)
+        {
+            out.push(core);
+        }
+    }
+    out
+}
+
 /// Where the running timer is: the active workspace if it runs there, else
 /// whichever workspace has one, else the active workspace. Tray, auto-pause
 /// and the daily limit follow this, so they work for organization timers too.

@@ -59,11 +59,22 @@ const MEMORY_PAGES: u32 = 1024;
 pub const MANIFEST_FILE: &str = "addon.toml";
 
 struct Loaded {
+    /// The personal core, which says whether the add-on may still run.
+    core: Arc<zeima_core::Core>,
     manifest: AddonManifest,
     /// The settings and permissions the plugin was loaded with.
     record: AddonRecord,
     plugin: Arc<Mutex<Plugin>>,
 }
+
+/// The one gate every use of an add-on passes: it is the device's own, or the signed-in account's. Closed when
+/// that cannot be told.
+async fn active(core: &zeima_core::Core, id: &str) -> bool {
+    core.addon_active(id).await.unwrap_or(false)
+}
+
+/// What a paused add-on is told.
+const OTHER_ACCOUNT: &str = "addon_other_account: this add-on belongs to an account that is not signed in";
 
 /// Addon state of the running app.
 #[derive(Default)]
@@ -81,6 +92,10 @@ pub struct Addons {
     pub tokens: Arc<TokenCache>,
     /// Running account sign-ins by addon id; sending cancels.
     sign_ins: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    /// Held while the signed-in account is recorded.
+    pub identity_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The signed-in account the add-ons were last loaded for.
+    applied_identity: tokio::sync::Mutex<Option<Option<String>>>,
     /// Held while a secret setting, the address it is bound to or the add-on's files change.
     pub secret_lock: tokio::sync::Mutex<()>,
     /// One (re)load at a time, so that none puts back older account settings.
@@ -138,7 +153,10 @@ fn server_people(app: AppHandle) -> PeopleFn {
     Arc::new(move |org_id| {
         let (server, token) = block_on(crate::account::current_token(&app))?
             .ok_or_else(|| "sign in to read the people of the organization".to_string())?;
-        let key = format!("{server}|{org_id}");
+        // Per account: what one may see of a directory is not for the next.
+        let user = crate::account::user_from_token(&token)
+            .ok_or_else(|| "sign in to read the people of the organization".to_string())?;
+        let key = format!("{server}|{}|{org_id}", user.id);
         let cache = CACHE.get_or_init(Default::default);
         if let Some((at, people)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             if at.elapsed() < PEOPLE_TTL {
@@ -250,6 +268,14 @@ impl HostCtx {
     fn core(&self) -> Arc<zeima_core::Core> {
         self.services.core.clone()
     }
+
+    fn require_active(&self) -> Result<(), extism::Error> {
+        if block_on(active(&self.services.core, &self.addon_id)) {
+            Ok(())
+        } else {
+            Err(extism::Error::msg(OTHER_ACCOUNT))
+        }
+    }
 }
 
 /// Converts between the core's and the SDK's JSON-compatible types.
@@ -272,10 +298,13 @@ struct OrgView {
     name: String,
     /// The notes go along.
     notes: bool,
+    /// The signed-in account, which allowed it and owns the add-on.
+    owner: String,
 }
 
-/// The organizations whose entries the add-on may receive now, by workspace id. The consent, the address the plugin
-/// was loaded with and the one saved now must agree; the add-on's own settings are never enough.
+/// The organizations whose entries the add-on may receive now, by workspace id. The signed-in account must own the
+/// add-on, have given the consent and be the one the workspace is used as; the consent, the address the plugin was
+/// loaded with and the one saved now must agree; the add-on's own settings are never enough.
 async fn org_views(
     core: &Arc<zeima_core::Core>,
     manifest: &AddonManifest,
@@ -288,6 +317,12 @@ async fn org_views(
     let Ok(current) = core.get_addon(&manifest.id).await else {
         return none;
     };
+    let Ok(Some(identity)) = core.addon_identity().await else {
+        return none;
+    };
+    if current.owner.as_ref() != Some(&identity) {
+        return none;
+    }
     let granted = |p| current.granted.contains(&p) && loaded.granted.contains(&p);
     let origin = |record| crate::addon_secrets::origin_of(manifest, record, &org.bound_to).ok();
     let Some(origin) = origin(&current).filter(|o| origin(loaded).as_ref() == Some(o)) else {
@@ -297,7 +332,7 @@ async fn org_views(
         return none;
     }
     let (Ok(consents), Ok(workspaces)) = (
-        core.addon_org_consents(&manifest.id).await,
+        core.addon_org_consents(&manifest.id, &identity).await,
         core.workspaces().await,
     ) else {
         return none;
@@ -308,10 +343,9 @@ async fn org_views(
         })
     };
     let setting = on(&current) && on(loaded);
-    crate::workspaces::cores_of(core)
+    crate::workspaces::identity_cores(core, &identity)
         .await
         .into_iter()
-        .filter(|c| c.ctx().shared)
         .filter_map(|c| {
             let consent = consents.get(&c.ctx().workspace_id)?;
             // The setting alone never sends notes: the consent must cover them too.
@@ -324,7 +358,16 @@ async fn org_views(
                 .find(|w| w.id == id)
                 .map(|w| display_safe(&w.name))
                 .unwrap_or_default();
-            (id, OrgView { core: c, name, notes })
+            let owner = identity.clone();
+            (
+                id,
+                OrgView {
+                    core: c,
+                    name,
+                    notes,
+                    owner,
+                },
+            )
         })
         .collect()
 }
@@ -423,10 +466,7 @@ async fn event_for(personal: &Arc<zeima_core::Core>, addon: &Loaded, event: &Dom
                 .await
                 .ok()?
                 .pop()?;
-            if !linked_to(personal, &addon.manifest.id, workspace, &own)
-                .await
-                .ok()?
-            {
+            if !linked_to(personal, &addon.manifest.id, &found, &own).await.ok()? {
                 return None;
             }
         }
@@ -453,12 +493,13 @@ async fn event_for(personal: &Arc<zeima_core::Core>, addon: &Loaded, event: &Dom
             let (id, workspace) = (&addon.manifest.id, &entry.workspace_id);
             if seen.fields.is_empty() {
                 // Only to say that a link the add-on knew of is gone.
-                if personal.addon_org_linked(id, workspace, &entry.id).await.ok()? != Some(false) {
+                let known = personal.addon_org_linked(id, &view.owner, workspace, &entry.id);
+                if known.await.ok()? != Some(false) {
                     return None;
                 }
             } else {
                 personal
-                    .set_addon_org_linked(id, workspace, &entry.id, true)
+                    .set_addon_org_linked(id, &view.owner, workspace, &entry.id, true)
                     .await
                     .ok()?;
             }
@@ -532,10 +573,13 @@ where
     let Json(input): Json<I> = plugin.memory_get_val(&inputs[0])?;
     let ctx = user_data.get()?;
     let ctx = ctx.lock().unwrap_or_else(|e| e.into_inner());
+    // A call that was already running when the account changed gets and changes nothing more.
+    ctx.require_active()?;
     if let Some(p) = permission {
         ctx.require(p)?;
     }
     let output = f(&ctx, input)?;
+    ctx.require_active()?;
     let handle = plugin.memory_new(Json(output))?;
     outputs[0] = plugin.memory_to_val(handle);
     Ok(())
@@ -579,7 +623,7 @@ async fn entries_for(ctx: &HostCtx, range: Range) -> Result<Vec<sdk::Entry>, ext
             if !entry.fields.is_empty() {
                 ctx.services
                     .core
-                    .set_addon_org_linked(&ctx.addon_id, &entry.workspace_id, &entry.id, true)
+                    .set_addon_org_linked(&ctx.addon_id, &view.owner, &entry.workspace_id, &entry.id, true)
                     .await?;
                 out.push(org_entry(entry, view));
             }
@@ -625,7 +669,7 @@ async fn deleted_for(ctx: &HostCtx, ids: &[String]) -> Result<Vec<sdk::DeletedEn
     let mut out: Vec<_> = core.deleted_entries(ids).await?.into_iter().map(found).collect();
     for view in org_views(core, &ctx.manifest, &ctx.loaded_record).await.values() {
         for d in view.core.deleted_entries(ids).await? {
-            if linked_to(core, &ctx.addon_id, &view.core.ctx().workspace_id, &d).await? {
+            if linked_to(core, &ctx.addon_id, view, &d).await? {
                 out.push(found(d));
             }
         }
@@ -670,9 +714,11 @@ async fn by_id(
                         Err(zeima_core::Error::NotFound { .. }) => continue,
                         Err(e) => return Err(e.into()),
                     };
-                    let known = core.addon_org_linked(addon_id, workspace, id).await?;
+                    let owner = &view.owner;
+                    let known = core.addon_org_linked(addon_id, owner, workspace, id).await?;
                     if !entry.fields.is_empty() {
-                        core.set_addon_org_linked(addon_id, workspace, id, true).await?;
+                        core.set_addon_org_linked(addon_id, owner, workspace, id, true)
+                            .await?;
                     } else if known.is_none() {
                         continue;
                     }
@@ -689,12 +735,12 @@ async fn by_id(
 async fn linked_to(
     personal: &zeima_core::Core,
     addon_id: &str,
-    workspace_id: &str,
+    view: &OrgView,
     entry: &zeima_core::DeletedEntry,
 ) -> zeima_core::Result<bool> {
     Ok(!entry_fields::of_addon(&entry.addon_fields, addon_id).is_empty()
         || personal
-            .addon_org_linked(addon_id, workspace_id, &entry.id)
+            .addon_org_linked(addon_id, &view.owner, &view.core.ctx().workspace_id, &entry.id)
             .await?
             .is_some())
 }
@@ -792,9 +838,38 @@ fn date_range(range: &sdk::DateRange) -> Result<(chrono::NaiveDate, chrono::Naiv
     Ok((from, to))
 }
 
-/// Every workspace the person can read: personal, then the organizations'.
+/// The organizations' workspaces whose meetings, absences and people an add-on may read now. They must be the
+/// signed-in account's, and an add-on that can reach the network must belong to that account: one of nobody holds
+/// whatever connection was made on this device, and organization data only goes to an account's own.
+async fn org_data_cores(
+    personal: &Arc<zeima_core::Core>,
+    addon_id: &str,
+    granted: &[Permission],
+) -> Vec<Arc<zeima_core::Core>> {
+    let (Ok(Some(identity)), Ok(record)) = (
+        personal.addon_identity().await,
+        personal.get_addon(addon_id).await,
+    ) else {
+        return Vec::new();
+    };
+    let allowed = match &record.owner {
+        Some(owner) => *owner == identity,
+        None => ![granted, &record.granted]
+            .iter()
+            .any(|g| g.contains(&Permission::Network)),
+    };
+    if !allowed {
+        return Vec::new();
+    }
+    crate::workspaces::identity_cores(personal, &identity).await
+}
+
+/// Every workspace the add-on can read: personal, then the organizations' it may.
 fn cores(ctx: &HostCtx) -> Vec<Arc<zeima_core::Core>> {
-    block_on(crate::workspaces::cores_of(&ctx.services.core))
+    let personal = &ctx.services.core;
+    let mut out = vec![personal.clone()];
+    out.extend(block_on(org_data_cores(personal, &ctx.addon_id, &ctx.granted)));
+    out
 }
 
 fn zeima_list_workspaces(
@@ -1289,7 +1364,8 @@ fn build_plugin(
         manifest: manifest.clone(),
         loaded_record: record.clone(),
     });
-    PluginBuilder::new(wasm_manifest)
+    let gate = (services.core.clone(), manifest.id.clone());
+    let mut plugin = PluginBuilder::new(wasm_manifest)
         .with_wasi(false)
         // `Retry-After` and the like.
         .with_http_response_headers(true)
@@ -1432,7 +1508,10 @@ fn build_plugin(
             zeima_respond_to_meeting,
         )
         .build()
-        .map_err(|e| format!("could not load {}: {e}", manifest.wasm))
+        .map_err(|e| format!("could not load {}: {e}", manifest.wasm))?;
+    // HTTP is Extism's own host function: it asks before every request.
+    plugin.zeima_set_http_gate(Arc::new(move || block_on(active(&gate.0, &gate.1))));
+    Ok(plugin)
 }
 
 impl Addons {
@@ -1541,6 +1620,11 @@ impl Addons {
             self.set_error(&record.id, None);
             return;
         }
+        let core = app.state::<AppState>().core.clone();
+        if !active(&core, &record.id).await {
+            self.set_error(&record.id, None);
+            return;
+        }
         let signature = addons_dir(app)
             .map(|d| crate::registry::installed_signature(&d.join(&record.id)))
             .unwrap_or_else(|_| zeima_core::addon_sig::SignatureCheck::unsigned());
@@ -1556,6 +1640,7 @@ impl Addons {
             let services = HostServices::for_app(app);
             let plugin = build_plugin(&services, &dir, &manifest, record, &accounts)?;
             Ok(Loaded {
+                core: core.clone(),
                 record: record.clone(),
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
@@ -1581,9 +1666,18 @@ impl Addons {
         input: String,
         timeout: Duration,
     ) -> Option<String> {
+        let id = &addon.manifest.id;
+        if !active(&addon.core, id).await {
+            return None;
+        }
         let plugin = addon.plugin.clone();
+        let gate = (addon.core.clone(), id.clone());
         let task = tauri::async_runtime::spawn_blocking(move || {
             let mut plugin = plugin.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked again: the call may have waited for another one.
+            if !block_on(active(&gate.0, &gate.1)) {
+                return Err(OTHER_ACCOUNT.to_string());
+            }
             if !plugin.function_exists(function) {
                 return Err(format!("the addon does not export `{function}`"));
             }
@@ -1591,8 +1685,12 @@ impl Addons {
                 .call::<&str, String>(function, &input)
                 .map_err(|e| format!("{function}: {}", e.root_cause()))
         });
-        let id = &addon.manifest.id;
-        match tokio::time::timeout(timeout, task).await {
+        let result = tokio::time::timeout(timeout, task).await;
+        // The account changed meanwhile: neither the answer nor an error of a paused add-on is shown.
+        if !active(&addon.core, id).await {
+            return None;
+        }
+        match result {
             Ok(Ok(Ok(out))) => Some(out),
             Ok(Ok(Err(e))) => {
                 self.set_error(id, Some(e));
@@ -1636,11 +1734,17 @@ impl Addons {
     }
 
     /// Hands a domain event to one add-on. An entry of an organization reaches it only as far as the person allowed
-    /// (`personal` is the personal core). Returns whether the add-on wants a tick soon.
-    async fn deliver(&self, personal: &Arc<zeima_core::Core>, id: &str, event: &DomainEvent) -> bool {
+    /// (`personal` is the personal core), and no event that waited while the account changed (`queued.identity`).
+    /// Returns whether the add-on wants a tick soon.
+    async fn deliver(&self, personal: &Arc<zeima_core::Core>, id: &str, queued: &Queued) -> bool {
         let Some(addon) = self.loaded().into_iter().find(|a| a.manifest.id == id) else {
             return false;
         };
+        if personal.addon_identity().await.ok() != Some(queued.identity.clone()) {
+            self.events_lost(id);
+            return false;
+        }
+        let event = &queued.event;
         let Some(input) = event_for(personal, &addon, event).await else {
             return false;
         };
@@ -1651,11 +1755,12 @@ impl Addons {
         if heard {
             // It heard that the link is gone: nothing more about this entry.
             if let DomainEvent::EntryUpdated { entry, .. } | DomainEvent::EntryStopped { entry } = event {
-                if entry.workspace_id != personal.ctx().workspace_id
-                    && entry_fields::of_addon(&entry.addon_fields, id).is_empty()
-                {
+                if let Some(owner) = queued.identity.as_ref().filter(|_| {
+                    entry.workspace_id != personal.ctx().workspace_id
+                        && entry_fields::of_addon(&entry.addon_fields, id).is_empty()
+                }) {
                     if let Err(e) = personal
-                        .set_addon_org_linked(id, &entry.workspace_id, &entry.id, false)
+                        .set_addon_org_linked(id, owner, &entry.workspace_id, &entry.id, false)
                         .await
                     {
                         eprintln!("addon {id}: {e}");
@@ -1669,8 +1774,9 @@ impl Addons {
     /// Hands an event to every add-on it concerns, one after the other (the app queues them, see [`start`]).
     #[cfg(test)]
     pub async fn dispatch(&self, personal: &Arc<zeima_core::Core>, event: &DomainEvent) {
+        let queued = Queued::now(personal, event.clone()).await;
         for id in self.interested(event) {
-            self.deliver(personal, &id, event).await;
+            self.deliver(personal, &id, &queued).await;
         }
     }
 
@@ -1708,7 +1814,15 @@ impl Addons {
     /// Sends an event the app raises itself (not a core domain event) to every
     /// enabled addon that declared the hook: `meeting.changed`, `absence.changed`.
     /// `fields` are added next to `type`.
-    pub async fn dispatch_app_event(&self, hook: &str, fields: serde_json::Value) {
+    /// It happened in `workspace`: an organization's only reaches add-ons that may read its data.
+    pub async fn dispatch_app_event(
+        &self,
+        personal: &Arc<zeima_core::Core>,
+        workspace: &str,
+        hook: &str,
+        fields: serde_json::Value,
+    ) {
+        let identity = personal.addon_identity().await.ok();
         let addons: Vec<_> = self
             .loaded()
             .into_iter()
@@ -1725,6 +1839,18 @@ impl Addons {
             return;
         };
         for addon in addons {
+            if workspace != personal.ctx().workspace_id
+                && !org_data_cores(personal, &addon.manifest.id, &addon.record.granted)
+                    .await
+                    .iter()
+                    .any(|c| c.ctx().workspace_id == workspace)
+            {
+                continue;
+            }
+            // Not across a change of account while an earlier add-on was busy.
+            if personal.addon_identity().await.ok() != identity {
+                break;
+            }
             self.call(&addon, "on_event", input.clone(), CALL_TIMEOUT).await;
         }
     }
@@ -2027,20 +2153,34 @@ impl Addons {
     }
 }
 
+/// A domain event waiting for an add-on, with who was signed in when it happened.
+struct Queued {
+    event: DomainEvent,
+    identity: Option<String>,
+}
+
+impl Queued {
+    async fn now(personal: &zeima_core::Core, event: DomainEvent) -> Self {
+        // Unknown counts as nobody.
+        let identity = personal.addon_identity().await.ok().flatten();
+        Self { event, identity }
+    }
+}
+
 /// Events waiting for one add-on at most.
 const EVENT_QUEUE: usize = 1_024;
 
 type Handled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-type Handler = Box<dyn Fn(Arc<DomainEvent>) -> Handled + Send>;
+type Handler = Box<dyn Fn(Arc<Queued>) -> Handled + Send>;
 
 /// A queue and a worker per add-on: a slow one delays only itself, and the shared event channel is drained at once.
 #[derive(Default)]
-struct EventQueues(HashMap<String, tokio::sync::mpsc::Sender<Arc<DomainEvent>>>);
+struct EventQueues(HashMap<String, tokio::sync::mpsc::Sender<Arc<Queued>>>);
 
 impl EventQueues {
     /// Queues an event for add-on `id`; `handler` makes its worker's function the first time. `false`: the queue
     /// is full and the event is lost for this add-on.
-    fn push(&mut self, id: &str, event: Arc<DomainEvent>, handler: impl FnOnce() -> Handler) -> bool {
+    fn push(&mut self, id: &str, event: Arc<Queued>, handler: impl FnOnce() -> Handler) -> bool {
         let queue = self.0.entry(id.to_string()).or_insert_with(|| {
             let (queue, mut waiting) = tokio::sync::mpsc::channel(EVENT_QUEUE);
             let handle = handler();
@@ -2078,12 +2218,46 @@ fn tick_after_event(app: &AppHandle, id: &str) {
     });
 }
 
+/// Loads and unloads add-ons after the signed-in account changed (nothing happens if it did not).
+pub fn apply_identity(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let addons = app.state::<Addons>();
+        let mut applied = addons.applied_identity.lock().await;
+        let Ok(identity) = state.core.addon_identity().await else {
+            return;
+        };
+        if applied.as_ref() == Some(&identity) {
+            return;
+        }
+        *applied = Some(identity);
+        let Ok(records) = state.core.list_addons().await else {
+            return;
+        };
+        for record in records {
+            let was_loaded = addons.is_loaded(&record.id);
+            if !active(&state.core, &record.id).await {
+                addons.cancel_sign_in(&record.id);
+            }
+            addons.reload(&app, &record).await;
+            // Back after a pause: it looks for what it missed.
+            if !was_loaded && addons.is_loaded(&record.id) {
+                addons.events_lost(&record.id);
+                addons.tick_soon(&record.id);
+            }
+        }
+        crate::background::timeline_changed(&app);
+    });
+}
+
 /// Loads enabled addons and forwards domain events to them.
 pub fn start(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let addons = app.state::<Addons>();
+        *addons.applied_identity.lock().await = state.core.addon_identity().await.ok();
         match state.core.list_addons().await {
             Ok(records) => {
                 for record in records {
@@ -2097,8 +2271,8 @@ pub fn start(app: &AppHandle) {
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let event = Arc::new(event);
-                    for id in addons.interested(&event) {
+                    let event = Arc::new(Queued::now(&state.core, event).await);
+                    for id in addons.interested(&event.event) {
                         let handler = || -> Handler {
                             let (app, id) = (app.clone(), id.clone());
                             Box::new(move |event| {
@@ -2201,6 +2375,40 @@ mod tests {
     /// 2026-10-05 08:00 UTC.
     const T0: i64 = 1_791_187_200_000;
 
+    const ALICE: &str = "https://id.example.com|alice";
+    const BOB: &str = "https://id.example.com|bob";
+
+    /// Signs in (`None`: out), as recording a token does.
+    async fn sign_in(f: &Fixture, identity: Option<&str>) {
+        f.core
+            .set_addon_identity(identity.map(|i| (i, "someone@example.com")))
+            .await
+            .unwrap();
+    }
+
+    /// What syncing as `identity` leaves behind for the organization's workspace.
+    async fn adopt(f: &Fixture, identity: &str) {
+        let user = identity.split_once('|').unwrap().1;
+        f.core
+            .adopt_org_workspace(ORG_WS, "org-1", "Acme", user, user)
+            .await
+            .unwrap();
+        f.core
+            .set_meta(crate::workspaces::ACCOUNT_USER_KEY, user)
+            .await
+            .unwrap();
+        f.core.set_org_identity(ORG_WS, Some(identity)).await.unwrap();
+    }
+
+    /// The signed-in `ALICE` allows (or with `None` disallows) the organization, which makes the add-on hers.
+    async fn allow(f: &Fixture, id: &str, consent: Option<&zeima_core::AddonOrgConsent>) {
+        assert!(f.core.claim_addon(id, Some(ALICE)).await.unwrap());
+        f.core
+            .set_addon_org_consent(id, ALICE, ORG_WS, consent)
+            .await
+            .unwrap();
+    }
+
     struct Fixture {
         addons: Addons,
         core: Arc<zeima_core::Core>,
@@ -2291,6 +2499,7 @@ mod tests {
         addons.loaded.lock().unwrap().insert(
             manifest.id.clone(),
             Arc::new(Loaded {
+                core: core.clone(),
                 record: record.clone(),
                 manifest,
                 plugin: Arc::new(Mutex::new(plugin)),
@@ -2675,14 +2884,8 @@ mod tests {
         fields: &[(&str, &str)],
         start: i64,
     ) -> (zeima_core::Core, zeima_core::model::TimeEntry) {
-        f.core
-            .adopt_org_workspace(ORG_WS, "org-1", "Acme", "alice", "Alice")
-            .await
-            .unwrap();
-        f.core
-            .set_meta(crate::workspaces::ACCOUNT_USER_KEY, "alice")
-            .await
-            .unwrap();
+        sign_in(f, Some(ALICE)).await;
+        adopt(f, ALICE).await;
         let org = f.core.scoped(ORG_WS, "alice");
         let project = project(&org).await;
         let mut input = entry_input(&org, &project, "org secret note").await;
@@ -2712,14 +2915,12 @@ mod tests {
         };
         let (_, entry) = org_entry_with(&f, &[("dev.zeima.host-test/ticket", "T-9")], T0).await;
         // It declares no [org_entries]: not even a consent row would let it in.
-        f.core
-            .set_addon_org_consent(
-                "dev.zeima.host-test",
-                ORG_WS,
-                Some(&consent("https://x.example:443", false)),
-            )
-            .await
-            .unwrap();
+        allow(
+            &f,
+            "dev.zeima.host-test",
+            Some(&consent("https://x.example:443", false)),
+        )
+        .await;
         assert!(searched(&f, "seen").await.is_empty());
         let loaded = f.addons.loaded().remove(0);
         let event = DomainEvent::EntryCreated { entry: entry.clone() };
@@ -2839,15 +3040,9 @@ mod tests {
             f.addons.tick(T0, chrono_tz::UTC).await;
             assert!(requests.try_recv().is_err());
             // A consent for another address is none.
-            f.core
-                .set_addon_org_consent(id, ORG_WS, Some(&consent("https://elsewhere.example:443", false)))
-                .await
-                .unwrap();
+            allow(&f, id, Some(&consent("https://elsewhere.example:443", false))).await;
             assert_eq!(event_for(&f.core, &loaded, &event).await, None);
-            f.core
-                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
-                .await
-                .unwrap();
+            allow(&f, id, Some(&consent(&origin, false))).await;
             // What it gets: times and its field, no note, project or activity.
             let sent = event_for(&f.core, &loaded, &event).await.unwrap();
             assert!(sent.contains("ABC-1") && sent.contains("Acme"), "{sent}");
@@ -2885,7 +3080,7 @@ mod tests {
                 Some(format!("7@{address}").as_str())
             );
             // Revoked: nothing more.
-            f.core.set_addon_org_consent(id, ORG_WS, None).await.unwrap();
+            allow(&f, id, None).await;
             f.addons
                 .dispatch(
                     &f.core,
@@ -2898,21 +3093,15 @@ mod tests {
             // Nor is a deletion that cannot be seen any more taken for one: the consent is gone.
             sync(&f, id).await;
             assert!(requests.try_recv().is_err());
-            f.core
-                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
-                .await
-                .unwrap();
+            allow(&f, id, Some(&consent(&origin, false))).await;
             sync(&f, id).await;
             assert!(requests.try_iter().all(|r| r.starts_with("GET")));
             // Deleted, and the event is lost: the tick finds the tombstone.
             org.delete_entry(&entry.id).await.unwrap();
-            f.core.set_addon_org_consent(id, ORG_WS, None).await.unwrap();
+            allow(&f, id, None).await;
             sync(&f, id).await;
             assert!(requests.try_recv().is_err(), "without consent nothing is known");
-            f.core
-                .set_addon_org_consent(id, ORG_WS, Some(&consent(&origin, false)))
-                .await
-                .unwrap();
+            allow(&f, id, Some(&consent(&origin, false))).await;
             sync(&f, id).await;
             let sent: Vec<String> = requests.try_iter().collect();
             assert!(
@@ -2935,10 +3124,7 @@ mod tests {
         let event = DomainEvent::EntryCreated { entry };
         let loaded = f.addons.loaded().remove(0);
         for notes in [false, true] {
-            f.core
-                .set_addon_org_consent(id, ORG_WS, Some(&consent("https://jira.example.com:443", notes)))
-                .await
-                .unwrap();
+            allow(&f, id, Some(&consent("https://jira.example.com:443", notes))).await;
             let sent = event_for(&f.core, &loaded, &event).await.unwrap();
             assert_eq!(sent.contains("org secret note"), notes, "{sent}");
         }
@@ -2953,10 +3139,7 @@ mod tests {
             return;
         };
         let (org, plain) = org_entry_with(&f, &[], T0).await;
-        f.core
-            .set_addon_org_consent(id, ORG_WS, Some(&consent("https://jira.example.com:443", false)))
-            .await
-            .unwrap();
+        allow(&f, id, Some(&consent("https://jira.example.com:443", false))).await;
         let loaded = f.addons.loaded().remove(0);
         let updated = |entry: &zeima_core::model::TimeEntry| DomainEvent::EntryUpdated {
             entry: entry.clone(),
@@ -3057,9 +3240,12 @@ mod tests {
     async fn a_slow_add_on_delays_only_itself_and_overflows_alone() {
         let mut queues = EventQueues::default();
         let (done, mut got) = tokio::sync::mpsc::unbounded_channel();
-        let event = Arc::new(DomainEvent::EntryDeleted {
-            entry_id: "e".into(),
-            workspace_id: "w".into(),
+        let event = Arc::new(Queued {
+            event: DomainEvent::EntryDeleted {
+                entry_id: "e".into(),
+                workspace_id: "w".into(),
+            },
+            identity: None,
         });
         let slow = || -> Handler { Box::new(|_| Box::pin(std::future::pending::<()>())) };
         let mut dropped = 0;
@@ -3390,12 +3576,16 @@ mod tests {
         };
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "meeting.changed",
                 serde_json::json!({ "change": "cancelled", "meetingId": "m1", "meeting": { "id": "m1", "title": "Planning" } }),
             )
             .await;
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "absence.changed",
                 serde_json::json!({
                     "change": "rejected",
@@ -3407,6 +3597,8 @@ mod tests {
         // Answers and other changes are of no interest to it.
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "meeting.changed",
                 serde_json::json!({ "change": "answered", "meetingId": "m1", "status": "accepted" }),
             )
@@ -3440,12 +3632,16 @@ mod tests {
         };
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "meeting.changed",
                 serde_json::json!({ "change": "cancelled", "meetingId": "m1", "meeting": { "title": "Planning" } }),
             )
             .await;
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "absence.changed",
                 serde_json::json!({ "change": "approved", "absenceId": "a1", "absence": { "startDate": "2026-10-12", "endDate": "2026-10-12" } }),
             )
@@ -3456,12 +3652,11 @@ mod tests {
     /// A signed-in person (`alice`) with an organization's workspace holding a meeting
     /// organized by `bob`; returns the handle on that workspace and the meeting's id.
     async fn organization(f: &Fixture) -> (zeima_core::Core, String) {
+        sign_in(f, Some(ALICE)).await;
+        adopt(f, ALICE).await;
+        f.core.set_org_identity("ws-org", Some(ALICE)).await.unwrap();
         f.core
             .adopt_org_workspace("ws-org", "org-1", "Acme", "alice", "Alice")
-            .await
-            .unwrap();
-        f.core
-            .set_meta(crate::workspaces::ACCOUNT_USER_KEY, "alice")
             .await
             .unwrap();
         f.core
@@ -3504,6 +3699,12 @@ mod tests {
             return;
         };
         let (alice, meeting) = organization(&f).await;
+        // It can reach the network: only an account's own add-on is given organization data.
+        assert!(f
+            .core
+            .claim_addon("dev.zeima.host-test", Some(ALICE))
+            .await
+            .unwrap());
         let seen = f.addons.suggest("meetings").await;
         assert_eq!(f.addons.error("dev.zeima.host-test"), None);
         assert_eq!(
@@ -3523,6 +3724,7 @@ mod tests {
         };
         let (alice, meeting) = organization(&f).await;
         let id = "dev.zeima.host-test";
+        assert!(f.core.claim_addon(id, Some(ALICE)).await.unwrap());
         f.addons.suggest("meetings").await;
         assert!(f.addons.error(id).unwrap().contains("permission 'people:read'"));
         f.addons.suggest(&format!("answer {meeting}")).await;
@@ -3549,6 +3751,8 @@ mod tests {
         assert_eq!(f.addons.error(id), None);
         f.addons
             .dispatch_app_event(
+                &f.core,
+                &f.core.ctx().workspace_id,
                 "absence.changed",
                 serde_json::json!({ "change": "deleted", "absenceId": "a" }),
             )
@@ -3573,5 +3777,358 @@ mod tests {
         assert!(f.addons.tick(T0 + 61_000, chrono_tz::UTC).await);
         assert_eq!(f.addons.error(id), None);
         assert_eq!(f.secrets.get(grant).unwrap().as_deref(), Some("rt-1"));
+    }
+
+    // ----------------------------------------------------------------------
+    // Add-on state belongs to the account that set it up
+    // ----------------------------------------------------------------------
+
+    const JIRA: &str = "dev.zeima.jira";
+    /// `alice`'s user id at another sign-in service.
+    const ALICE_ELSEWHERE: &str = "https://id.other.example|alice";
+
+    /// Jira with organization worklogs, a token saved and the organization allowed by `ALICE`.
+    async fn jira_of_alice() -> Option<(Fixture, std::sync::mpsc::Receiver<String>, String)> {
+        let (address, requests) = fake_jira();
+        let settings = [
+            ("base_url", address.as_str()),
+            ("worklogs", "true"),
+            ("worklog_scope", "all"),
+        ];
+        let grants = [
+            Permission::Network,
+            Permission::EntriesRead,
+            Permission::EntryFieldsWrite,
+            Permission::Notify,
+        ];
+        let f = load_with("dev.zeima.jira-1.0.0.zip", &grants, &settings).await?;
+        sign_in(&f, Some(ALICE)).await;
+        let origin = save_secret(&f, JIRA, "pat").await;
+        allow(&f, JIRA, Some(&consent(&origin, true))).await;
+        Some((f, requests, origin))
+    }
+
+    /// An entry of `user` in the organization, linked to a Jira issue.
+    async fn linked_entry(f: &Fixture, user: &str, start: i64) -> zeima_core::model::TimeEntry {
+        let org = f.core.scoped(ORG_WS, user);
+        let project = match org.list_projects(true).await.unwrap().pop() {
+            Some(existing) => existing.id,
+            None => project(&org).await,
+        };
+        let mut input = entry_input(&org, &project, "org secret note").await;
+        input.start_at = start;
+        input.end_at = Some(start + HOUR);
+        let value = entry_fields::EntryFieldValue {
+            value: "ABC-1".into(),
+            label: "Summary".into(),
+            reference: None,
+        };
+        input.addon_fields = Some([(format!("{JIRA}/issue"), value)].into());
+        org.create_entry(input).await.unwrap()
+    }
+
+    /// What the add-on can be given of the organization now.
+    async fn given(f: &Fixture, entry: &zeima_core::model::TimeEntry) -> bool {
+        let loaded = f.addons.loaded().remove(0);
+        let event = DomainEvent::EntryCreated { entry: entry.clone() };
+        let by_event = event_for(&f.core, &loaded, &event).await.is_some();
+        let by_id = !looked_up(f, &entry.id).await.is_empty();
+        assert_eq!(by_event, by_id);
+        by_id
+    }
+
+    #[tokio::test]
+    async fn another_account_gets_nothing_from_an_add_on_set_up_by_the_first() {
+        let Some((f, requests, origin)) = jira_of_alice().await else {
+            return;
+        };
+        adopt(&f, ALICE).await;
+        let first = linked_entry(&f, "alice", T0).await;
+        assert!(given(&f, &first).await);
+        // Queued, not yet sent, when the account changes.
+        f.addons
+            .dispatch(&f.core, &DomainEvent::EntryCreated { entry: first.clone() })
+            .await;
+        assert!(requests.try_recv().is_err());
+
+        // Signed out: paused. Nothing runs, nothing is searched.
+        sign_in(&f, None).await;
+        assert!(!f.core.addon_active(JIRA).await.unwrap());
+        f.addons.tick_soon(JIRA);
+        f.addons.tick(T0, chrono_tz::UTC).await;
+        assert!(f.addons.field_search(JIRA, "issue", "ABC", None).await.is_err());
+        assert!(!given(&f, &first).await);
+        assert!(requests.try_recv().is_err());
+
+        // Another account, the workspace not yet adopted (the app still acts in it as alice).
+        sign_in(&f, Some(BOB)).await;
+        f.addons.tick_soon(JIRA);
+        f.addons.tick(T0, chrono_tz::UTC).await;
+        assert!(!given(&f, &first).await);
+        assert!(requests.try_recv().is_err());
+
+        // Adopted: the same workspace, shared by both.
+        adopt(&f, BOB).await;
+        let theirs = linked_entry(&f, "bob", T0 + 2 * HOUR).await;
+        assert!(!given(&f, &theirs).await);
+        let event = DomainEvent::EntryCreated { entry: theirs };
+        f.addons.dispatch(&f.core, &event).await;
+        sync(&f, JIRA).await;
+        assert!(requests.try_recv().is_err());
+        // Nor may bob's account take it over.
+        assert!(!f.core.claim_addon(JIRA, Some(BOB)).await.unwrap());
+
+        // Alice is back: her consent is still there and the queue drains.
+        sign_in(&f, Some(ALICE)).await;
+        adopt(&f, ALICE).await;
+        assert!(f
+            .core
+            .addon_org_consents(JIRA, ALICE)
+            .await
+            .unwrap()
+            .contains_key(ORG_WS));
+        sync(&f, JIRA).await;
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|r| r.starts_with("POST") && r.contains(&format!("[zeima:{}]", first.id))),
+            "{sent:?}"
+        );
+        assert_eq!(
+            origin,
+            f.core.addon_org_consents(JIRA, ALICE).await.unwrap()[ORG_WS].origin
+        );
+    }
+
+    /// Calls the plugin without the host's own check before a hook, as a call that was already running would go on.
+    async fn running_call(f: &Fixture, function: &'static str, input: String) -> String {
+        let plugin = f.addons.loaded().remove(0).plugin.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = plugin.lock().unwrap().call::<&str, String>(function, &input);
+            result.unwrap_or_else(|e| format!("{e:?}"))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_running_call_reaches_no_secret_or_token_after_the_account_changed() {
+        let Some(f) = load(HOST_TEST, &[Permission::Network]).await else {
+            return;
+        };
+        let id = "dev.zeima.host-test";
+        sign_in(&f, Some(ALICE)).await;
+        f.secrets
+            .set("addon:dev.zeima.host-test:oauth:demo", "rt-1")
+            .unwrap();
+        assert!(f.core.claim_addon(id, Some(ALICE)).await.unwrap());
+        let request = serde_json::to_string(&sdk::TimelineRequest {
+            range: sdk::Range {
+                from: T0,
+                to: T0 + 24 * HOUR,
+            },
+            timezone: "UTC".into(),
+        })
+        .unwrap();
+        assert!(running_call(&f, "timeline_events", request.clone())
+            .await
+            .contains("token=at-1"));
+        sign_in(&f, Some(BOB)).await;
+        let out = running_call(&f, "timeline_events", request.clone()).await;
+        assert!(
+            out.contains("addon_other_account") && !out.contains("at-1"),
+            "{out}"
+        );
+        let tick = serde_json::to_string(&sdk::Tick {
+            events_lost: false,
+            now: T0,
+            timezone: "UTC".into(),
+            local_date: "2026-10-05".into(),
+            local_time: "08:00".into(),
+        })
+        .unwrap();
+        let out = running_call(&f, "on_schedule_tick", tick).await;
+        assert!(out.contains("addon_other_account"), "{out}");
+        assert!(f.core.addon_secret_names(id).await.unwrap().is_empty());
+        // Nor through the app.
+        assert!(f
+            .addons
+            .timeline(&serde_json::from_str(&request).unwrap())
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_running_call_sends_nothing_after_the_account_changed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cal.ics", listener.local_addr().unwrap());
+        let Some(f) = load_with(
+            "dev.zeima.ics-calendar-1.0.0.zip",
+            &[Permission::Network],
+            &[("url", url.as_str())],
+        )
+        .await
+        else {
+            return;
+        };
+        sign_in(&f, Some(ALICE)).await;
+        assert!(f
+            .core
+            .claim_addon("dev.zeima.ics-calendar", Some(ALICE))
+            .await
+            .unwrap());
+        sign_in(&f, Some(BOB)).await;
+        let tick = serde_json::to_string(&sdk::Tick {
+            events_lost: false,
+            now: T0,
+            timezone: "UTC".into(),
+            local_date: "2026-10-05".into(),
+            local_time: "08:00".into(),
+        })
+        .unwrap();
+        // The tick's first act is the download: Extism's own host function refuses it.
+        let out = running_call(&f, "on_schedule_tick", tick).await;
+        assert!(out.contains("is not allowed now"), "{out}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_local_add_on_set_up_signed_out_keeps_working_and_a_consent_claims_it() {
+        let (address, requests) = fake_jira();
+        let settings = [
+            ("base_url", address.as_str()),
+            ("worklogs", "true"),
+            ("worklog_scope", "all"),
+        ];
+        let grants = [
+            Permission::Network,
+            Permission::EntriesRead,
+            Permission::EntryFieldsWrite,
+        ];
+        let Some(f) = load_with("dev.zeima.jira-1.0.0.zip", &grants, &settings).await else {
+            return;
+        };
+        assert!(f.core.claim_addon(JIRA, None).await.unwrap());
+        let origin = save_secret(&f, JIRA, "pat").await;
+        let project = project(&f.core).await;
+        let mut input = entry_input(&f.core, &project, "mine").await;
+        let value = entry_fields::EntryFieldValue {
+            value: "ABC-2".into(),
+            label: "Summary".into(),
+            reference: None,
+        };
+        input.addon_fields = Some([(format!("{JIRA}/issue"), value)].into());
+
+        // First sign-in: the connection stays the device's, personal entries still go.
+        sign_in(&f, Some(ALICE)).await;
+        assert!(f.core.get_addon(JIRA).await.unwrap().owner.is_none());
+        let personal = f.core.create_entry(input).await.unwrap();
+        f.addons
+            .dispatch(
+                &f.core,
+                &DomainEvent::EntryCreated {
+                    entry: personal.clone(),
+                },
+            )
+            .await;
+        sync(&f, JIRA).await;
+        assert!(requests.try_iter().any(|r| r.starts_with("POST")));
+
+        // The organization only after the consent, which makes the add-on alice's.
+        adopt(&f, ALICE).await;
+        let org = linked_entry(&f, "alice", T0 + 3 * HOUR).await;
+        assert!(!given(&f, &org).await);
+        allow(&f, JIRA, Some(&consent(&origin, false))).await;
+        assert_eq!(
+            f.core.get_addon(JIRA).await.unwrap().owner.as_deref(),
+            Some(ALICE)
+        );
+        assert!(given(&f, &org).await);
+        sign_in(&f, None).await;
+        assert!(!f.core.addon_active(JIRA).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_same_user_id_at_another_sign_in_service_is_someone_else() {
+        let Some((f, _requests, origin)) = jira_of_alice().await else {
+            return;
+        };
+        adopt(&f, ALICE).await;
+        let entry = linked_entry(&f, "alice", T0).await;
+        assert!(given(&f, &entry).await);
+        sign_in(&f, Some(ALICE_ELSEWHERE)).await;
+        assert!(!f.core.addon_active(JIRA).await.unwrap());
+        assert!(!given(&f, &entry).await);
+        assert!(!f.core.claim_addon(JIRA, Some(ALICE_ELSEWHERE)).await.unwrap());
+        assert!(crate::workspaces::identity_cores(&f.core, ALICE_ELSEWHERE)
+            .await
+            .is_empty());
+        // And a consent under her own account does not reach a workspace listed by the other service.
+        sign_in(&f, Some(ALICE)).await;
+        f.core
+            .set_org_identity(ORG_WS, Some(ALICE_ELSEWHERE))
+            .await
+            .unwrap();
+        f.core
+            .set_addon_org_consent(JIRA, ALICE, ORG_WS, Some(&consent(&origin, false)))
+            .await
+            .unwrap();
+        assert!(!given(&f, &entry).await);
+    }
+
+    #[tokio::test]
+    async fn organization_meetings_and_absences_are_only_for_the_account_that_listed_them() {
+        let Some(f) = load(HOST_TEST, &MEETING_PERMISSIONS).await else {
+            return;
+        };
+        let id = "dev.zeima.host-test";
+        // Two of them: the fixture's own and the one with the meeting.
+        organization(&f).await;
+        let org = |granted: &'static [Permission]| {
+            let core = f.core.clone();
+            async move { org_data_cores(&core, id, granted).await.len() }
+        };
+        // Nobody's and without the network: nothing can leave, so the person's meetings are read.
+        assert_eq!(org(&[]).await, 2);
+        let planning =
+            |seen: Vec<(String, sdk::Suggestion)>| seen.iter().any(|(_, s)| s.label.starts_with("Planning "));
+        assert!(planning(f.addons.suggest("meetings").await));
+        // Nobody's but able to send: not before it is an account's.
+        assert_eq!(org(&[Permission::Network]).await, 0);
+        assert!(f.core.claim_addon(id, Some(ALICE)).await.unwrap());
+        assert_eq!(org(&[Permission::Network]).await, 2);
+        sign_in(&f, None).await;
+        assert_eq!(org(&[]).await, 0);
+        // The app itself still sees the workspace.
+        assert_eq!(crate::workspaces::cores_of(&f.core).await.len(), 3);
+        f.core.delete_addon(id).await.unwrap();
+        f.core
+            .save_addon(id, "1.0.0", &MEETING_PERMISSIONS)
+            .await
+            .unwrap();
+        // Another account, before its first sync: alice's workspace is not its.
+        sign_in(&f, Some(BOB)).await;
+        assert_eq!(org(&[]).await, 0);
+        assert!(!planning(f.addons.suggest("meetings").await));
+    }
+
+    #[tokio::test]
+    async fn an_event_that_waited_through_an_account_change_is_not_delivered() {
+        let Some(f) = load("dev.zeima.recent-notes-1.0.0.zip", &[Permission::Notify]).await else {
+            return;
+        };
+        let id = "dev.zeima.recent-notes";
+        let project = project(&f.core).await;
+        let input = entry_input(&f.core, &project, "waited").await;
+        let entry = f.core.create_entry(input).await.unwrap();
+        sign_in(&f, Some(ALICE)).await;
+        let queued = Queued::now(&f.core, DomainEvent::EntryStopped { entry }).await;
+        sign_in(&f, Some(BOB)).await;
+        f.addons.deliver(&f.core, id, &queued).await;
+        assert!(f.core.addon_kv_keys(id, "").await.unwrap().is_empty());
+        sign_in(&f, Some(ALICE)).await;
+        f.addons.deliver(&f.core, id, &queued).await;
+        assert!(!f.core.addon_kv_keys(id, "").await.unwrap().is_empty());
     }
 }

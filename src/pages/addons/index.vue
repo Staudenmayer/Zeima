@@ -15,7 +15,7 @@ import AddonSettingsDialog from '@/components/time/AddonSettingsDialog.vue'
 import ConfirmDialog from '@/components/time/ConfirmDialog.vue'
 import EmptyState from '@/components/time/EmptyState.vue'
 import PageHeader from '@/components/time/PageHeader.vue'
-import { PERMISSION_KEYS } from '@/lib/addons'
+import { addonControls, PERMISSION_KEYS } from '@/lib/addons'
 import { AppError, call, errorMessage } from '@/lib/ipc'
 
 definePage({ meta: { titleKey: 'nav.addons' } })
@@ -125,7 +125,7 @@ function replace(next: AddonInfo) {
 // The app registration of each account, by addon id.
 const setups = ref<Record<string, AddonOAuthSetup[]>>({})
 async function loadSetups(addon: AddonInfo) {
-  if (!addon.manifest?.oauth?.length) return
+  if (!addonControls(addon).accounts) return
   try {
     setups.value[addon.record.id] = await call(commands.addonOauthConfig(addon.record.id))
   } catch (err) {
@@ -241,7 +241,7 @@ async function remove() {
         </div>
         <div class="flex items-center gap-1">
           <Button
-            v-if="(addon.manifest?.settings ?? []).length"
+            v-if="addonControls(addon).settings"
             size="icon"
             variant="ghost"
             :title="$t('addons.settings')"
@@ -249,6 +249,7 @@ async function remove() {
           ><Settings2 /></Button>
           <Button size="icon" variant="ghost" :title="$t('addons.uninstall')" @click="askRemove(addon)"><Trash2 /></Button>
           <Switch
+            v-if="addonControls(addon).toggle"
             class="ml-2"
             :model-value="addon.record.enabled"
             :aria-label="$t('addons.enabled')"
@@ -265,7 +266,15 @@ async function remove() {
         </template>
       </div>
 
-      <section v-if="(addon.manifest?.oauth ?? []).length" class="grid gap-1.5" :aria-label="$t('addons.accounts')">
+      <div v-if="addon.paused" class="flex items-start gap-2 rounded-md bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-300">
+        <Lock class="mt-0.5 size-4 shrink-0" />
+        <div>
+          <p class="font-medium">{{ $t('addons.paused.title') }}</p>
+          <p>{{ $t('addons.paused.body') }}</p>
+        </div>
+      </div>
+
+      <section v-if="addonControls(addon).accounts" class="grid gap-1.5" :aria-label="$t('addons.accounts')">
         <div
           v-for="provider in addon.manifest?.oauth ?? []"
           :key="provider.id"

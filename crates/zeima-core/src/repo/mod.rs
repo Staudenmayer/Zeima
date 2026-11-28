@@ -24,6 +24,7 @@ mod tags;
 mod team;
 mod work;
 
+pub(crate) use addons::org_identity_key;
 pub use addons::{AddonOrgConsent, AddonRecord};
 pub use budget::BudgetStatus;
 pub use entries::DeletedEntry;

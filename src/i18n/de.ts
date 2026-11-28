@@ -1181,6 +1181,10 @@ const de: typeof en = {
     hostFromSettings: 'Nur der Server, dessen Adresse du in den Einstellungen einträgst',
     noPermissions: 'Nichts außer seinem eigenen Speicher und den Daten, die die App ihm übergibt.',
     hooksTitle: 'Es reagiert auf',
+    paused: {
+      title: 'Pausiert: von einem anderen Konto eingerichtet',
+      body: 'Melde dich mit dem Konto an, das es eingerichtet hat, um es zu nutzen. Bis dahin läuft es nicht und kann nur entfernt werden.',
+    },
     sandboxHint: 'Add-ons laufen in einer Sandbox: Sie können nur nutzen, was hier steht, und das Netzwerk nur für die genannten Hosts.',
     install: 'Installieren',
     update: 'Aktualisieren',

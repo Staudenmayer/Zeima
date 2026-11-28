@@ -360,8 +360,15 @@ impl Core {
             }
         }
         for (table, _) in &tables {
+            // Add-on consents belong to the account that gave them: another account's sync removing the workspace
+            // leaves them, only the signed-in account's own go.
+            let own = if matches!(table.as_str(), "addon_org_consent" | "addon_org_linked") {
+                " AND owner = (SELECT value FROM local_meta WHERE key = 'addon_identity')"
+            } else {
+                ""
+            };
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM \"{table}\" WHERE workspace_id = ?"
+                "DELETE FROM \"{table}\" WHERE workspace_id = ?{own}"
             )))
             .bind(workspace_id)
             .execute(&mut *tx)
@@ -379,10 +386,15 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         // The record of which server and account the workspace was synced with goes with it.
-        sqlx::query("DELETE FROM local_meta WHERE key = ?")
-            .bind(format!("org_owner:{workspace_id}"))
-            .execute(&mut *tx)
-            .await?;
+        for key in [
+            format!("org_owner:{workspace_id}"),
+            crate::repo::org_identity_key(workspace_id),
+        ] {
+            sqlx::query("DELETE FROM local_meta WHERE key = ?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(Some(unsent))
     }

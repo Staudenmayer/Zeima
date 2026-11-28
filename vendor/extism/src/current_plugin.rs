@@ -19,7 +19,12 @@ pub struct CurrentPlugin {
     pub(crate) memory_limiter: Option<MemoryLimiter>,
     pub(crate) id: uuid::Uuid,
     pub(crate) start_time: std::time::Instant,
+    /// Zeima patch: asked before every HTTP request; `false` refuses it.
+    pub(crate) zeima_http_gate: Option<ZeimaHttpGate>,
 }
+
+/// Zeima patch: see `Plugin::zeima_set_http_gate`.
+pub(crate) type ZeimaHttpGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 unsafe impl Send for CurrentPlugin {}
 
@@ -400,6 +405,7 @@ impl CurrentPlugin {
             memory_limiter,
             id,
             start_time: std::time::Instant::now(),
+            zeima_http_gate: None,
             http_headers: if allow_http_response_headers {
                 Some(BTreeMap::new())
             } else {

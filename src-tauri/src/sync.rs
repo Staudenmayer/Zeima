@@ -284,6 +284,8 @@ struct ServerFeed<'a> {
     app: &'a AppHandle,
     api: &'a str,
     token: &'a str,
+    /// The sign-in service the server's discovery named.
+    issuer: &'a str,
     personal: &'a str,
 }
 
@@ -304,7 +306,7 @@ impl Feed for ServerFeed<'_> {
     }
 
     async fn workspaces(&mut self) -> Result<FeedWorkspaces, SyncFailure> {
-        Ok(adopt_shared_workspaces(self.app, self.api, self.token, self.personal).await?)
+        Ok(adopt_shared_workspaces(self.app, self.api, self.token, self.issuer, self.personal).await?)
     }
 
     fn news(&mut self, workspace: &zeima_core::Core, rows: &[RemoteRow]) {
@@ -542,6 +544,7 @@ async fn adopt_shared_workspaces(
     app: &AppHandle,
     api: &str,
     token: &str,
+    issuer: &str,
     personal: &str,
 ) -> Result<FeedWorkspaces, String> {
     let mut found = FeedWorkspaces {
@@ -593,6 +596,9 @@ async fn adopt_shared_workspaces(
             .await
             .map_err(|e| e.to_string())?;
         core.set_meta(&org_owner_key(&w.id), &org_owner_value(api, &user.id))
+            .await
+            .map_err(|e| e.to_string())?;
+        core.set_org_identity(&w.id, account::identity_from_token(token, issuer).as_deref())
             .await
             .map_err(|e| e.to_string())?;
         found.shared.push((w.id.clone(), core.scoped(&w.id, &user.id)));
@@ -663,7 +669,7 @@ async fn sync_once(app: &AppHandle) -> Result<Option<usize>, String> {
     }
 
     // Organizations' shared workspaces: one handle on each, acting as the account.
-    let found = adopt_shared_workspaces(app, &api, &token, &workspace_id).await?;
+    let found = adopt_shared_workspaces(app, &api, &token, &discovery.issuer, &workspace_id).await?;
     let shared = &found.shared;
     // The usual week sets the coming days that have no location yet.
     for (_, scope) in shared {
@@ -683,6 +689,7 @@ async fn sync_once(app: &AppHandle) -> Result<Option<usize>, String> {
         app,
         api: &api,
         token: &token,
+        issuer: &discovery.issuer,
         personal: &workspace_id,
     };
     let pulled = core.sync_pull(&mut feed, found).await.map_err(|e| e.0)?;

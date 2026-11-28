@@ -440,6 +440,8 @@ export type AddonInfo = {
 	blocked: string | null,
 	/**  The `secret` settings; the values are never sent here. */
 	secrets: AddonSecretStatus[],
+	/**  It belongs to an account that is not signed in: it does not run and can only be removed. */
+	paused: boolean,
 };
 
 export type AddonManifest = {
