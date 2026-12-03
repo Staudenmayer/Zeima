@@ -164,7 +164,7 @@ impl Core {
         provider_id: &str,
         config: Option<&OAuthConfig>,
     ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let json: String = sqlx::query_scalar("SELECT oauth_config_json FROM addon WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -220,7 +220,7 @@ impl Core {
         if value.len() > KV_MAX_VALUE_BYTES {
             return Err(Error::validation("value", "at most 1 MB"));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM addon_kv WHERE addon_id = ? AND key != ?")
             .bind(addon_id)
             .bind(key)

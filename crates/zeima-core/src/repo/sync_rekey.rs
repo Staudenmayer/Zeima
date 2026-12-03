@@ -97,7 +97,7 @@ pub(crate) async fn rekey_org_rows(pool: &SqlitePool) -> Result<()> {
 }
 
 async fn rekey(conn: &mut SqliteConnection) -> Result<()> {
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with(crate::db::BEGIN_WRITE).await?;
     let pending: Option<String> = sqlx::query_scalar("SELECT value FROM local_meta WHERE key = ?")
         .bind(FLAG)
         .fetch_optional(&mut *tx)
