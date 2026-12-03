@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { PALETTE, nextColor } from '@/lib/colors'
 import { call, errorMessage } from '@/lib/ipc'
+import { applyInOrder } from '@/lib/setupOrder'
 import { toDateInput } from '@/lib/time'
 import { useActivitiesStore } from '@/stores/activities'
 import { useCostCentersStore, costCenterLabel } from '@/stores/costCenters'
@@ -227,8 +228,13 @@ const summary = computed(() => {
 
 const exists = (list: { name: string }[], name: string) => list.some((x) => x.name.toLowerCase() === name.toLowerCase())
 
-/** Applies everything. The country goes last. */
+/** Applies everything. The country is saved before the settings that reload the window. */
 async function apply() {
+  await applyInOrder({ data: applyData, markDone: applyJurisdiction, reloading: applyDisplaySettings })
+}
+
+/** Saving these can reload the window, so they run last (see applyInOrder). */
+async function applyDisplaySettings() {
   if (settings.settings) {
     await settings.save({
       ...settings.settings,
@@ -239,6 +245,9 @@ async function apply() {
       autostart: prefs.autostart,
     })
   }
+}
+
+async function applyData() {
   if (work.settings) {
     await call(
       commands.workSettingsSet({
@@ -309,6 +318,9 @@ async function apply() {
       }),
     )
   }
+}
+
+async function applyJurisdiction() {
   await call(commands.jurisdictionSet(profileId.value, region.value))
   await work.load()
 }
