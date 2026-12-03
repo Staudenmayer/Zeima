@@ -57,8 +57,22 @@ export default defineConfig(() => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 3. tell Vite to ignore watching `src-tauri`, plus the Rust build
+      //    output (the Cargo workspace puts `target/` at the repo root) and
+      //    other folders the frontend never imports. Watching `target/`
+      //    exhausts the inotify limit (ENOSPC) during `cargo build`.
+      //    `packages/` stays watched: the app uses @zeima/api-contract.
+      ignored: [
+        "**/src-tauri/**",
+        "**/target/**",
+        "**/crates/**",
+        "**/server/**",
+        "**/addons/**",
+        "**/website/**",
+        "**/deploy/**",
+        "**/vendor/**",
+        "**/dist/**",
+      ],
     },
   },
 }));

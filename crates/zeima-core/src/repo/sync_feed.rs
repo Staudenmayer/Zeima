@@ -205,7 +205,7 @@ impl Core {
 
     /// Forgets the position in the feed (another server or account).
     pub async fn sync_reset_feed(&self) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         reset_feed(&mut tx).await?;
         tx.commit().await?;
         Ok(())
@@ -230,7 +230,7 @@ impl Core {
             !p.is(&account) || place(p.api) != place(account.api)
         });
         let record = format!("{}|{}", account.api, account.user);
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let pending: Vec<Option<String>> = sqlx::query_scalar(
             "SELECT DISTINCT workspace_id FROM change_log WHERE pushed_at IS NULL AND held_for IS NULL",
         )
@@ -291,7 +291,7 @@ impl Core {
     /// Deletes unsent changes of this account that belong to a workspace that is neither on this device nor in
     /// `listed`: held ones released after the account lost that organization. Returns how many.
     pub async fn sync_discard_orphans(&self, listed: &[&str]) -> Result<usize> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let gone: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT workspace_id FROM change_log WHERE pushed_at IS NULL AND held_for IS NULL \
              AND workspace_id IS NOT NULL AND workspace_id NOT IN (SELECT id FROM workspace)",
@@ -437,7 +437,7 @@ impl Core {
     }
 
     async fn sync_begin_resync(&self, epoch: &str) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         begin_pass(&mut tx, epoch).await?;
         tx.commit().await?;
         Ok(())
@@ -447,7 +447,7 @@ impl Core {
     /// last page removes what did not come, if every answer had the pass's epoch; otherwise the next pass is set up.
     /// Returns how many rows were removed.
     async fn sync_commit_page(&self, page: &PullPage, shared: &[(String, Core)]) -> Result<usize> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let pass = meta(&mut tx, RESYNC_KEY).await?;
         let mut removed = 0;
         let mut cursor = Some(page.cursor);

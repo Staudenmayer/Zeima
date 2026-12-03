@@ -28,6 +28,8 @@ export default {
     members: 'Your role does not allow you to see the members of the organization. The coworkers page lists everyone.',
   },
   errors: {
+    unexpected: 'Something went wrong.',
+    startup: 'Could not connect to the app backend. Some data may be missing.',
     notAllowed: 'Your role does not allow this: {what}.',
     cannotGrant: 'A role cannot have permissions you do not have yourself.',
     cannotGiveRole: 'This role has permissions you do not have yourself, so you cannot give it.',
