@@ -30,6 +30,8 @@ const de: typeof en = {
     members: 'Deine Rolle erlaubt dir nicht, die Mitglieder der Organisation zu sehen. Die Seite Kollegen zeigt alle.',
   },
   errors: {
+    unexpected: 'Etwas ist schiefgelaufen.',
+    startup: 'Verbindung zum Backend fehlgeschlagen. Möglicherweise fehlen Daten.',
     notAllowed: 'Deine Rolle erlaubt das nicht: {what}.',
     cannotGrant: 'Eine Rolle kann keine Rechte haben, die du selbst nicht hast.',
     cannotGiveRole: 'Diese Rolle hat Rechte, die du selbst nicht hast; du kannst sie nicht vergeben.',

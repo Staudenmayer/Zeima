@@ -22,6 +22,12 @@ use crate::Result;
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
+/// How every transaction that writes begins. A deferred transaction (plain `BEGIN`) takes the write lock only at
+/// its first write; if another connection of the pool committed after this one's first read, SQLite cannot upgrade
+/// its snapshot and fails at once with "database is locked" (SQLITE_BUSY_SNAPSHOT), without waiting for the busy
+/// timeout. Taking the write lock up front makes concurrent writers wait their turn (up to the busy timeout).
+pub(crate) const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
+
 /// Who and where this install is. Created once on first start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
@@ -256,7 +262,7 @@ impl Core {
     ) -> Result<()> {
         let now = self.clock.now_ms();
         let hlc = format!("{now:015}-000000-server");
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let known: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM workspace WHERE id = ? AND deleted_at IS NULL")
                 .bind(workspace_id)
@@ -306,7 +312,7 @@ impl Core {
     /// Like [`Core::remove_org_workspace`], and says how many changes that had not been sent went with it (`None`:
     /// there was no such workspace to remove). Counted in the same transaction that deletes them.
     pub async fn drop_org_workspace(&self, workspace_id: &str) -> Result<Option<i64>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM workspace WHERE id = ?")
             .bind(workspace_id)
             .fetch_optional(&mut *tx)
@@ -465,11 +471,16 @@ impl Core {
 
     pub async fn begin(&self) -> Result<WriteTx<'_>> {
         Ok(WriteTx {
-            tx: self.pool.begin().await?,
+            tx: self.write_tx().await?,
             core: self,
             now: self.clock.now_ms(),
             events: Vec::new(),
         })
+    }
+
+    /// A plain write transaction (no change log), begun with [`BEGIN_WRITE`].
+    pub(crate) async fn write_tx(&self) -> Result<Transaction<'static, Sqlite>> {
+        Ok(self.pool.begin_with(BEGIN_WRITE).await?)
     }
 
     /// Domain events of committed writes. A slow listener that falls more
@@ -674,6 +685,39 @@ mod tests {
         let first = Core::open(&path, clock.clone()).await.unwrap().ctx().clone();
         let second = Core::open(&path, clock).await.unwrap().ctx().clone();
         assert_eq!(first, second);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Write transactions read before they write (e.g. look up the existing row, then upsert it). Begun
+    /// deferred on a WAL pool, such a transaction fails at once with "database is locked" (SQLITE_BUSY_SNAPSHOT)
+    /// when another connection commits between its read and its write; the busy timeout does not apply. The setup
+    /// wizard hit this: each save makes the window reload data, and those reads write the day cache meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_read_then_write_transactions_do_not_fail_with_locked() {
+        let dir = std::env::temp_dir().join(format!("zeima-core-busy-{}", new_id()));
+        let path = dir.join("zeima.db");
+        let core = Arc::new(
+            Core::open(&path, Arc::new(ManualClock::new(1_000)))
+                .await
+                .unwrap(),
+        );
+        let settings = core.work_settings().await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let core = core.clone();
+            let settings = settings.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..25 {
+                    core.set_work_settings(settings.clone()).await?;
+                    core.set_meta("probe", &new_id()).await?;
+                }
+                Ok::<_, crate::Error>(())
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        drop(core);
         std::fs::remove_dir_all(dir).ok();
     }
 
