@@ -3,6 +3,7 @@
 
 mod activities;
 mod addons;
+mod ai;
 mod budget;
 mod cost_centers;
 mod data;
@@ -26,6 +27,7 @@ mod work;
 
 pub(crate) use addons::org_identity_key;
 pub use addons::{AddonOrgConsent, AddonRecord};
+pub use ai::{AiAuditInput, AiAuditRow, AiIntegration};
 pub use budget::BudgetStatus;
 pub use entries::DeletedEntry;
 pub use import::{ImportPreview, ImportReport};

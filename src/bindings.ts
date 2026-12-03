@@ -306,11 +306,30 @@ export const commands = {
 	syncRetryConflict: (table: string, rowId: string) => typedError<boolean, CmdError>(__TAURI_INVOKE("sync_retry_conflict", { table, rowId })),
 	/**  Gives up on a conflict; the local row stays as it is. */
 	syncDismissConflict: (table: string, rowId: string) => typedError<null, CmdError>(__TAURI_INVOKE("sync_dismiss_conflict", { table, rowId })),
+	mcpStatus: () => typedError<McpStatus, CmdError>(__TAURI_INVOKE("mcp_status")),
+	mcpIntegrationList: () => typedError<AiIntegrationView[], CmdError>(__TAURI_INVOKE("mcp_integration_list")),
+	/**  Creates an integration with the default policy (read allow, write ask, delete ask) and a new token. */
+	mcpIntegrationCreate: (client: string, name: string | null) => typedError<CreatedIntegration, CmdError>(__TAURI_INVOKE("mcp_integration_create", { client, name })),
+	mcpIntegrationRename: (id: string, name: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_rename", { id, name })),
+	mcpIntegrationSetPolicy: (id: string, policy: Policy) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_set_policy", { id, policy })),
+	/**  Replaces the token (the old one stops working, open connections close) and returns the new one, once. */
+	mcpIntegrationRotateToken: (id: string) => typedError<string, CmdError>(__TAURI_INVOKE("mcp_integration_rotate_token", { id })),
+	/**  The integration's token stops working at once; open connections close and pending prompts are dropped. */
+	mcpIntegrationRevoke: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_revoke", { id })),
+	mcpAuditList: (integrationId: string | null, before: number | null, limit: number) => typedError<AiAuditRow[], CmdError>(__TAURI_INVOKE("mcp_audit_list", { integrationId, before, limit })),
+	/**  The requests waiting for an answer, oldest first (the one on screen is the first). */
+	mcpApprovalPending: () => typedError<ApprovalRequest[], CmdError>(__TAURI_INVOKE("mcp_approval_pending")),
+	mcpApprovalAnswer: (id: string, answer: ApprovalAnswer) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_approval_answer", { id, answer })),
+	mcpClientConfigPreview: (client: string, integrationId: string, token: string) => typedError<ClientConfigPreview, CmdError>(__TAURI_INVOKE("mcp_client_config_preview", { client, integrationId, token })),
+	mcpClientConfigWrite: (client: string, integrationId: string, token: string, beforeHash: string) => typedError<ClientConfigWritten, CmdError>(__TAURI_INVOKE("mcp_client_config_write", { client, integrationId, token, beforeHash })),
 };
 
 /** Events */
 export const events = {
 	dataChanged: makeEvent<DataChanged>("data-changed"),
+	mcpActivity: makeEvent<McpActivity>("mcp-activity"),
+	mcpApprovalRequested: makeEvent<McpApprovalRequested>("mcp-approval-requested"),
+	mcpApprovalResolved: makeEvent<McpApprovalResolved>("mcp-approval-resolved"),
 	navigate: makeEvent<Navigate>("navigate"),
 	presenceChanged: makeEvent<PresenceChanged>("presence-changed"),
 	promptsChanged: makeEvent<PromptsChanged>("prompts-changed"),
@@ -594,6 +613,34 @@ export type AddonTimelineItem = {
 	note: string,
 };
 
+export type AiAuditRow = {
+	id: string,
+	ts: number,
+	integrationId: string,
+	tool: string,
+	category: string,
+	outcome: string,
+	summary: string,
+	wsId: string | null,
+	wsName: string | null,
+	affectedIds: string[],
+	count: number,
+};
+
+export type AiIntegrationView = {
+	id: string,
+	name: string,
+	/**  `claude_desktop`, `claude_code`, `codex`, `gemini_cli`, `vscode`, `cursor` or `custom`. */
+	client: string,
+	policy: Policy,
+	alwaysAllowWrite: boolean,
+	createdAt: number,
+	lastUsedAt: number | null,
+	revokedAt: number | null,
+	/**  An AI client is connected right now. */
+	connected: boolean,
+};
+
 export type AppInfo = {
 	version: string,
 	deviceId: string,
@@ -639,6 +686,34 @@ export type AppSettings = {
 	 *  meeting's activity, project and tags, and go back when it is over.
 	 */
 	followMeetings?: boolean,
+};
+
+export type ApprovalAnswer = "allow" | "deny" | 
+/**  Allow, and stop asking for writes from this integration. Offered for writes only. */
+"alwaysAllow";
+
+export type ApprovalDetail = {
+	label: string,
+	value: string,
+};
+
+/**
+ *  What the approval window shows. All text is plain, control and bidi
+ *  characters stripped, and the integration name is ours (not the client's).
+ */
+export type ApprovalRequest = {
+	id: string,
+	integrationId: string,
+	integrationName: string,
+	client: string,
+	tool: string,
+	category: Category,
+	workspaceName: string,
+	summary: string,
+	details: ApprovalDetail[],
+	alwaysAllowOffered: boolean,
+	/**  Epoch ms when the request times out. */
+	expiresAt: number,
 };
 
 export type AutoPauseConfig = {
@@ -740,6 +815,31 @@ export type BulkResult = {
 	skippedLocked: number,
 };
 
+/**  What kind of effect a tool has. The gate decides per category. */
+export type Category = "read" | "write" | "delete";
+
+/**  What writing Zeima's entry into a client's configuration file would do (`mcp/clientconfig.rs`). */
+export type ClientConfigPreview = {
+	/**  The file, symlinks resolved. Empty if the client has no file we write. */
+	path: string,
+	/**  Zeima's entry as it is now (empty if there is none; a stored token hidden). The rest of the file stays here. */
+	before: string,
+	/**  Zeima's entry as it would be, with the token in it. */
+	after: string,
+	/**  What the write must be given back: the file is written only if it still has this hash. */
+	beforeHash: string,
+	canWrite: boolean,
+	/**  Why it cannot be written: `unsupported_client`, `unreadable`, `unparseable`, `unexpected_shape`, `outside_home`; on a write also `changed`. */
+	reason: string | null,
+	/**  The name of the entry (`zeima`, or `zeima-<id>` if another integration owns `zeima`). */
+	entryName: string,
+};
+
+export type ClientConfigWritten = {
+	path: string,
+	backup: string | null,
+};
+
 export type ClientIdFormat = 
 /**  A GUID, as Microsoft uses. */
 "uuid" | 
@@ -815,6 +915,12 @@ export type CostCenterInput = {
 	validTo: string | null,
 };
 
+export type CreatedIntegration = {
+	integration: AiIntegrationView,
+	/**  The token in plain text. Shown once; Zeima keeps only its hash. */
+	token: string,
+};
+
 export type CustomHoliday = {
 	id: string,
 	date: string,
@@ -866,6 +972,12 @@ export type DayWarning =
 { kind: "restTooShort"; restMinutes: number; minMinutes: number } | 
 /**  Required break not taken (only when breaks are not deducted). */
 { kind: "breakTooShort"; requiredMinutes: number; takenMinutes: number };
+
+/**
+ *  What to do with a call of some category. Ordered by strictness:
+ *  `Allow < Ask < Deny`.
+ */
+export type Decision = "allow" | "ask" | "deny";
 
 export type DurationFormat = 
 /**  `7:42 h` */
@@ -1025,6 +1137,32 @@ export type LocationPattern = {
 
 /**  What managers see of the entries of the people they manage. */
 export type ManagerVisibility = "full" | "hide_notes" | "totals_only";
+
+/**  An AI integration connected, disconnected or did something; the activity list and "connected" state refresh. */
+export type McpActivity = {
+	integrationId: string,
+};
+
+/**  An AI app asks for approval of an action (see `mcp/approvals.rs`). */
+export type McpApprovalRequested = ApprovalRequest;
+
+/**  An approval request ended (answered, timed out, or its call went away). */
+export type McpApprovalResolved = {
+	id: string,
+	/**  Requests still waiting. */
+	waiting: number,
+};
+
+export type McpStatus = {
+	/**  The socket (or pipe) accepts connections: at least one integration exists. */
+	listening: boolean,
+	/**  What `--endpoint` gets in a client's configuration. */
+	endpoint: string,
+	/**  What a client starts: this app's executable (the AppImage itself on Linux). */
+	executable: string,
+	/**  Ids of the integrations with a client connected. */
+	connected: string[],
+};
 
 export type Meeting = {
 	id: string,
@@ -1286,6 +1424,13 @@ export type PlanStatus = "valid" | "grace" |
 
 /**  Whether colleagues can look up when they are busy (meetings, approved absences) while planning a meeting. */
 export type PlanningVisibility = "org" | "off";
+
+/**  Per-integration permissions. Default: read allow, write ask, delete ask. */
+export type Policy = {
+	read: Decision,
+	write: Decision,
+	delete: Decision,
+};
 
 export type PolicySettings = {
 	/**  Finished entries must name a project. */

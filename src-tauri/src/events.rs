@@ -56,3 +56,23 @@ pub struct PresenceChanged {
 /// A sync started or finished; the sync status in the UI refreshes.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 pub struct SyncChanged;
+
+/// An AI app asks for approval of an action (see `mcp/approvals.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+pub struct McpApprovalRequested(pub crate::mcp::approvals::ApprovalRequest);
+
+/// An approval request ended (answered, timed out, or its call went away).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct McpApprovalResolved {
+    pub id: String,
+    /// Requests still waiting.
+    pub waiting: u32,
+}
+
+/// An AI integration connected, disconnected or did something; the activity list and "connected" state refresh.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct McpActivity {
+    pub integration_id: String,
+}

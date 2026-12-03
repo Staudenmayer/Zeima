@@ -141,7 +141,15 @@ pub async fn all_cores(state: &AppState) -> Vec<Arc<Core>> {
 
 /// Stops the timer of every workspace but the active one: one timer at a time.
 pub async fn stop_other_timers(state: &AppState) -> zeima_core::Result<bool> {
-    let current = state.data().ctx().workspace_id.clone();
+    stop_timers_but(state, &state.data().ctx().workspace_id).await
+}
+
+/// Like [`stop_other_timers`] for a timer started in `keep`, which need not be the active workspace.
+pub async fn stop_other_timers_of(state: &AppState, keep: &Core) -> zeima_core::Result<bool> {
+    stop_timers_but(state, &keep.ctx().workspace_id).await
+}
+
+async fn stop_timers_but(state: &AppState, current: &str) -> zeima_core::Result<bool> {
     let mut stopped = false;
     for core in all(state).await {
         if core.ctx().workspace_id == current {

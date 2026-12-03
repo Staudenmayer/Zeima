@@ -1,0 +1,30 @@
+[package]
+name = "zeima-mcp"
+description = "Zeima MCP tool surface, permission engine and rmcp server handler (no Tauri, no SQL)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Derive specta::Type for the policy types so the app can export bindings.
+specta = ["dep:specta"]
+
+[dependencies]
+# Pinned exactly: rmcp 3.x is young and its model types are #[non_exhaustive].
+rmcp = { version = "=3.12.1", default-features = false, features = ["server"] }
+async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+thiserror.workspace = true
+base64 = "0.23"
+sha2 = "0.11"
+unicode-general-category = "1"
+specta = { workspace = true, optional = true }
+
+[dev-dependencies]
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "client"] }
+tokio = { workspace = true, features = ["io-util"] }

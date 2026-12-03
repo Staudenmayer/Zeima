@@ -59,6 +59,13 @@ declare module 'vue-router/auto-routes' {
       Record<never, never>,
       | never
     >,
+    '/ai-approval': RouteRecordInfo<
+      '/ai-approval',
+      '/ai-approval',
+      Record<never, never>,
+      Record<never, never>,
+      | never
+    >,
     '/cost-centers/': RouteRecordInfo<
       '/cost-centers/',
       '/cost-centers',
@@ -118,6 +125,13 @@ declare module 'vue-router/auto-routes' {
     '/settings/': RouteRecordInfo<
       '/settings/',
       '/settings',
+      Record<never, never>,
+      Record<never, never>,
+      | never
+    >,
+    '/settings/ai': RouteRecordInfo<
+      '/settings/ai',
+      '/settings/ai',
       Record<never, never>,
       Record<never, never>,
       | never
@@ -202,6 +216,14 @@ declare module 'vue-router/auto-routes' {
       pathParamNames:
         | never
     }
+    'src/pages/ai-approval.vue': {
+      routes:
+        | '/ai-approval'
+      views:
+        | never
+      pathParamNames:
+        | never
+    }
     'src/pages/cost-centers/index.vue': {
       routes:
         | '/cost-centers/'
@@ -269,6 +291,14 @@ declare module 'vue-router/auto-routes' {
     'src/pages/settings/index.vue': {
       routes:
         | '/settings/'
+      views:
+        | never
+      pathParamNames:
+        | never
+    }
+    'src/pages/settings/ai.vue': {
+      routes:
+        | '/settings/ai'
       views:
         | never
       pathParamNames:

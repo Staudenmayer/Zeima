@@ -203,6 +203,66 @@ impl Core {
         Ok(entry)
     }
 
+    /// [`Core::update_entry`] for a caller that showed the entry to somebody first: fails with a conflict if
+    /// the entry's `updated_at` is not `expect_updated_at` and with a validation error (field `locked`) if
+    /// it is locked. Both checks run in the transaction of the write.
+    pub async fn update_entry_checked(
+        &self,
+        id: &str,
+        input: EntryInput,
+        expect_updated_at: i64,
+    ) -> Result<TimeEntry> {
+        let input = input.normalized()?;
+        if input.end_at.is_some() {
+            self.check_entry_policy(input.project_id.as_deref(), input.tag_ids.len())
+                .await?;
+        }
+        let mut tx = self.begin().await?;
+        let user = tx.ctx().user_id.clone();
+        let ws = tx.ctx().workspace_id.clone();
+        let existing = fetch_entry(tx.conn(), &ws, &user, id).await?;
+        if existing.locked {
+            return Err(Error::validation("locked", "This entry is locked."));
+        }
+        if existing.updated_at != expect_updated_at {
+            return Err(Error::Conflict("The entry changed in the meantime.".into()));
+        }
+        let entry = update_in(&mut tx, existing, input, true).await?;
+        tx.commit().await?;
+        Ok(entry)
+    }
+
+    /// Deletes entries the caller showed somebody first, all or nothing: each `(id, updated_at)` must still be
+    /// there with that `updated_at`, else a conflict and nothing is deleted. Locked entries are never deleted;
+    /// they are counted in `skipped_locked`.
+    pub async fn delete_entries_checked(&self, entries: &[(String, i64)]) -> Result<BulkResult> {
+        let mut tx = self.begin().await?;
+        let user = tx.ctx().user_id.clone();
+        let ws = tx.ctx().workspace_id.clone();
+        let mut result = BulkResult::default();
+        for (id, expect) in entries {
+            let e = match fetch_entry(tx.conn(), &ws, &user, id).await {
+                Ok(e) => e,
+                Err(Error::NotFound { .. }) => {
+                    return Err(Error::Conflict("An entry changed in the meantime.".into()));
+                }
+                Err(err) => return Err(err),
+            };
+            if e.locked {
+                result.skipped_locked += 1;
+                continue;
+            }
+            if e.updated_at != *expect {
+                return Err(Error::Conflict("An entry changed in the meantime.".into()));
+            }
+            soft_delete(&mut tx, "time_entry", id).await?;
+            invalidate_entry_days(&mut tx, e.start_at, e.end_at).await?;
+            result.changed += 1;
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
     /// Of `ids`, the person's entries of this workspace that were deleted: those with a tombstone. An id that is
     /// merely not here (another workspace, not synced, removed with its workspace, or only marked deleted because
     /// the account could no longer see it: `sync_pruned`) is never listed.

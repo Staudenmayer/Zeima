@@ -51,6 +51,8 @@ pub use repo::{
 #[cfg(feature = "db")]
 pub use repo::{AddonOrgConsent, DeletedEntry};
 #[cfg(feature = "db")]
+pub use repo::{AiAuditInput, AiAuditRow, AiIntegration};
+#[cfg(feature = "db")]
 pub use repo::{ApplyReport, FieldView, Outbox, RemoteRow, SyncConflict, SYNCED_TABLES, SYNC_BATCH};
 #[cfg(feature = "db")]
 pub use repo::{Feed, FeedWorkspaces, PullPage, SyncAccount, SYNC_WORKSPACE_KEY};

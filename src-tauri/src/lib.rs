@@ -10,12 +10,14 @@ mod budget;
 mod commands;
 mod commands_addons;
 mod commands_import;
+mod commands_mcp;
 mod commands_report;
 mod commands_work;
 mod events;
 mod extras;
 mod instance;
 mod license;
+mod mcp;
 mod meeting_follow;
 mod meeting_prompt;
 mod oauth;
@@ -44,8 +46,28 @@ use zeima_core::Core;
 
 use crate::state::AppState;
 
+pub use mcp::bridge::mcp_bridge_main;
+
 /// Passed by autostart so the app starts in the tray without a window.
 const MINIMIZED_ARG: &str = "--minimized";
+
+/// The arguments of a second start (first is the executable) ask for no window.
+fn second_start_is_minimized(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == MINIMIZED_ARG)
+}
+
+#[cfg(test)]
+mod second_start_tests {
+    use super::second_start_is_minimized;
+
+    #[test]
+    fn a_minimized_second_start_does_not_raise_the_window() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(second_start_is_minimized(&args(&["zeima", "--minimized"])));
+        assert!(!second_start_is_minimized(&args(&["zeima"])));
+        assert!(!second_start_is_minimized(&args(&["zeima", "--mcp-stdio"])));
+    }
+}
 
 fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
     tauri_specta::Builder::<tauri::Wry>::new()
@@ -218,6 +240,18 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             sync::sync_conflict_details,
             sync::sync_retry_conflict,
             sync::sync_dismiss_conflict,
+            commands_mcp::mcp_status,
+            commands_mcp::mcp_integration_list,
+            commands_mcp::mcp_integration_create,
+            commands_mcp::mcp_integration_rename,
+            commands_mcp::mcp_integration_set_policy,
+            commands_mcp::mcp_integration_rotate_token,
+            commands_mcp::mcp_integration_revoke,
+            commands_mcp::mcp_audit_list,
+            commands_mcp::mcp_approval_pending,
+            commands_mcp::mcp_approval_answer,
+            commands_mcp::mcp_client_config_preview,
+            commands_mcp::mcp_client_config_write,
         ])
         .events(tauri_specta::collect_events![
             events::TimerChanged,
@@ -227,6 +261,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             events::PromptsChanged,
             events::SyncChanged,
             events::PresenceChanged,
+            events::McpApprovalRequested,
+            events::McpApprovalResolved,
+            events::McpActivity,
         ])
 }
 
@@ -250,9 +287,13 @@ pub fn run() {
     let mut app_builder = tauri::Builder::default();
     // A test instance (ZEIMA_DATA_DIR) neither stops others nor is stopped.
     if !instance::is_secondary() {
-        app_builder = app_builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move { windows::show_main(&app, None).await });
+        app_builder = app_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A second copy started with `--minimized` (autostart, or the MCP bridge starting the app) is not the
+            // person asking for the window.
+            if !second_start_is_minimized(&args) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { windows::show_main(&app, None).await });
+            }
         }));
     }
     app_builder
@@ -265,7 +306,7 @@ pub fn run() {
                 // Visibility is decided at startup (autostart starts hidden).
                 .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
                 .with_filename(instance::window_state_file())
-                .with_denylist(&[windows::QUICKSWITCH, windows::PROMPT])
+                .with_denylist(&[windows::QUICKSWITCH, windows::PROMPT, windows::AI_APPROVAL])
                 .build(),
         )
         .plugin(shortcuts::plugin())
@@ -299,6 +340,7 @@ pub fn run() {
             app.manage(activity::Activity::default());
             app.manage(addons::Addons::default());
             addons::start(app.handle());
+            mcp::start(app.handle())?;
             workspaces::restore(app.handle());
 
             tray::create(app.handle())?;

@@ -193,3 +193,52 @@ fn create_prompt(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     });
     Ok(window)
 }
+
+pub const AI_APPROVAL: &str = "ai-approval";
+
+/// Shows the approval window for AI actions (small, always on top, centered). It stays until the person answers
+/// or the request goes away; it does not hide when it loses focus.
+pub fn show_approval(app: &AppHandle) {
+    let window = match app.get_webview_window(AI_APPROVAL) {
+        Some(window) => window,
+        None => match create_approval(app) {
+            Ok(window) => window,
+            Err(err) => {
+                eprintln!("failed to create approval window: {err}");
+                return;
+            }
+        },
+    };
+    let _ = window.center();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+pub fn hide_approval(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(AI_APPROVAL) {
+        let _ = window.hide();
+    }
+}
+
+fn create_approval(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let window = WebviewWindowBuilder::new(app, AI_APPROVAL, WebviewUrl::App("/ai-approval".into()))
+        .title("Zeima")
+        .inner_size(460.0, 520.0)
+        .resizable(false)
+        .decorations(true)
+        .minimizable(false)
+        .always_on_top(true)
+        .skip_taskbar(false)
+        .visible(false)
+        .center()
+        .build()?;
+    let handle = window.clone();
+    // Closing the window is not an answer: the requests stay pending (and time out) until the person decides.
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = handle.hide();
+        }
+    });
+    Ok(window)
+}
