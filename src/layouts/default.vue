@@ -1,8 +1,8 @@
 <template>
-  <SidebarProvider>
+  <SidebarProvider class="h-svh overflow-hidden">
     <AppSidebar />
-    <SidebarInset :class="route.meta.fill ? 'h-svh' : ''">
-      <header class="flex h-14 shrink-0 items-center gap-1.5 border-b px-2 roomy:gap-2 roomy:px-4">
+    <SidebarInset class="min-h-0 min-w-0">
+      <header class="flex h-14 min-w-0 shrink-0 items-center gap-1.5 border-b px-2 roomy:gap-2 roomy:px-4">
         <SidebarTrigger class="-ml-1" />
         <Separator orientation="vertical" class="mr-2 data-[orientation=vertical]:h-4" />
         <span class="truncate text-xl font-medium roomy:text-base">{{ route.meta.titleKey ? $t(route.meta.titleKey) : '' }}</span>
@@ -10,7 +10,10 @@
           <TimerPill />
         </div>
       </header>
-      <main :class="route.meta.fill ? 'flex min-h-0 flex-1 flex-col overflow-y-auto p-3 roomy:p-4 min-[800px]:p-6' : 'p-3 roomy:p-4 min-[800px]:p-6'">
+      <main
+        ref="scroller"
+        :class="['min-h-0 min-w-0 flex-1 overflow-y-auto p-3 roomy:p-4 min-[800px]:p-6', route.meta.fill ? 'flex flex-col' : '']"
+      >
         <SectionTabs />
         <slot />
       </main>
@@ -21,7 +24,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
@@ -36,6 +39,9 @@ import { useUpdatesStore } from '@/stores/updates'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const route = useRoute()
+const scroller = ref<HTMLElement | null>(null)
+// The main pane scrolls (not the window); a new page starts at its top.
+watch(() => route.path, () => scroller.value?.scrollTo({ top: 0 }))
 const { t } = useI18n()
 const updates = useUpdatesStore()
 const workspaces = useWorkspaceStore()
