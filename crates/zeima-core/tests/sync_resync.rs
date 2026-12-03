@@ -270,6 +270,7 @@ async fn a_complete_resync_removes_only_what_is_no_longer_delivered() {
     .unwrap();
     let personal = core
         .create_entry(EntryInput {
+            task_id: None,
             project_id: None,
             activity_id: common::activity(),
             cost_center_id: None,
@@ -724,6 +725,7 @@ async fn unsent_personal_changes_wait_too_even_through_a_replacing_join() {
     core.sync_use_account(at(API, ADA), None).await.unwrap();
     let theirs = core
         .create_entry(EntryInput {
+            task_id: None,
             project_id: None,
             activity_id: common::activity(),
             cost_center_id: None,

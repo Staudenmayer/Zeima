@@ -16,6 +16,7 @@ import ActivitySelect from './ActivitySelect.vue'
 import EntryFields from './EntryFields.vue'
 import CostCenterSelect from './CostCenterSelect.vue'
 import ProjectSelect from './ProjectSelect.vue'
+import TaskSelect from '@/components/tasks/TaskSelect.vue'
 import NoteEditor from './NoteEditor.vue'
 import TagInput from './TagInput.vue'
 
@@ -37,7 +38,7 @@ const open = defineModel<boolean>('open', { required: true })
 const activities = useActivitiesStore()
 const costCenters = useCostCentersStore()
 
-const { activityId, activityMissing, projectId, tagIds, date, endDate, start, end, note, billable, costCenterId, saving, running, reset, setCostCenter, addonFields, setAddonFields, pickedField, save: saveForm } =
+const { activityId, activityMissing, projectId, taskId, setTask, tagIds, date, endDate, start, end, note, billable, costCenterId, saving, running, reset, setCostCenter, addonFields, setAddonFields, pickedField, save: saveForm } =
   useEntryForm(() => props.entry, () => props.day, () => props.draft ?? null, () => props.merge?.map((e) => e.id) ?? null, () => props.merge ?? null)
 
 /** Combine: which of the entries' notes go into the new one; the editor below is the preview and can be edited. */
@@ -126,6 +127,10 @@ async function save() {
             <Label>{{ $t('entry.project') }} <span class="font-normal text-muted-foreground">{{ $t('common.optional') }}</span></Label>
             <ProjectSelect v-model="projectId" :include-archived="entry !== null" />
           </div>
+        </div>
+        <div class="grid gap-2">
+          <Label>{{ $t('entry.task') }} <span class="font-normal text-muted-foreground">{{ $t('common.optional') }}</span></Label>
+          <TaskSelect :model-value="taskId" :project-id="projectId" @update:model-value="setTask" />
         </div>
         <div class="grid grid-cols-4 items-end gap-3 phone:grid-cols-2">
           <div class="col-span-2 grid gap-2">

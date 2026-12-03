@@ -218,6 +218,7 @@ async fn restart_after_night(
     }
     let started = core
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: entry.activity_id.clone(),
             project_id: entry.project_id.clone(),
             tag_ids: entry.tag_ids.clone(),

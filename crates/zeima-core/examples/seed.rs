@@ -223,6 +223,7 @@ async fn main() {
                 // Vary: every 4th day swap project; every 5th, a different tag.
                 let p = (p + (day.ordinal() as usize).is_multiple_of(4) as usize) % 3;
                 core.create_entry(EntryInput {
+                    task_id: None,
                     activity_id: act(a),
                     project_id: Some(pid[p].clone()),
                     start_at: at(tz, day, *sh, *sm),

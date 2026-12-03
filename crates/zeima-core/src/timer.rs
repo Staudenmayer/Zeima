@@ -9,7 +9,8 @@ use sqlx::{Row, Sqlite};
 use crate::db::{Core, WriteTx};
 use crate::model::{EntryInput, EntrySource, Pause, PauseKind, Project, StartTimer, TimerState};
 use crate::repo::{
-    check_entry_activity, fetch_entry, fetch_running, insert_entry, new_entry, update_entry_row,
+    check_entry_activity, fetch_entry, fetch_running, insert_entry, live_task_id, mark_started, new_entry,
+    pause_if_progress, update_entry_row,
 };
 use crate::{Error, Result};
 
@@ -276,6 +277,7 @@ impl Core {
                 tag_ids: e.tag_ids,
                 note: e.note,
                 billable: Some(e.billable),
+                task_id: live_task_id(&mut tx, e.task_id).await,
                 addon_fields: Some(e.addon_fields),
             },
             None => StartTimer {
@@ -284,6 +286,7 @@ impl Core {
                 tag_ids: vec![],
                 note: String::new(),
                 billable: None,
+                task_id: None,
                 addon_fields: None,
             },
         };
@@ -347,6 +350,9 @@ async fn stop_running(tx: &mut WriteTx<'_>) -> Result<Option<String>> {
         },
     )
     .await?;
+    if let Some(task_id) = &stopped.task_id {
+        pause_if_progress(tx, task_id).await?;
+    }
     tx.emit(crate::events::DomainEvent::EntryStopped { entry: stopped });
     Ok(Some(id))
 }
@@ -384,12 +390,14 @@ async fn start_entry(tx: &mut WriteTx<'_>, start: StartTimer) -> Result<()> {
         billable: start.billable,
         tag_ids: start.tag_ids,
         cost_center_id: None,
+        task_id: start.task_id,
         // A started entry is a new one: it takes no references along (see `entry_fields::copied`).
         addon_fields: start.addon_fields.map(|f| crate::entry_fields::copied(&f)),
     }
     .normalized()?;
     let entry = new_entry(tx, input, EntrySource::Timer).await?;
     insert_entry(tx, &entry).await?;
+    mark_started(tx, entry.task_id.as_deref()).await?;
     tx.emit(crate::events::DomainEvent::EntryStarted { entry });
     Ok(())
 }
@@ -447,6 +455,7 @@ mod tests {
 
     fn start(project_id: Option<&str>) -> StartTimer {
         StartTimer {
+            task_id: None,
             activity_id: ACTIVITY.with(|a| a.borrow().clone()),
             project_id: project_id.map(Into::into),
             tag_ids: vec![],

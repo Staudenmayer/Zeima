@@ -149,6 +149,7 @@ pub async fn check(app: &AppHandle) {
             };
             let hidden = o.meeting.project_id.is_some() && usable_project.is_none();
             let origin = StartTimer {
+                task_id: None,
                 activity_id: running_entry.activity_id.clone(),
                 project_id: running_entry.project_id.clone(),
                 tag_ids: running_entry.tag_ids.clone(),
@@ -157,6 +158,7 @@ pub async fn check(app: &AppHandle) {
                 addon_fields: Some(running_entry.addon_fields.clone()),
             };
             let start = StartTimer {
+                task_id: None,
                 activity_id: o
                     .meeting
                     .activity_id

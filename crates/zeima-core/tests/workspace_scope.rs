@@ -137,6 +137,7 @@ async fn a_running_entry_of_one_organization_is_out_of_reach_from_another() {
         .unwrap();
     let TimerState::Running { entry } = a
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: Some(activity.id.clone()),
             project_id: None,
             tag_ids: Vec::new(),
@@ -166,6 +167,7 @@ async fn a_running_entry_of_one_organization_is_out_of_reach_from_another() {
     assert!(matches!(b.stop_timer().await.unwrap(), TimerState::Idle));
     // Not updatable.
     let input = EntryInput {
+        task_id: None,
         activity_id: Some(activity.id.clone()),
         project_id: None,
         start_at: entry.start_at,
@@ -327,6 +329,7 @@ async fn computed_days_are_not_shared_between_organizations() {
     let day: chrono::NaiveDate = "2026-10-03".parse().unwrap();
     let start = T0 - 2 * 86_400_000 + 8 * 3_600_000;
     a.create_entry(EntryInput {
+        task_id: None,
         activity_id: Some(activity.id),
         project_id: None,
         start_at: start,
@@ -353,6 +356,7 @@ async fn a_timer_running_in_another_workspace_is_named_in_the_error() {
 
     let (_personal, a, b) = two_orgs().await;
     let start = |activity_id: String| StartTimer {
+        task_id: None,
         activity_id: Some(activity_id),
         project_id: None,
         tag_ids: Vec::new(),

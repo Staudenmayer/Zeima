@@ -6,6 +6,7 @@ import { combinedFields, noteAfterPick, sameFields, type EntryFields } from '@/l
 import { call, errorMessage } from '@/lib/ipc'
 import { HOUR, addDays, daysBetween, fromInputs, parseDate, rangeFromDates, toDateInput, toTimeInput } from '@/lib/time'
 import { useProjectsStore } from '@/stores/projects'
+import { useTasksStore } from '@/stores/tasks'
 import { useTagsStore } from '@/stores/tags'
 
 /** Prefilled values of a new entry. */
@@ -16,6 +17,7 @@ export interface EntryDraft {
   projectId: string | null
   tagIds: string[]
   note: string
+  taskId?: string | null
   /** Where the draft comes with its own (a meeting): otherwise the project's default and automatic. */
   billable?: boolean
   costCenterId?: string | null
@@ -41,11 +43,15 @@ export function useEntryForm(
   const { t } = useI18n()
   const projects = useProjectsStore()
   const tags = useTagsStore()
+  const tasks = useTasksStore()
 
   const activityId = ref<string | null>(null)
   /** Set after a save attempt without activity, to highlight the field. */
   const activityMissing = ref(false)
   const projectId = ref<string | null>(null)
+  /** A task that is gone (deleted, or not known here) counts as none. */
+  const knownTask = (id: string | null | undefined) => (id && tasks.byId.has(id) ? id : null)
+  const taskId = ref<string | null>(null)
   const tagIds = ref<string[]>([])
   /** Start date; `endDate` differs for entries spanning several days. */
   const date = ref('')
@@ -88,6 +94,7 @@ export function useEntryForm(
     if (e) {
       activityId.value = e.activityId
       projectId.value = e.projectId
+      taskId.value = knownTask(e.taskId)
       tagIds.value = [...e.tagIds]
       date.value = toDateInput(e.startAt)
       endDate.value = toDateInput(e.endAt ?? e.startAt)
@@ -105,6 +112,7 @@ export function useEntryForm(
       const startAt = isToday ? now - HOUR : fromInputs(toDateInput(d), '09:00')
       activityId.value = null
       projectId.value = null
+      taskId.value = null
       tagIds.value = []
       date.value = toDateInput(d)
       endDate.value = toDateInput(startAt + HOUR)
@@ -118,6 +126,7 @@ export function useEntryForm(
       if (preset) {
         activityId.value = preset.activityId
         projectId.value = preset.projectId
+        taskId.value = knownTask(preset.taskId)
         tagIds.value = [...preset.tagIds]
         date.value = toDateInput(preset.startAt)
         endDate.value = toDateInput(preset.endAt)
@@ -186,6 +195,15 @@ export function useEntryForm(
     if (id) activityMissing.value = false
   })
 
+  /** A task was picked: it fills in the project and the activity, where there are none yet. */
+  function setTask(id: string | null) {
+    taskId.value = id
+    const task = id ? tasks.byId.get(id) : undefined
+    if (!task) return
+    if (!projectId.value && task.projectId) projectId.value = task.projectId
+    if (!activityId.value && task.activityId) activityId.value = task.activityId
+  }
+
   function setCostCenter(id: string | null) {
     costCenterId.value = id
     costCenterTouched.value = true
@@ -222,6 +240,7 @@ export function useEntryForm(
       input: {
         activityId: activityId.value,
         projectId: projectId.value,
+        taskId: taskId.value,
         startAt,
         endAt,
         tz: null,
@@ -255,6 +274,7 @@ export function useEntryForm(
     return (
       i.activityId !== e.activityId ||
       i.projectId !== e.projectId ||
+      (i.taskId ?? null) !== knownTask(e.taskId) ||
       i.startAt !== e.startAt ||
       i.endAt !== e.endAt ||
       i.note.trim() !== e.note ||
@@ -297,6 +317,8 @@ export function useEntryForm(
     activityId,
     activityMissing,
     projectId,
+    taskId,
+    setTask,
     tagIds,
     date,
     endDate,

@@ -60,6 +60,7 @@ async fn one_year_dashboard_is_fast() {
         for k in 0..6 {
             let start = day + 8 * HOUR + k * (HOUR + HOUR / 4);
             core.create_entry(EntryInput {
+                task_id: None,
                 activity_id: common::activity(),
                 project_id: Some(projects[(d as usize + k as usize) % projects.len()].clone()),
                 start_at: start,

@@ -322,6 +322,7 @@ fn parse_start_id(id: &str) -> Option<StartTimer> {
     let project = parts.next().filter(|s| !s.is_empty());
     let tags = parts.next().unwrap_or("");
     Some(StartTimer {
+        task_id: None,
         activity_id: Some(activity.to_string()),
         project_id: project.map(str::to_string),
         tag_ids: tags

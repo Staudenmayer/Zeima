@@ -95,6 +95,7 @@ fn fields(v: &str) -> EntryFields {
 
 fn input(activity: &str, start: i64, addon_fields: Option<EntryFields>) -> EntryInput {
     EntryInput {
+        task_id: None,
         activity_id: Some(activity.into()),
         project_id: None,
         start_at: start,
@@ -186,6 +187,7 @@ async fn the_timer_starts_and_resumes_with_the_fields() {
     let (core, clock, activity) = device().await;
     let state = core
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: Some(activity),
             project_id: None,
             tag_ids: vec![],
@@ -306,6 +308,7 @@ async fn an_add_on_sets_its_own_field_and_copies_take_no_reference() {
     let (core, clock, activity) = device().await;
     let state = core
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: Some(activity.clone()),
             project_id: None,
             tag_ids: vec![],

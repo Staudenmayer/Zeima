@@ -15,6 +15,7 @@ const EXPORT_TABLES: &[(&str, bool)] = &[
     ("workspace", true),
     ("app_user", true),
     ("activity", true),
+    ("task", true),
     ("project", true),
     ("tag", true),
     ("cost_center", true),

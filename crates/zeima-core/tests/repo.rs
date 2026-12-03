@@ -53,6 +53,7 @@ fn tag(name: &str, project_id: Option<&str>, group: Option<&str>) -> TagInput {
 
 fn manual(project_id: Option<&str>, start: i64, end: i64, tag_ids: Vec<String>) -> EntryInput {
     EntryInput {
+        task_id: None,
         activity_id: common::activity(),
         project_id: project_id.map(Into::into),
         start_at: start,
@@ -200,6 +201,7 @@ async fn split_running_entry_keeps_second_part_running() {
     let p = core.create_project(project("P", None)).await.unwrap();
     let TimerState::Running { entry } = core
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: common::activity(),
             project_id: Some(p.id.clone()),
             tag_ids: vec![],
@@ -284,6 +286,7 @@ async fn domain_events_are_published_after_commit() {
     let (core, clock) = setup().await;
     let mut events = core.subscribe();
     core.start_timer(StartTimer {
+        task_id: None,
         activity_id: common::activity(),
         project_id: None,
         tag_ids: vec![],

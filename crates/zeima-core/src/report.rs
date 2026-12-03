@@ -242,6 +242,7 @@ mod tests {
         billable: bool,
     ) -> TimeEntry {
         TimeEntry {
+            task_id: None,
             id: id.into(),
             workspace_id: "w".into(),
             user_id: "u".into(),

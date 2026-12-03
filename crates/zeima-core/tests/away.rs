@@ -52,6 +52,7 @@ async fn setup() -> (Core, Arc<ManualClock>, String) {
         .await
         .unwrap();
     core.start_timer(StartTimer {
+        task_id: None,
         activity_id: common::activity(),
         project_id: Some(project.id.clone()),
         tag_ids: vec![],
@@ -245,6 +246,7 @@ async fn forgotten_timer_after_app_was_closed() {
     assert_eq!(entries(&core).await, vec![(s("09:00"), Some(s("17:00")))]);
     // A recent heartbeat is not a forgotten timer.
     core.start_timer(StartTimer {
+        task_id: None,
         activity_id: common::activity(),
         project_id: None,
         tag_ids: vec![],
@@ -323,6 +325,7 @@ async fn undo_after_the_continuation_was_edited_fills_the_gap() {
     core.update_entry(
         &next.id,
         EntryInput {
+            task_id: None,
             activity_id: common::activity(),
             project_id: Some(project),
             start_at: next.start_at,

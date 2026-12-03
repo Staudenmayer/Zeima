@@ -249,6 +249,7 @@ async fn the_team_summary_adds_up_each_persons_projects() {
         .await
         .unwrap();
     let entry = |project: Option<&str>, start: i64, hours: i64| EntryInput {
+        task_id: None,
         activity_id: Some(activity.id.clone()),
         project_id: project.map(Into::into),
         start_at: start,
@@ -352,6 +353,7 @@ async fn policies_apply_to_entries_in_a_shared_workspace_only() {
         .await
         .unwrap();
     let entry = |project: Option<&str>, tags: Vec<String>| EntryInput {
+        task_id: None,
         activity_id: Some(activity.id.clone()),
         project_id: project.map(Into::into),
         start_at: T0,
@@ -474,6 +476,7 @@ async fn the_team_summary_also_sums_tags_and_cost_centers_and_lists_a_persons_en
         .await
         .unwrap();
     let entry = |hours: i64, tags: Vec<String>, note: &str| EntryInput {
+        task_id: None,
         activity_id: Some(activity.id.clone()),
         project_id: None,
         start_at: T0,
