@@ -53,6 +53,7 @@
     "@vue/server-renderer": "^3.5.42",
     "minimatch": "^11.0.1",
     "glob": "^14.0.2",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.2",
+    "cross-spawn": "^7.1.2"
   }
 }
