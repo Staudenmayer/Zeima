@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import postgres from 'postgres'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig } from '../src/config.ts'
-import { reachable } from './pg.ts'
+import { reachable, testDatabaseName } from './pg.ts'
 
 // `node src/migrate.ts` is the one-shot migration step (compose `migrate`, Helm hook Job).
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? 'postgres://zeima:zeima@localhost:5432/postgres'
@@ -20,7 +20,7 @@ describe('RUN_MIGRATIONS_ON_START', () => {
 })
 
 describe.skipIf(!up)('the migrate entry point', () => {
-  const name = `zeima_migrate_${process.pid}_${Date.now()}`
+  const name = testDatabaseName('migrate')
   const admin = postgres(ADMIN_URL, { max: 1, onnotice: () => {} })
   const url = new URL(ADMIN_URL)
   url.pathname = `/${name}`
@@ -28,7 +28,6 @@ describe.skipIf(!up)('the migrate entry point', () => {
     await admin.unsafe(`create database ${name}`)
   })
   afterAll(async () => {
-    await admin.unsafe(`drop database if exists ${name} with (force)`).catch(() => {})
     await admin.end()
   })
 
