@@ -303,6 +303,7 @@ async fn wiping_the_local_copy_lets_the_server_rebuild_it() {
 
 fn entry_input(start: i64, end: i64) -> EntryInput {
     EntryInput {
+        task_id: None,
         activity_id: common::activity(),
         project_id: None,
         start_at: start,
@@ -404,6 +405,7 @@ async fn a_conflict_can_be_compared_field_by_field() {
 
 fn start(activity: Option<String>, note: &str) -> zeima_core::model::StartTimer {
     zeima_core::model::StartTimer {
+        task_id: None,
         activity_id: activity,
         project_id: None,
         tag_ids: vec![],

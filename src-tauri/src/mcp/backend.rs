@@ -445,6 +445,8 @@ impl<H: Host> Backend for CoreBackend<H> {
             tag_ids: s.tag_ids,
             note: s.note,
             billable: s.billable,
+            // Task fields are not exposed to MCP tools yet.
+            task_id: None,
             addon_fields: None,
         };
         // A start that cannot succeed here must not have stopped a timer elsewhere: check it first (nothing is
@@ -470,7 +472,8 @@ impl<H: Host> Backend for CoreBackend<H> {
             to_stop.push((core, running));
         }
         for (core, running) in &to_stop {
-            core.stop_timer_expecting(Some(running.as_deref()))
+            // Implicit: switching timers pauses the task, as in the app.
+            core.stop_timer_expecting(Some(running.as_deref()), false)
                 .await
                 .map_err(map_err)?;
         }
@@ -490,7 +493,7 @@ impl<H: Host> Backend for CoreBackend<H> {
         let core = self.core_for(ws).await?;
         let _serial = self.timer_lock.lock().await;
         let (_, stopped) = core
-            .stop_timer_expecting(Some(expect_entry_id))
+            .stop_timer_expecting(Some(expect_entry_id), true) // user-requested: completes the task
             .await
             .map_err(map_err)?;
         let Some(id) = stopped else {
@@ -547,6 +550,7 @@ impl<H: Host> Backend for CoreBackend<H> {
                 billable: e.billable,
                 tag_ids: e.tag_ids,
                 cost_center_id: None,
+                task_id: None,
                 // Nothing is taken from add-ons' fields or references (as for entries from the web view).
                 addon_fields: None,
             })
@@ -581,6 +585,8 @@ impl<H: Host> Backend for CoreBackend<H> {
             billable: Some(change.billable.unwrap_or(current.billable)),
             tag_ids: change.tag_ids.unwrap_or(current.tag_ids.clone()),
             cost_center_id: current.cost_center_id.clone(),
+            // Keeps the entry's task.
+            task_id: current.task_id.clone(),
             // `None` keeps the entry's add-on fields.
             addon_fields: None,
         };
@@ -1029,6 +1035,7 @@ pub(crate) mod tests {
             billable: None,
             tag_ids: vec![],
             cost_center_id: None,
+            task_id: None,
             addon_fields: None,
         };
         let own = mine.create_entry(entry("mine")).await.unwrap();

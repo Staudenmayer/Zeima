@@ -16,6 +16,7 @@ pub enum DataKind {
     Project,
     Tag,
     Entry,
+    Task,
     Settings,
     CostCenter,
     /// Schedules, absences, holidays, balance corrections, work settings.

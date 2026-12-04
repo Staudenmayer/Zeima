@@ -67,6 +67,9 @@ impl Core {
                     },
                 )
                 .await?;
+                if let Some(task_id) = &running.task_id {
+                    crate::repo::pause_if_progress(&mut tx, task_id).await?;
+                }
                 (PauseKind::AutoNight, true, None)
             }
             Decision::Exclude(kind) => {

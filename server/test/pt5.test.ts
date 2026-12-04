@@ -5,9 +5,10 @@ import type { App } from '../src/app.ts'
 import { connect, migrateDb } from '../src/db/index.ts'
 import { MAX_PERSONAL_WORKSPACES } from '../src/modules/sync/routes.ts'
 import { testApp, token } from './helpers.ts'
+import { testDatabaseName } from './pg.ts'
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? 'postgres://zeima:zeima@localhost:5432/postgres'
-const NAME = `zeima_pt5_${process.pid}_${Date.now()}`
+const NAME = testDatabaseName('pt5')
 const admin = postgres(ADMIN_URL, { max: 1, connect_timeout: 2, onnotice: () => {} })
 const reachable = await admin`select 1`.then(() => true, () => false)
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -27,7 +28,6 @@ describe.skipIf(!reachable)('PT5-04 personal workspaces', () => {
   afterAll(async () => {
     await app?.close()
     await close?.()
-    await admin.unsafe(`drop database if exists ${NAME} with (force)`).catch(() => {})
     await admin.end()
   })
 

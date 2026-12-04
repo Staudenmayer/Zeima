@@ -37,13 +37,14 @@ export const useTimerStore = defineStore('timer', () => {
   const pause = async () => set(await call(commands.timerPause()))
   const resume = async () => set(await call(commands.timerResume()))
 
-  /** Start the same work again (activity, project, tags, note). */
+  /** Start the same work again (activity, project, task, tags, note). A task that is gone must not be passed. */
   async function continueEntry(entry: {
     activityId: string | null
     projectId: string | null
     tagIds: string[]
     note: string
     billable: boolean
+    taskId?: string | null
     addonFields?: StartTimer['addonFields']
   }) {
     await start({
@@ -52,6 +53,7 @@ export const useTimerStore = defineStore('timer', () => {
       tagIds: entry.tagIds,
       note: entry.note,
       billable: entry.billable,
+      taskId: entry.taskId ?? null,
       addonFields: entry.addonFields ?? null,
     })
   }

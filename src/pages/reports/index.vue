@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useIntervalFn, useStorage } from '@vueuse/core'
+import { useIntervalFn } from '@vueuse/core'
 import { toast } from 'vue-sonner'
 import { BarChart3, ChevronRight, Download, FileText, Puzzle } from '@lucide/vue'
 import { commands, events, type AddonExportFormat, type ExportFormat, type Report, type ReportGroup, type ReportQuery, type ReportRow } from '@/bindings'
@@ -26,8 +26,9 @@ import ProjectDot from '@/components/time/ProjectDot.vue'
 import TagList from '@/components/time/TagList.vue'
 import { useFormat } from '@/composables/useFormat'
 import { useReportLabels } from '@/composables/useReportLabels'
+import { NONE, useReportsState } from '@/composables/useReportsState'
 import { call, errorMessage } from '@/lib/ipc'
-import { addDays, parseDate, presetRange, toDateInput, type PeriodPreset } from '@/lib/time'
+import { addDays, toDateInput, type PeriodPreset } from '@/lib/time'
 import { costCenterLabel, useCostCentersStore } from '@/stores/costCenters'
 import { useActivitiesStore } from '@/stores/activities'
 import { useProjectsStore } from '@/stores/projects'
@@ -55,37 +56,11 @@ const labels = useReportLabels()
 const workspaces = useWorkspaceStore()
 // Those who may see other people's time (their department's or all); for the rest the view would show only themselves.
 const canSeeTeam = computed(() => workspaces.inOrg && ['group', 'org'].includes(workspaces.scopeOf('entry.read') ?? ''))
-// A remembered Team view is gone with the permission (or in another workspace).
-watch(canSeeTeam, (ok) => { if (!ok && state.value.view === 'team') state.value.view = 'summary' }, { immediate: true })
 
 const presets: PeriodPreset[] = ['thisWeek', 'lastWeek', 'thisMonth', 'lastMonth', 'thisYear', 'lastYear']
 const groups: ReportGroup[] = ['activity', 'project', 'tag', 'costCenter', 'billable', 'day', 'week', 'month']
-const NONE = 'none'
 
-// Remembered between visits (per device).
-const state = useStorage('reports.state', {
-  period: 'thisMonth' as PeriodPreset | 'custom',
-  customFrom: toDateInput(Date.now()),
-  customTo: toDateInput(Date.now()),
-  activityIds: [] as (string | null)[],
-  projectIds: [] as (string | null)[],
-  tagIds: [] as (string | null)[],
-  costCenterIds: [] as (string | null)[],
-  billable: 'all' as 'all' | 'yes' | 'no',
-  group1: 'project' as ReportGroup,
-  group2: NONE as ReportGroup | typeof NONE,
-  view: 'summary' as 'summary' | 'entries' | 'team',
-}, undefined, { mergeDefaults: true })
-
-const range = computed(() => {
-  if (state.value.period !== 'custom') return presetRange(state.value.period, Date.now())
-  // Half-typed date inputs fall back to today.
-  const today = parseDate(toDateInput(Date.now()))
-  const parse = (d: string) => (Number.isFinite(parseDate(d)) ? parseDate(d) : today)
-  const from = parse(state.value.customFrom)
-  const to = addDays(parse(state.value.customTo), 1)
-  return { from, to: Math.max(from, to) }
-})
+const { state, range } = useReportsState(canSeeTeam)
 
 const groupBy = computed<ReportGroup[]>(() =>
   state.value.group2 === NONE || state.value.group2 === state.value.group1

@@ -413,7 +413,7 @@ impl Core {
                 "the server must answer every change",
             ));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         let mut waiting = Vec::new();
         for ((change, outcome), source) in outbox.changes.iter().zip(results).zip(&outbox.sources) {
             if let Outcome::Rejected {

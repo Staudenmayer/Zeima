@@ -990,7 +990,7 @@ impl Core {
 
     async fn store_cache(&self, days: &[WorkDay], today: NaiveDate, version: &str) -> Result<()> {
         let now = self.now_ms();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.write_tx().await?;
         for day in days.iter().filter(|d| d.date < today) {
             sqlx::query(
                 "INSERT INTO daily_summary (workspace_id, user_id, date, data, profile_version, computed_at)

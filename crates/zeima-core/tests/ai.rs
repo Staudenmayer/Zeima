@@ -47,6 +47,7 @@ fn manual(start: i64, end: i64) -> EntryInput {
         billable: None,
         tag_ids: vec![],
         cost_center_id: None,
+        task_id: None,
         addon_fields: None,
     }
 }
@@ -58,6 +59,7 @@ fn start() -> StartTimer {
         tag_ids: vec![],
         note: String::new(),
         billable: None,
+        task_id: None,
         addon_fields: None,
     }
 }
@@ -302,7 +304,7 @@ async fn timer_actions_check_the_expected_state_in_their_transaction() {
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
-            core.stop_timer_expecting(Some(wrong)).await,
+            core.stop_timer_expecting(Some(wrong), true).await,
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
@@ -331,10 +333,13 @@ async fn timer_actions_check_the_expected_state_in_their_transaction() {
     let TimerState::Running { entry: current } = core.timer_state().await.unwrap() else {
         panic!()
     };
-    let (state, stopped) = core.stop_timer_expecting(Some(Some(&current.id))).await.unwrap();
+    let (state, stopped) = core
+        .stop_timer_expecting(Some(Some(&current.id)), true)
+        .await
+        .unwrap();
     assert!(matches!(state, TimerState::Idle));
     assert_eq!(stopped.as_deref(), Some(current.id.as_str()));
-    let (_, none) = core.stop_timer_expecting(Some(None)).await.unwrap();
+    let (_, none) = core.stop_timer_expecting(Some(None), true).await.unwrap();
     assert!(none.is_none());
 }
 

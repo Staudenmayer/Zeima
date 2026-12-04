@@ -19,6 +19,39 @@ export const commands = {
 	activityDelete: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("activity_delete", { id })),
 	/**  Recently tracked activity/project/tag combinations, newest first. */
 	activityRecent: (limit: number) => typedError<RecentActivity[], CmdError>(__TAURI_INVOKE("activity_recent", { limit })),
+	taskList: (filter: TaskFilter) => typedError<TaskItem[], CmdError>(__TAURI_INVOKE("task_list", { filter })),
+	taskGet: (id: string) => typedError<Task, CmdError>(__TAURI_INVOKE("task_get", { id })),
+	taskCreate: (input: TaskInput, onConflict: 
+/**  Stop it (its task, if any, is paused) and start the new task. */
+"switchPausePrevious" | 
+/**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_create", { input, onConflict })),
+	taskUpdate: (id: string, input: TaskInput, onConflict: 
+/**  Stop it (its task, if any, is paused) and start the new task. */
+"switchPausePrevious" | 
+/**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_update", { id, input, onConflict })),
+	taskSetStatus: (id: string, status: TaskStatus, onConflict: 
+/**  Stop it (its task, if any, is paused) and start the new task. */
+"switchPausePrevious" | 
+/**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_set_status", { id, status, onConflict })),
+	taskDelete: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("task_delete", { id })),
 	tagList: () => typedError<Tag[], CmdError>(__TAURI_INVOKE("tag_list")),
 	tagCreate: (input: TagInput) => typedError<Tag, CmdError>(__TAURI_INVOKE("tag_create", { input })),
 	tagUpdate: (id: string, input: TagInput) => typedError<Tag, CmdError>(__TAURI_INVOKE("tag_update", { id, input })),
@@ -854,6 +887,18 @@ export type CmdError = {
 	field: string | null,
 };
 
+/**  What to do with the timer that is already on something else when a task is put in progress. */
+export type ConflictChoice = 
+/**  Stop it (its task, if any, is paused) and start the new task. */
+"switchPausePrevious" | 
+/**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly";
+
 /**  One field of a conflicting row, ready to show. */
 export type ConflictField = {
 	field: string,
@@ -932,7 +977,7 @@ export type DataChanged = {
 	kinds: DataKind[],
 };
 
-export type DataKind = "activity" | "project" | "tag" | "entry" | "settings" | "costCenter" | 
+export type DataKind = "activity" | "project" | "tag" | "entry" | "task" | "settings" | "costCenter" | 
 /**  Schedules, absences, holidays, balance corrections, work settings. */
 "work" | 
 /**  Auto-pause items or the morning check-in. */
@@ -1016,6 +1061,8 @@ export type EntryInput = {
 	tagIds: string[],
 	/**  `None` = resolve from the project, then the user's default. */
 	costCenterId?: string | null,
+	/**  The task the time is for (must be a live task of the workspace). */
+	taskId?: string | null,
 	/**  `None` = keep the entry's fields (none on a new entry). */
 	addonFields?: { [key in string]: EntryFieldValue } | null,
 };
@@ -1739,6 +1786,7 @@ export type StartTimer = {
 	tagIds: string[],
 	note: string,
 	billable: boolean | null,
+	taskId?: string | null,
 	addonFields?: { [key in string]: EntryFieldValue } | null,
 };
 
@@ -1813,6 +1861,71 @@ export type TagInput = {
 	groupName: string | null,
 };
 
+/**  Something to do, optionally tied to a project and an activity; time is tracked against it. */
+export type Task = {
+	id: string,
+	workspaceId: string,
+	userId: string,
+	title: string,
+	projectId: string | null,
+	activityId: string | null,
+	status: TaskStatus,
+	dueDate: string | null,
+	estimateMinutes: number | null,
+	/**  People of a shared workspace the task is assigned to (always empty in the personal one). */
+	assigneeIds: string[],
+	tagIds: string[],
+	note: string,
+	/**  Unix ms; set while the status is `done`. */
+	completedAt: number | null,
+	createdAt: number,
+	updatedAt: number,
+	/**
+	 *  Manual archive state: `None` follows the automatic rule ([`ARCHIVE_AFTER_DAYS`]), `Some(true)` archives at
+	 *  any status, `Some(false)` keeps the task visible. Reset to `None` by any status change.
+	 */
+	archivedOverride?: boolean | null,
+};
+
+/**  Which tasks to list; unset = all. */
+export type TaskFilter = {
+	projectIds?: string[] | null,
+	statuses?: TaskStatus[] | null,
+	assignedToMe?: boolean,
+	/**  Also list archived tasks (done for more than [`ARCHIVE_AFTER_DAYS`] days). Off by default. */
+	includeArchived?: boolean,
+};
+
+export type TaskInput = {
+	title: string,
+	projectId?: string | null,
+	activityId?: string | null,
+	status: TaskStatus,
+	dueDate?: string | null,
+	estimateMinutes?: number | null,
+	assigneeIds?: string[],
+	tagIds?: string[],
+	note?: string,
+	/**
+	 *  The archive state the user wants (what the task should show as); `None` leaves it as it is. Stored as an
+	 *  override only when it differs from the automatic rule, otherwise the override is cleared.
+	 */
+	archivedOverride?: boolean | null,
+};
+
+/**  A task with the time tracked on it. */
+export type TaskItem = {
+	/**  Seconds of live linked entries; a running entry counts up to now. */
+	trackedSecs: number,
+	/**
+	 *  Done for more than [`ARCHIVE_AFTER_DAYS`] days. Derived when listing, never stored: reopening the task
+	 *  (which clears `completed_at`) brings it back.
+	 */
+	archived: boolean,
+} & Task;
+
+export type TaskStatus = "todo" | "progress" | "paused" | "done";
+
 export type TeamMember = {
 	/**  Account id. */
 	userId: string,
@@ -1854,6 +1967,11 @@ export type TimeEntry = {
 	tagIds: string[],
 	/**  Resolved when the entry is written (see `Core::resolve_cost_center`). */
 	costCenterId: string | null,
+	/**
+	 *  The task this time was tracked for. May name a task this device does not know (or one that was deleted):
+	 *  readers treat that as no task.
+	 */
+	taskId?: string | null,
 	/**  Values of add-ons' entry fields, by `<addon id>/<field key>`. */
 	addonFields?: { [key in string]: EntryFieldValue },
 	createdAt: number,

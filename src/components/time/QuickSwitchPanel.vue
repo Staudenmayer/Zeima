@@ -218,6 +218,7 @@ async function updateRunning(patch: { projectId?: string | null; tagIds?: string
     tagIds: patch.tagIds ?? e.tagIds,
     // A new project brings its own cost center.
     costCenterId: projectId === e.projectId ? e.costCenterId : null,
+    taskId: e.taskId,
   }
   try {
     await call(commands.entryUpdate(e.id, entry))

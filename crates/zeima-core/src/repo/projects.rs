@@ -159,6 +159,7 @@ impl Core {
 /// SQL, so it must come from this fixed list.
 const SOFT_DELETE_TABLES: &[&str] = &[
     "activity",
+    "task",
     "project",
     "tag",
     "time_entry",

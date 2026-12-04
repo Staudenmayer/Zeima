@@ -439,7 +439,7 @@ impl Core {
         rows: &[RemoteRow],
         force: bool,
     ) -> Result<(ApplyReport, Option<String>)> {
-        let mut tx = conn.begin().await?;
+        let mut tx = conn.begin_with(crate::db::BEGIN_WRITE).await?;
         let mut report = ApplyReport::default();
         let mut newest_hlc: Option<String> = None;
         let mut days_changed = false;
@@ -1080,7 +1080,7 @@ impl Core {
             .execute(&mut *conn)
             .await?;
         let result = async {
-            let mut tx = conn.begin().await?;
+            let mut tx = conn.begin_with(crate::db::BEGIN_WRITE).await?;
             sqlx::query("DELETE FROM time_entry_tag")
                 .execute(&mut *tx)
                 .await?;

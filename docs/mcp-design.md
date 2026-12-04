@@ -14,7 +14,7 @@ official docs / docs.rs before code is written; do not guess.
 | D4 | New crate `crates/zeima-mcp`: tool specs, input/output types, time parsing, permission engine, rmcp `ServerHandler`, generic over `Backend` and `Gate` traits. No Tauri, no sqlx. | Reused as-is by the later server-hosted phase. |
 | D5 | Implement `ServerHandler::list_tools` / `call_tool` manually from our own registry (not `#[tool_router]` macros). | Every tool needs a category for the gate; schemas come from schemars; less exposure to macro churn across rmcp versions. |
 | D6 | "ask" = desktop approval window (small, always-on-top) + OS notification, 120 s timeout → deny. Deny/timeout returns a tool result with `isError: true` and a plain sentence, not a JSON-RPC error. | Model sees it and stops; spec says tool execution failures are results. |
-| D7 | Integrations + audit log live in two new **local-only** tables in the personal Core DB (migration 0035). | Device-local, like `local_meta`; never synced. |
+| D7 | Integrations + audit log live in two new **local-only** tables in the personal Core DB (migration 0038). | Device-local, like `local_meta`; never synced. |
 | D8 | Config files for clients are written only after a preview the user confirms, with a timestamped backup, atomic replace, preserving everything else. If a file can't be parsed losslessly → show copy/paste instead. CLI clients (Claude Code, Codex, Gemini): show the `... mcp add` command to copy (primary). | User consent + no damage to user configs. |
 | D9 | Listener runs only while at least one non-revoked integration exists. | Zero new surface for users who never use it. |
 
@@ -316,7 +316,7 @@ policy require_project/tags). Internal errors → generic message; details to st
 ---------------------------------------------------------------------------------------------------
 ## 5. Desktop side
 
-### 5.1 Storage (migration `crates/zeima-core/migrations/0035_ai_integrations.sql`, personal DB)
+### 5.1 Storage (migration `crates/zeima-core/migrations/0038_ai_integrations.sql`, personal DB)
 **VERIFY** that new tables are not picked up by the sync outbox/triggers (they must stay local), and follow
 existing migration conventions. Put the sqlx functions in `crates/zeima-core/src/repo/ai.rs` (behind `db`),
 matching how other repos extend `Core`.
@@ -551,7 +551,7 @@ zeima-mcp (platform-neutral, runs on Windows CI):
    both protocol versions if rmcp's client lets us choose (**VERIFY**).
 
 zeima-core:
-8. Migration 0035 applies; integration CRUD; token-hash lookup; audit insert/list/prune; tables not in sync outbox.
+8. Migration 0038 applies; integration CRUD; token-hash lookup; audit insert/list/prune; tables not in sync outbox.
 
 src-tauri (`mcp` module; Unix-only tests where sockets are involved, `#[cfg(unix)]`):
 9. CoreBackend against a temp Core (use whatever test helper zeima-core tests use to open a temp DB — **VERIFY**):

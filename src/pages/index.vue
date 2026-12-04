@@ -10,10 +10,11 @@ import EmptyState from '@/components/time/EmptyState.vue'
 import ProjectDot from '@/components/time/ProjectDot.vue'
 import WeekChart from '@/components/time/WeekChart.vue'
 import { useEntries } from '@/composables/useEntries'
+import { useToday } from '@/composables/useToday'
 import { useWorkDays } from '@/composables/useWorkDays'
 import { useFormat } from '@/composables/useFormat'
 import { call } from '@/lib/ipc'
-import { HOUR, dayRange, parseDate, presetRange, startOfDay, toDateInput, weekDays } from '@/lib/time'
+import { HOUR, dayRange, parseDate, presetRange, toDateInput, weekDays } from '@/lib/time'
 import { costCenterLabel, useCostCentersStore } from '@/stores/costCenters'
 import { useActivitiesStore } from '@/stores/activities'
 import { useProjectsStore } from '@/stores/projects'
@@ -37,8 +38,7 @@ const format = useFormat()
 type Widget = 'stats' | 'breakdown' | 'perDay' | 'projects' | 'budgets' | 'costCenters'
 const widgets: Widget[] = ['stats', 'breakdown', 'perDay', 'projects', 'budgets', 'costCenters']
 
-// Recomputed at midnight via the minute tick below.
-const today = ref(startOfDay(Date.now()))
+const today = useToday()
 const days = computed(() => weekDays(today.value))
 const week = computed(() => ({ from: days.value[0].from, to: days.value[6].to }))
 const ranges = computed(() => [...days.value, week.value])
@@ -74,7 +74,6 @@ onScopeDispose(() => void unlisten.then((fn) => fn()))
 
 // Running time grows; refresh totals every minute while tracking.
 useIntervalFn(() => {
-  today.value = startOfDay(Date.now())
   if (timer.running) {
     void reload()
     void loadExtras()

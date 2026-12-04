@@ -8,8 +8,9 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_specta::Event;
 use zeima_core::locale::RegionalFormats;
 use zeima_core::model::{
-    Activity as ActivityModel, ActivityInput, BulkResult, EntryInput, EntryPatch, Project, ProjectInput,
-    RecentActivity, StartTimer, Tag, TagInput, TimeEntry, TimerState,
+    Activity as ActivityModel, ActivityInput, BulkResult, ConflictChoice, EntryInput, EntryPatch, Project,
+    ProjectInput, RecentActivity, StartTimer, Tag, TagInput, Task, TaskFilter, TaskInput, TaskItem,
+    TaskStatus, TimeEntry, TimerState,
 };
 use zeima_core::summary::{Range, Summary};
 
@@ -67,10 +68,12 @@ pub async fn displayed_timer(state: &AppState) -> zeima_core::Result<TimerState>
 
 /// Tells windows what changed and refreshes the tray.
 pub async fn changed(app: &AppHandle, kinds: &[DataKind]) {
-    let _ = DataChanged {
-        kinds: kinds.to_vec(),
+    // Entries carry tasks (and tracked time shows on them).
+    let mut all = kinds.to_vec();
+    if kinds.contains(&DataKind::Entry) && !kinds.contains(&DataKind::Task) {
+        all.push(DataKind::Task);
     }
-    .emit(app);
+    let _ = DataChanged { kinds: all }.emit(app);
     if kinds.contains(&DataKind::Entry) {
         let state = app.state::<AppState>();
         if let Ok(timer) = displayed_timer(&state).await {
@@ -255,6 +258,76 @@ pub async fn activity_delete(app: AppHandle, state: State<'_, AppState>, id: Str
 #[specta::specta]
 pub async fn activity_recent(state: State<'_, AppState>, limit: u32) -> CmdResult<Vec<RecentActivity>> {
     Ok(state.data().recent_activities(limit).await?)
+}
+
+// --------------------------------------------------------------------------
+// Tasks
+// --------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_list(state: State<'_, AppState>, filter: TaskFilter) -> CmdResult<Vec<TaskItem>> {
+    Ok(state.data().list_tasks(filter).await?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_get(state: State<'_, AppState>, id: String) -> CmdResult<Task> {
+    Ok(state.data().get_task(&id).await?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: TaskInput,
+    on_conflict: Option<ConflictChoice>,
+) -> CmdResult<Task> {
+    let task = state.data().create_task_with(input, on_conflict).await;
+    // A task put in progress starts the timer, and a paused or stopped one changes it too.
+    changed(&app, &[DataKind::Task, DataKind::Entry]).await;
+    let task = task?;
+    Ok(task)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    input: TaskInput,
+    on_conflict: Option<ConflictChoice>,
+) -> CmdResult<Task> {
+    let task = state.data().update_task_with(&id, input, on_conflict).await;
+    changed(&app, &[DataKind::Task, DataKind::Entry]).await;
+    let task = task?;
+    Ok(task)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_set_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    status: TaskStatus,
+    on_conflict: Option<ConflictChoice>,
+) -> CmdResult<Task> {
+    // The timer moves with the status (and may have, even if the call fails half way).
+    let task = state.data().set_task_status(&id, status, on_conflict).await;
+    changed(&app, &[DataKind::Task, DataKind::Entry]).await;
+    let task = task?;
+    Ok(task)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn task_delete(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.data().delete_task(&id).await?;
+    changed(&app, &[DataKind::Task]).await;
+    Ok(())
 }
 
 // --------------------------------------------------------------------------
@@ -444,8 +517,8 @@ pub async fn timer_start(
 #[tauri::command]
 #[specta::specta]
 pub async fn timer_stop(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerState> {
-    let timer = state.data().stop_timer().await?;
-    changed(&app, &[DataKind::Entry]).await;
+    let timer = state.data().stop_timer_explicit().await?;
+    changed(&app, &[DataKind::Entry, DataKind::Task]).await;
     Ok(timer)
 }
 

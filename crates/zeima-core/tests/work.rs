@@ -49,6 +49,7 @@ async fn setup() -> (Core, Arc<ManualClock>) {
 
 async fn work(core: &Core, day: &str, from: &str, to: &str) -> String {
     core.create_entry(EntryInput {
+        task_id: None,
         activity_id: common::activity(),
         project_id: None,
         start_at: at(day, from),
@@ -117,6 +118,7 @@ async fn cache_is_invalidated_by_every_kind_of_change() {
     core.update_entry(
         &id,
         EntryInput {
+            task_id: None,
             activity_id: common::activity(),
             project_id: None,
             start_at: at("2026-10-20", "08:00"),
