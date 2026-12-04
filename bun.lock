@@ -40,22 +40,22 @@
     },
     "packages/api-contract": {
       "name": "@zeima/api-contract",
-      "version": "1.0.0-alpha.7",
+      "version": "1.0.0-alpha.8",
       "devDependencies": {
         "@hey-api/openapi-ts": "0.99.0",
       },
     },
     "packages/core-wasm": {
       "name": "@zeima/core-wasm",
-      "version": "1.0.0-alpha.7",
+      "version": "1.0.0-alpha.8",
     },
     "packages/shared-fixtures": {
       "name": "@zeima/shared-fixtures",
-      "version": "1.0.0-alpha.7",
+      "version": "1.0.0-alpha.8",
     },
     "server": {
       "name": "@zeima/server",
-      "version": "1.0.0-alpha.7",
+      "version": "1.0.0-alpha.8",
       "dependencies": {
         "@fastify/cors": "^11.4.3",
         "@fastify/helmet": "^13.2.0",
