@@ -6,10 +6,11 @@ import { sql } from 'drizzle-orm'
 import postgres from 'postgres'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { testApp } from './helpers.ts'
+import { testDatabaseName } from './pg.ts'
 import { connect, type Db, enableTenantLogin, migrateDb, schema, tenantUrlFor, withUser } from '../src/db/index.ts'
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? 'postgres://zeima:zeima@localhost:5432/postgres'
-const NAME = `zeima_test_${process.pid}_${Date.now()}`
+const NAME = testDatabaseName('rls')
 
 const admin = postgres(ADMIN_URL, { max: 1, connect_timeout: 2, onnotice: () => {} })
 const reachable = await admin`select 1`.then(() => true, () => false)
@@ -65,7 +66,6 @@ describe.skipIf(!reachable)('row-level security', () => {
 
   afterAll(async () => {
     await close?.()
-    await admin.unsafe(`drop database if exists ${NAME} with (force)`).catch(() => {})
   })
 
   /** Drizzle wraps driver errors; the Postgres message is in `cause`. */
@@ -155,7 +155,7 @@ async function denied(p: Promise<unknown>, re: RegExp) {
 })
 
 describe.skipIf(!reachable)('requests through a restricted login', () => {
-  const NAME2 = `zeima_test_tenant_${process.pid}_${Date.now()}`
+  const NAME2 = testDatabaseName('tenant')
   const PASSWORD = 'a-test-password-for-zeima_app'
   let owner: ReturnType<typeof connect>
 
@@ -177,7 +177,6 @@ describe.skipIf(!reachable)('requests through a restricted login', () => {
   afterAll(async () => {
     await owner?.tenantClient?.end()
     await owner?.client.end()
-    await admin.unsafe(`drop database if exists ${NAME2} with (force)`).catch(() => {})
     await admin.end()
   })
 

@@ -19,7 +19,7 @@ import { WORKSPACE_LIMITS } from '../src/modules/sync/routes.ts'
 import { gracefulShutdown } from '../src/shutdown.ts'
 import { FakeKeycloak } from './fake-keycloak.ts'
 import { syncMirror, testApp, token } from './helpers.ts'
-import { createTestDatabase, reachable } from './pg.ts'
+import { createTestDatabase, reachable, testDatabaseName } from './pg.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const hlc = (wall: number) => `${String(wall).padStart(15, '0')}-000000-a`
@@ -555,7 +555,7 @@ describe.skipIf(!(await reachable()))('sync under concurrency', () => {
       // The migrations of the release before, some rows, then the rest.
       const folder = await mkdtemp(join(tmpdir(), 'zeima-migrations-'))
       const admin = postgres(database.url, { max: 1, onnotice: () => {} })
-      const name = `zeima_backfill_${process.pid}_${Date.now()}`
+      const name = testDatabaseName('backfill')
       await admin.unsafe(`create database ${name}`)
       const url = new URL(database.url)
       url.pathname = `/${name}`
@@ -577,7 +577,6 @@ describe.skipIf(!(await reachable()))('sync under concurrency', () => {
         expect(counted!.rows).toBe(20)
       } finally {
         await old.client.end()
-        await admin.unsafe(`drop database if exists ${name} with (force)`)
         await admin.end()
         await rm(folder, { recursive: true, force: true })
       }
