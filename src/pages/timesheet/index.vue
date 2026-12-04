@@ -56,6 +56,7 @@ import MeetingDetailsDialog from '@/components/time/MeetingDetailsDialog.vue'
 import TableToolbar from '@/components/time/TableToolbar.vue'
 import { useActivitiesStore } from '@/stores/activities'
 import { useProjectsStore } from '@/stores/projects'
+import { useTasksStore } from '@/stores/tasks'
 import { useSettingsStore } from '@/stores/settings'
 import { useTagsStore } from '@/stores/tags'
 import { useTimerStore } from '@/stores/timer'
@@ -70,6 +71,7 @@ definePage({ meta: { titleKey: 'nav.timesheet', fill: true } })
 const { t } = useI18n()
 const activities = useActivitiesStore()
 const projects = useProjectsStore()
+const tasks = useTasksStore()
 const settings = useSettingsStore()
 const tags = useTagsStore()
 const timer = useTimerStore()
@@ -557,6 +559,7 @@ async function resizeEntry(e: TimeEntry, startAt: number, endAt: number | null):
         billable: e.billable,
         tagIds: e.tagIds,
         costCenterId: e.costCenterId,
+        taskId: e.taskId,
       }),
     )
     return true
@@ -575,7 +578,8 @@ async function run<T>(promise: Promise<T>) {
 }
 
 const duplicate = (e: TimeEntry) => run(call(commands.entryDuplicate(e.id)))
-const continueEntry = (e: TimeEntry) => run(timer.continueEntry(e))
+const continueEntry = (e: TimeEntry) =>
+  run(timer.continueEntry({ ...e, taskId: e.taskId && tasks.byId.has(e.taskId) ? e.taskId : null }))
 
 const deleting = ref<TimeEntry | null>(null)
 const confirmOpen = ref(false)

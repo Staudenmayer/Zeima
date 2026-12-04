@@ -98,6 +98,7 @@ mod tests {
 
     fn entry(project: Option<&str>, start: i64, end: Option<i64>) -> TimeEntry {
         TimeEntry {
+            task_id: None,
             id: format!("{start}"),
             workspace_id: "w".into(),
             user_id: "u".into(),

@@ -63,6 +63,7 @@ fn project(cost_center_id: Option<&str>) -> ProjectInput {
 
 fn entry(project_id: Option<&str>, start: i64, cost_center_id: Option<&str>) -> EntryInput {
     EntryInput {
+        task_id: None,
         activity_id: common::activity(),
         project_id: project_id.map(Into::into),
         start_at: start,
@@ -130,6 +131,7 @@ async fn entry_cost_center_resolves_explicit_then_project_then_user() {
     // The timer resolves too.
     let TimerState::Running { entry } = core
         .start_timer(StartTimer {
+            task_id: None,
             activity_id: common::activity(),
             project_id: Some(with_default.id.clone()),
             tag_ids: vec![],

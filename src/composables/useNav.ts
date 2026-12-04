@@ -11,6 +11,7 @@ import {
   MapPinned,
   Palmtree,
   Shapes,
+  SquareCheckBig,
   Tags,
 } from '@lucide/vue'
 import { useApprovalsStore } from '@/stores/approvals'
@@ -41,6 +42,7 @@ export function useNav() {
   const flat = computed<NavLeaf[]>(() => [
     { title: t('nav.dashboard'), url: '/', icon: LayoutDashboard },
     { title: t('nav.timesheet'), url: '/timesheet', icon: Clock },
+    { title: t('nav.tasks'), url: '/tasks', icon: SquareCheckBig },
     { title: t('nav.activities'), url: '/activities', icon: Shapes },
     // What a role may not view is not shown (the pages say so, should it be opened anyway).
     ...(workspaces.can('project.read') ? [{ title: t('nav.projects'), url: '/projects', icon: FolderKanban }] : []),

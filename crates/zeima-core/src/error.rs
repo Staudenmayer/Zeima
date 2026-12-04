@@ -6,6 +6,9 @@ pub enum Error {
     Validation { field: String, message: String },
     #[error("{0}")]
     Conflict(String),
+    /// Putting a task in progress while a timer is on something else; the message is the conflict as JSON.
+    #[error("{}", serde_json::to_string(.0).unwrap_or_default())]
+    TimerConflict(Box<crate::model::TimerConflict>),
     #[error("invalid hlc timestamp: {0}")]
     InvalidHlc(String),
     #[error(transparent)]
@@ -32,6 +35,7 @@ impl Error {
             Error::NotFound { .. } => "not_found",
             Error::Validation { .. } => "validation",
             Error::Conflict(_) => "conflict",
+            Error::TimerConflict(_) => "timer_conflict",
             Error::InvalidHlc(_) => "invalid_hlc",
             Error::Json(_) => "json",
             #[cfg(feature = "db")]

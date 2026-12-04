@@ -1062,6 +1062,7 @@ fn zeima_create_entry(p: &mut CurrentPlugin, i: &[Val], o: &mut [Val], u: UserDa
             let fields = namespaced(&ctx.manifest, n.fields)
                 .map_err(|key| extism::Error::msg(format!("'{key}' is not one of the entry_fields")))?;
             let input = EntryInput {
+                task_id: None,
                 activity_id: n.activity_id,
                 project_id: n.project_id,
                 start_at: n.start_at,
@@ -3357,6 +3358,7 @@ mod tests {
                 .unwrap(),
         };
         EntryInput {
+            task_id: None,
             activity_id: Some(activity.id),
             project_id: Some(project.into()),
             start_at: T0,

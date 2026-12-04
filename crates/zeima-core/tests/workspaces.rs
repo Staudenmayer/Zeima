@@ -100,6 +100,7 @@ async fn each_workspace_sees_only_its_own_data() {
         .await
         .unwrap();
     org.create_entry(EntryInput {
+        task_id: None,
         activity_id: Some(activity.id),
         project_id: None,
         start_at: T0,
@@ -138,6 +139,7 @@ async fn scoped_handles_share_settings_and_the_event_stream() {
     org.create_project(project("Shared")).await.unwrap();
     let activity = org.list_activities(false).await.unwrap().remove(0);
     org.create_entry(EntryInput {
+        task_id: None,
         activity_id: Some(activity.id),
         project_id: None,
         start_at: T0,
@@ -168,6 +170,7 @@ async fn removing_an_org_workspace_deletes_its_data_and_leaves_the_personal_one(
         .await
         .unwrap();
     org.create_entry(EntryInput {
+        task_id: None,
         activity_id: Some(activity.id),
         project_id: None,
         start_at: T0,

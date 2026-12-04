@@ -371,6 +371,7 @@ async fn reload_windows(app: &AppHandle) {
             DataKind::Project,
             DataKind::Tag,
             DataKind::Entry,
+            DataKind::Task,
             DataKind::CostCenter,
             // Schedules, absences and their types, holidays, corrections, work settings.
             DataKind::Work,

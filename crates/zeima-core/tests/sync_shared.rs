@@ -135,6 +135,7 @@ async fn shared_rows_carry_their_owner_and_arrive_on_the_other_device() {
         .await
         .unwrap();
     ada.create_entry(EntryInput {
+        task_id: None,
         activity_id: Some(activity.id.clone()),
         project_id: None,
         start_at: T0,

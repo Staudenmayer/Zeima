@@ -5,8 +5,8 @@ use sqlx::{Row, Sqlite, SqliteConnection};
 
 use super::activities::fetch_activity;
 use super::{
-    check_entry_activity, ensure_trackable, fetch_project, fetch_tag, invalidate_entry_days, not_found,
-    resolve_cost_center, soft_delete, validate_entry_tags,
+    check_entry_activity, check_entry_task, ensure_trackable, fetch_project, fetch_tag,
+    invalidate_entry_days, not_found, resolve_cost_center, soft_delete, validate_entry_tags,
 };
 use crate::db::{Core, WriteTx};
 use crate::entry_fields::{self, EntryFieldValue, EntryFields, MAX_FIELDS};
@@ -30,7 +30,7 @@ pub struct DeletedEntry {
 macro_rules! select {
     () => {
         "SELECT e.id, e.workspace_id, e.user_id, e.activity_id, e.project_id, e.start_at, e.end_at,
-    e.tz, e.note, e.billable, e.source, e.source_ref, e.locked, e.cost_center_id,
+    e.tz, e.note, e.billable, e.source, e.source_ref, e.locked, e.cost_center_id, e.task_id,
     e.addon_fields, e.created_at, e.updated_at,
     (SELECT group_concat(et.tag_id) FROM time_entry_tag et
        JOIN tag t ON t.id = et.tag_id AND t.deleted_at IS NULL
@@ -61,6 +61,7 @@ fn from_row(r: &SqliteRow) -> Result<TimeEntry> {
         locked: r.try_get("locked")?,
         tag_ids,
         cost_center_id: r.try_get("cost_center_id")?,
+        task_id: r.try_get("task_id")?,
         addon_fields: r
             .try_get::<Option<String>, _>("addon_fields")?
             .map(|t| entry_fields::from_text(&t))
@@ -335,6 +336,7 @@ impl Core {
                 note: e.note.clone(),
                 billable: Some(patch.billable.unwrap_or(e.billable)),
                 tag_ids,
+                task_id: e.task_id.clone(),
                 addon_fields: None,
             }
             .normalized()?;
@@ -524,6 +526,10 @@ async fn update_in(
         }
     }
     validate_entry_tags(tx.conn(), &ws, input.project_id.as_deref(), &input.tag_ids).await?;
+    // An entry keeps a task it already had, even one that has been deleted since.
+    if existing.task_id != input.task_id {
+        check_entry_task(tx, input.task_id.as_deref()).await?;
+    }
     let cost_center_id = resolve_cost_center(
         tx,
         input.cost_center_id.as_deref(),
@@ -546,6 +552,7 @@ async fn update_in(
         billable,
         tag_ids: input.tag_ids,
         cost_center_id,
+        task_id: input.task_id,
         ..existing
     };
     update_entry_row(tx, entry).await
@@ -581,6 +588,7 @@ pub(crate) async fn new_entry(
         billable_default = project.billable_default;
     }
     validate_entry_tags(tx.conn(), &ws, input.project_id.as_deref(), &input.tag_ids).await?;
+    check_entry_task(tx, input.task_id.as_deref()).await?;
     let cost_center_id = resolve_cost_center(
         tx,
         input.cost_center_id.as_deref(),
@@ -605,6 +613,7 @@ pub(crate) async fn new_entry(
         locked: false,
         tag_ids: input.tag_ids,
         cost_center_id,
+        task_id: input.task_id,
         addon_fields: input.addon_fields.unwrap_or_default(),
         created_at: now,
         updated_at: now,
@@ -615,9 +624,9 @@ pub(crate) async fn insert_entry(tx: &mut WriteTx<'_>, e: &TimeEntry) -> Result<
     let s = tx.stamp();
     let inserted = sqlx::query(
         "INSERT INTO time_entry (id, workspace_id, user_id, activity_id, project_id, start_at, end_at, tz,
-            note, billable, source, source_ref, locked, cost_center_id, addon_fields, created_at, updated_at,
+            note, billable, source, source_ref, locked, cost_center_id, task_id, addon_fields, created_at, updated_at,
             hlc, origin_device)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&e.id)
     .bind(&e.workspace_id)
@@ -633,6 +642,7 @@ pub(crate) async fn insert_entry(tx: &mut WriteTx<'_>, e: &TimeEntry) -> Result<
     .bind(&e.source_ref)
     .bind(e.locked)
     .bind(&e.cost_center_id)
+    .bind(&e.task_id)
     .bind(entry_fields::to_text(&e.addon_fields))
     .bind(e.created_at)
     .bind(e.updated_at)
@@ -677,7 +687,7 @@ async fn write_entry_row(
     e.updated_at = s.now;
     let updated = sqlx::query(
         "UPDATE time_entry SET activity_id = ?, project_id = ?, start_at = ?, end_at = ?, tz = ?, note = ?,
-            billable = ?, locked = ?, cost_center_id = ?, addon_fields = ?, updated_at = ?, hlc = ?, origin_device = ?
+            billable = ?, locked = ?, cost_center_id = ?, task_id = ?, addon_fields = ?, updated_at = ?, hlc = ?, origin_device = ?
          WHERE id = ? AND user_id = ? AND workspace_id = ?",
     )
     .bind(&e.activity_id)
@@ -689,6 +699,7 @@ async fn write_entry_row(
     .bind(e.billable)
     .bind(e.locked)
     .bind(&e.cost_center_id)
+    .bind(&e.task_id)
     .bind(entry_fields::to_text(&e.addon_fields))
     .bind(e.updated_at)
     .bind(&s.hlc)

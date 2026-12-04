@@ -56,6 +56,7 @@ string_enum!(EntrySource {
     Import => "import",
     Addon => "addon",
 });
+string_enum!(TaskStatus { Todo => "todo", Progress => "progress", Paused => "paused", Done => "done" });
 string_enum!(PauseKind {
     Manual => "manual",
     AutoLunch => "auto_lunch",
@@ -202,6 +203,122 @@ pub struct RecentActivity {
     pub tag_ids: Vec<String>,
 }
 
+/// What to do with the timer that is already on something else when a task is put in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictChoice {
+    /// Stop it (its task, if any, is paused) and start the new task.
+    SwitchPausePrevious,
+    /// Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task.
+    SwitchCompletePrevious,
+    /// Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+    /// be in progress, one of them not tracked).
+    StatusOnly,
+}
+
+/// The timer entry in the way of a task being put in progress.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimerConflict {
+    pub entry_id: String,
+    pub activity_name: Option<String>,
+    pub project_name: Option<String>,
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    /// The timer is paused, not running.
+    pub paused: bool,
+}
+
+/// Something to do, optionally tied to a project and an activity; time is tracked against it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub workspace_id: String,
+    pub user_id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub activity_id: Option<String>,
+    pub status: TaskStatus,
+    pub due_date: Option<chrono::NaiveDate>,
+    #[cfg_attr(feature = "specta", specta(type = Option<specta_typescript::Number>))]
+    pub estimate_minutes: Option<i64>,
+    /// People of a shared workspace the task is assigned to (always empty in the personal one).
+    pub assignee_ids: Vec<String>,
+    pub tag_ids: Vec<String>,
+    pub note: String,
+    /// Unix ms; set while the status is `done`.
+    #[cfg_attr(feature = "specta", specta(type = Option<specta_typescript::Number>))]
+    pub completed_at: Option<i64>,
+    #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
+    pub created_at: i64,
+    #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
+    pub updated_at: i64,
+    /// Manual archive state: `None` follows the automatic rule ([`ARCHIVE_AFTER_DAYS`]), `Some(true)` archives at
+    /// any status, `Some(false)` keeps the task visible. Reset to `None` by any status change.
+    #[serde(default)]
+    pub archived_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInput {
+    pub title: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub activity_id: Option<String>,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub due_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(type = Option<specta_typescript::Number>))]
+    pub estimate_minutes: Option<i64>,
+    #[serde(default)]
+    pub assignee_ids: Vec<String>,
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    /// The archive state the user wants (what the task should show as); `None` leaves it as it is. Stored as an
+    /// override only when it differs from the automatic rule, otherwise the override is cleared.
+    #[serde(default)]
+    pub archived_override: Option<bool>,
+}
+
+/// Which tasks to list; unset = all.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskFilter {
+    pub project_ids: Option<Vec<String>>,
+    pub statuses: Option<Vec<TaskStatus>>,
+    pub assigned_to_me: bool,
+    /// Also list archived tasks (done for more than [`ARCHIVE_AFTER_DAYS`] days). Off by default.
+    pub include_archived: bool,
+}
+
+/// A done task is archived once it was completed more than this many days ago.
+pub const ARCHIVE_AFTER_DAYS: i64 = 7;
+
+/// A task with the time tracked on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItem {
+    #[serde(flatten)]
+    pub task: Task,
+    /// Seconds of live linked entries; a running entry counts up to now.
+    #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
+    pub tracked_secs: i64,
+    /// Done for more than [`ARCHIVE_AFTER_DAYS`] days. Derived when listing, never stored: reopening the task
+    /// (which clears `completed_at`) brings it back.
+    pub archived: bool,
+}
+
 /// Kostenstelle: accounting unit time is allocated to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -290,6 +407,10 @@ pub struct TimeEntry {
     pub tag_ids: Vec<String>,
     /// Resolved when the entry is written (see `Core::resolve_cost_center`).
     pub cost_center_id: Option<String>,
+    /// The task this time was tracked for. May name a task this device does not know (or one that was deleted):
+    /// readers treat that as no task.
+    #[serde(default)]
+    pub task_id: Option<String>,
     /// Values of add-ons' entry fields, by `<addon id>/<field key>`.
     #[serde(default)]
     pub addon_fields: EntryFields,
@@ -325,6 +446,9 @@ pub struct EntryInput {
     /// `None` = resolve from the project, then the user's default.
     #[serde(default)]
     pub cost_center_id: Option<String>,
+    /// The task the time is for (must be a live task of the workspace).
+    #[serde(default)]
+    pub task_id: Option<String>,
     /// `None` = keep the entry's fields (none on a new entry).
     #[serde(default)]
     pub addon_fields: Option<EntryFields>,
@@ -392,6 +516,8 @@ pub struct StartTimer {
     pub tag_ids: Vec<String>,
     pub note: String,
     pub billable: Option<bool>,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub addon_fields: Option<EntryFields>,
 }
@@ -650,6 +776,24 @@ impl TagInput {
     }
 }
 
+impl TaskInput {
+    pub fn normalized(mut self) -> Result<Self> {
+        self.title = self.title.trim().to_string();
+        validate_name("title", &self.title)?;
+        self.project_id = trimmed_opt(&self.project_id);
+        self.activity_id = trimmed_opt(&self.activity_id);
+        if matches!(self.estimate_minutes, Some(m) if m <= 0) {
+            return Err(Error::validation("estimateMinutes", "must be greater than zero"));
+        }
+        validate_note(&self.note)?;
+        self.assignee_ids.sort();
+        self.assignee_ids.dedup();
+        self.tag_ids.sort();
+        self.tag_ids.dedup();
+        Ok(self)
+    }
+}
+
 impl ActivityInput {
     pub fn normalized(mut self) -> Result<Self> {
         self.name = self.name.trim().to_string();
@@ -775,6 +919,7 @@ mod tests {
     #[test]
     fn entry_input_checks_range_and_tz() {
         let e = EntryInput {
+            task_id: None,
             activity_id: None,
             project_id: None,
             start_at: 100,
