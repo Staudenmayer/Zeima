@@ -511,8 +511,8 @@ pub async fn timer_start(
 #[tauri::command]
 #[specta::specta]
 pub async fn timer_stop(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerState> {
-    let timer = state.data().stop_timer().await?;
-    changed(&app, &[DataKind::Entry]).await;
+    let timer = state.data().stop_timer_explicit().await?;
+    changed(&app, &[DataKind::Entry, DataKind::Task]).await;
     Ok(timer)
 }
 

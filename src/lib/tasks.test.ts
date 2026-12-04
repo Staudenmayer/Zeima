@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { TaskStatus } from '@/bindings'
-import { BULK_STATUSES, STATUSES, counts, dropTask, entryTaskOptions, hm, isOverdue, matchesProjects, progressPct, sortForBoard, sortForList } from './tasks'
+import { BULK_STATUSES, STATUSES, counts, dropTask, entryTaskOptions, hm, isOverdue, matchesProjects, progressPct, sortForBoard, sortForList, timerTaskId, matchesArchived, hasActiveTaskFilter, archivedPayload } from './tasks'
 
 const t = (id: string, status: TaskStatus, dueDate: string | null = null, projectId: string | null = null) =>
   ({ id, status, dueDate, projectId }) as never
@@ -84,5 +84,37 @@ describe('statuses', () => {
 
   it('sorts the list with paused before done', () => {
     expect(sortForList([t('a', 'done'), t('b', 'paused'), t('c', 'progress')]).map((x: { id: string }) => x.id)).toEqual(['c', 'b', 'a'])
+  })
+})
+
+describe('timerTaskId', () => {
+  const entry = (taskId: string | null) => ({ taskId }) as never
+  it('names the task of a running or paused timer', () => {
+    expect(timerTaskId({ status: 'idle' })).toBeNull()
+    expect(timerTaskId({ status: 'running', entry: entry('a') })).toBe('a')
+    expect(timerTaskId({ status: 'paused', pause: {} as never, resumeEntry: entry('b') })).toBe('b')
+    expect(timerTaskId({ status: 'paused', pause: {} as never, resumeEntry: null })).toBeNull()
+  })
+})
+
+describe('archived filter', () => {
+  it('hides archived tasks unless shown', () => {
+    expect(matchesArchived({ archived: true }, false)).toBe(false)
+    expect(matchesArchived({ archived: true }, true)).toBe(true)
+    expect(matchesArchived({ archived: false }, false)).toBe(true)
+  })
+  it('counts as an active filter only while on', () => {
+    const base = { searching: false, projects: [], statuses: [], list: true, showArchived: false }
+    expect(hasActiveTaskFilter(base)).toBe(false)
+    expect(hasActiveTaskFilter({ ...base, showArchived: true })).toBe(true)
+  })
+})
+
+describe('archivedPayload', () => {
+  it('is sent only when changed', () => {
+    expect(archivedPayload(false, false)).toBeNull()
+    expect(archivedPayload(true, true)).toBeNull()
+    expect(archivedPayload(false, true)).toBe(true)
+    expect(archivedPayload(true, false)).toBe(false)
   })
 })

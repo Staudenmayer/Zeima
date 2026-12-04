@@ -25,17 +25,32 @@ export const commands = {
 /**  Stop it (its task, if any, is paused) and start the new task. */
 "switchPausePrevious" | 
 /**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
-"switchCompletePrevious" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_create", { input, onConflict })),
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_create", { input, onConflict })),
 	taskUpdate: (id: string, input: TaskInput, onConflict: 
 /**  Stop it (its task, if any, is paused) and start the new task. */
 "switchPausePrevious" | 
 /**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
-"switchCompletePrevious" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_update", { id, input, onConflict })),
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_update", { id, input, onConflict })),
 	taskSetStatus: (id: string, status: TaskStatus, onConflict: 
 /**  Stop it (its task, if any, is paused) and start the new task. */
 "switchPausePrevious" | 
 /**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
-"switchCompletePrevious" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_set_status", { id, status, onConflict })),
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly" | null) => typedError<Task, CmdError>(__TAURI_INVOKE("task_set_status", { id, status, onConflict })),
 	taskDelete: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("task_delete", { id })),
 	tagList: () => typedError<Tag[], CmdError>(__TAURI_INVOKE("tag_list")),
 	tagCreate: (input: TagInput) => typedError<Tag, CmdError>(__TAURI_INVOKE("tag_create", { input })),
@@ -777,7 +792,12 @@ export type ConflictChoice =
 /**  Stop it (its task, if any, is paused) and start the new task. */
 "switchPausePrevious" | 
 /**  Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task. */
-"switchCompletePrevious";
+"switchCompletePrevious" | 
+/**
+ *  Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+ *  be in progress, one of them not tracked).
+ */
+"statusOnly";
 
 /**  One field of a conflicting row, ready to show. */
 export type ConflictField = {
@@ -1715,6 +1735,11 @@ export type Task = {
 	completedAt: number | null,
 	createdAt: number,
 	updatedAt: number,
+	/**
+	 *  Manual archive state: `None` follows the automatic rule ([`ARCHIVE_AFTER_DAYS`]), `Some(true)` archives at
+	 *  any status, `Some(false)` keeps the task visible. Reset to `None` by any status change.
+	 */
+	archivedOverride?: boolean | null,
 };
 
 /**  Which tasks to list; unset = all. */
@@ -1722,6 +1747,8 @@ export type TaskFilter = {
 	projectIds?: string[] | null,
 	statuses?: TaskStatus[] | null,
 	assignedToMe?: boolean,
+	/**  Also list archived tasks (done for more than [`ARCHIVE_AFTER_DAYS`] days). Off by default. */
+	includeArchived?: boolean,
 };
 
 export type TaskInput = {
@@ -1734,12 +1761,22 @@ export type TaskInput = {
 	assigneeIds?: string[],
 	tagIds?: string[],
 	note?: string,
+	/**
+	 *  The archive state the user wants (what the task should show as); `None` leaves it as it is. Stored as an
+	 *  override only when it differs from the automatic rule, otherwise the override is cleared.
+	 */
+	archivedOverride?: boolean | null,
 };
 
 /**  A task with the time tracked on it. */
 export type TaskItem = {
 	/**  Seconds of live linked entries; a running entry counts up to now. */
 	trackedSecs: number,
+	/**
+	 *  Done for more than [`ARCHIVE_AFTER_DAYS`] days. Derived when listing, never stored: reopening the task
+	 *  (which clears `completed_at`) brings it back.
+	 */
+	archived: boolean,
 } & Task;
 
 export type TaskStatus = "todo" | "progress" | "paused" | "done";

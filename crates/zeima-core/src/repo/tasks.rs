@@ -5,13 +5,15 @@ use sqlx::{Row, Sqlite};
 use super::activities::fetch_activity;
 use super::{fetch_project, fetch_tag, not_found, soft_delete};
 use crate::db::{Core, Stamp, WriteTx};
-use crate::model::{ConflictChoice, Task, TaskFilter, TaskInput, TaskItem, TaskStatus, TimerConflict};
+use crate::model::{
+    ConflictChoice, Task, TaskFilter, TaskInput, TaskItem, TaskStatus, TimerConflict, ARCHIVE_AFTER_DAYS,
+};
 use crate::{Error, Result};
 
 macro_rules! columns {
     () => {
         "id, workspace_id, user_id, title, project_id, activity_id, status, due_date, estimate_minutes, \
-         assignee_ids_json, tag_ids_json, note, completed_at, created_at, updated_at"
+         assignee_ids_json, tag_ids_json, note, completed_at, created_at, updated_at, archived"
     };
 }
 
@@ -33,6 +35,7 @@ fn from_row(r: &SqliteRow) -> Result<Task> {
         completed_at: r.try_get("completed_at")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
+        archived_override: r.try_get::<Option<i64>, _>("archived")?.map(|v| v != 0),
     })
 }
 
@@ -72,10 +75,17 @@ async fn write_status(tx: &mut WriteTx<'_>, task: Task, status: TaskStatus) -> R
         (TaskStatus::Done, _) => Some(s.now),
         _ => None,
     };
+    // A new status puts the task back under the automatic archive rule.
+    let archived_override = if status == task.status {
+        task.archived_override
+    } else {
+        None
+    };
     let task = Task {
         status,
         completed_at,
         updated_at: s.now,
+        archived_override,
         ..task
     };
     write(tx, &task, &s).await
@@ -87,6 +97,17 @@ pub(crate) async fn pause_if_progress(tx: &mut WriteTx<'_>, task_id: &str) -> Re
     if let Ok(task) = fetch_task(tx.conn(), &ws, task_id).await {
         if task.status == TaskStatus::Progress {
             write_status(tx, task, TaskStatus::Paused).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The user stopped the timer on `task_id`: it is done (a done or deleted task stays as it is).
+pub(crate) async fn complete_task(tx: &mut WriteTx<'_>, task_id: &str) -> Result<()> {
+    let ws = tx.ctx().workspace_id.clone();
+    if let Ok(task) = fetch_task(tx.conn(), &ws, task_id).await {
+        if task.status != TaskStatus::Done {
+            write_status(tx, task, TaskStatus::Done).await?;
         }
     }
     Ok(())
@@ -126,6 +147,19 @@ pub(crate) async fn live_task_id(tx: &mut WriteTx<'_>, task_id: Option<String>) 
     fetch_task(tx.conn(), &ws, &id).await.ok().map(|_| id)
 }
 
+/// The automatic archive rule: done for more than [`ARCHIVE_AFTER_DAYS`] days.
+fn auto_archived(task: &Task, now: i64) -> bool {
+    task.status == TaskStatus::Done
+        && task
+            .completed_at
+            .is_some_and(|c| now - c > ARCHIVE_AFTER_DAYS * 24 * 60 * 60 * 1000)
+}
+
+/// Effective archive state: the manual override, else the automatic rule.
+fn is_archived(task: &Task, now: i64) -> bool {
+    task.archived_override.unwrap_or_else(|| auto_archived(task, now))
+}
+
 impl Core {
     /// Tasks with the time tracked on them. Unset filter fields match everything.
     pub async fn list_tasks(&self, filter: TaskFilter) -> Result<Vec<TaskItem>> {
@@ -161,7 +195,12 @@ impl Core {
             if filter.assigned_to_me && !task.assignee_ids.contains(me) {
                 continue;
             }
+            let archived = is_archived(&task, now);
+            if archived && !filter.include_archived {
+                continue;
+            }
             out.push(TaskItem {
+                archived,
                 tracked_secs: r.try_get("tracked_secs")?,
                 task,
             });
@@ -224,6 +263,7 @@ impl Core {
         on_conflict: Option<ConflictChoice>,
     ) -> Result<Task> {
         let input = input.normalized()?;
+        let archive = input.archived_override;
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
         let existing = fetch_task(tx.conn(), &ws, id).await?;
@@ -239,9 +279,35 @@ impl Core {
         let task = build(Some(existing), input, &tx, &s);
         write(&mut tx, &task, &s).await?;
         tx.commit().await?;
-        if changes_status {
-            return self.set_task_status(id, target, on_conflict).await;
+        let task = if changes_status {
+            self.set_task_status(id, target, on_conflict).await?
+        } else {
+            task
+        };
+        // The wish for the archive state applies after a status change (which resets the override).
+        match archive {
+            Some(want) => self.apply_archived(id, want).await,
+            None => Ok(task),
         }
+    }
+
+    /// Makes the task show as `want`: an override is stored only when that differs from the automatic rule.
+    async fn apply_archived(&self, id: &str, want: bool) -> Result<Task> {
+        let mut tx = self.begin().await?;
+        let ws = tx.ctx().workspace_id.clone();
+        let task = fetch_task(tx.conn(), &ws, id).await?;
+        let archived_override = (want != auto_archived(&task, tx.now())).then_some(want);
+        if archived_override != task.archived_override {
+            let s = tx.stamp();
+            let task = Task {
+                archived_override,
+                updated_at: s.now,
+                ..task
+            };
+            write(&mut tx, &task, &s).await?;
+        }
+        let task = fetch_task(tx.conn(), &ws, id).await?;
+        tx.commit().await?;
         Ok(task)
     }
 
@@ -271,6 +337,26 @@ impl Core {
         match status {
             TaskStatus::Progress => {
                 self.resolve_conflict(id, &timer, on_conflict).await?;
+                let elsewhere = match &timer {
+                    TimerState::Running { entry } => !on_this(&entry.task_id),
+                    TimerState::Paused {
+                        resume_entry: Some(e),
+                        ..
+                    } => !on_this(&e.task_id),
+                    _ => false,
+                };
+                if on_conflict == Some(ConflictChoice::StatusOnly) && elsewhere {
+                    // Only the status: no timer change, so the timer->task sync does not run and nothing is undone.
+                    let mut tx = self.begin().await?;
+                    let ws = tx.ctx().workspace_id.clone();
+                    let task = fetch_task(tx.conn(), &ws, id).await?;
+                    if task.status != TaskStatus::Progress {
+                        write_status(&mut tx, task, TaskStatus::Progress).await?;
+                    }
+                    let task = fetch_task(tx.conn(), &ws, id).await?;
+                    tx.commit().await?;
+                    return Ok(task);
+                }
                 match &timer {
                     TimerState::Running { entry } if on_this(&entry.task_id) => {}
                     TimerState::Paused {
@@ -470,6 +556,7 @@ fn build(existing: Option<Task>, input: TaskInput, tx: &WriteTx<'_>, s: &Stamp) 
         tag_ids: input.tag_ids,
         note: input.note,
         completed_at,
+        archived_override: base.as_ref().and_then(|b| b.archived_override),
         created_at: base.as_ref().map(|b| b.created_at).unwrap_or(s.now),
         updated_at: s.now,
     }
@@ -508,7 +595,7 @@ async fn write(tx: &mut WriteTx<'_>, t: &Task, s: &Stamp) -> Result<()> {
     sqlx::query(
         "UPDATE task SET title = ?, project_id = ?, activity_id = ?, status = ?, due_date = ?,
             estimate_minutes = ?, assignee_ids_json = ?, tag_ids_json = ?, note = ?, completed_at = ?,
-            updated_at = ?, hlc = ?, origin_device = ?
+            archived = ?, updated_at = ?, hlc = ?, origin_device = ?
          WHERE id = ? AND workspace_id = ?",
     )
     .bind(&t.title)
@@ -521,6 +608,7 @@ async fn write(tx: &mut WriteTx<'_>, t: &Task, s: &Stamp) -> Result<()> {
     .bind(serde_json::to_string(&t.tag_ids)?)
     .bind(&t.note)
     .bind(t.completed_at)
+    .bind(t.archived_override)
     .bind(t.updated_at)
     .bind(&s.hlc)
     .bind(&s.device)

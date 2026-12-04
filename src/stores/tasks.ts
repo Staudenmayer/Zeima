@@ -9,7 +9,7 @@ import { withConflict } from '@/lib/taskConflict'
 export type { TaskItem }
 
 export const useTasksStore = defineStore('tasks', () => {
-  /** All live tasks of the workspace. */
+  /** All live tasks of the workspace, archived ones included (they carry `archived`; the page hides them). */
   const all = ref<TaskItem[]>([])
   /** When `all` was read (ms): tracked time of the running entry is counted up to then. */
   const loadedAt = ref(Date.now())
@@ -18,7 +18,7 @@ export const useTasksStore = defineStore('tasks', () => {
 
   async function load() {
     const now = Date.now()
-    all.value = await call(commands.taskList({ projectIds: null, statuses: null, assignedToMe: false }))
+    all.value = await call(commands.taskList({ projectIds: null, statuses: null, assignedToMe: false, includeArchived: true }))
     loadedAt.value = now
   }
 
@@ -33,12 +33,14 @@ export const useTasksStore = defineStore('tasks', () => {
   /** Like `update`, asking in the same way. */
   const updateAsking = async (id: string, input: TaskInput) =>
     !(await withConflict((choice) => update(id, input, choice), askConflict)).cancelled
+  /** Archives or unarchives a task by hand (the backend keeps an override only when it differs from the automatic rule). */
+  const setArchived = (task: TaskItem, archived: boolean) => update(task.id, { ...taskToInput(task), archivedOverride: archived })
   const remove = (id: string) => call(commands.taskDelete(id))
   /** Done ↔ to do, as the checkbox does. */
   const toggleDone = (task: { id: string; status: TaskStatus }) =>
     setStatus(task.id, task.status === 'done' ? 'todo' : 'done')
 
-  return { all, loadedAt, byId, load, create, update, setStatus, setStatusAsking, updateAsking, remove, toggleDone }
+  return { all, loadedAt, byId, load, create, update, setStatus, setStatusAsking, updateAsking, setArchived, remove, toggleDone }
 })
 
 /** The input that stores `task` as it is (for changing single fields). */
@@ -53,5 +55,7 @@ export function taskToInput(t: TaskItem): TaskInput {
     assigneeIds: t.assigneeIds,
     tagIds: t.tagIds,
     note: t.note,
+    // Only sent when the person changes it.
+    archivedOverride: null,
   }
 }

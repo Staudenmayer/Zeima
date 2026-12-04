@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ChevronDown, ListChecks, Trash2, X } from '@lucide/vue'
+import { Archive, ArchiveRestore, ChevronDown, ListChecks, Trash2, X } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
 import type { TaskItem, TaskStatus } from '@/bindings'
@@ -75,6 +75,21 @@ async function bulkStatus(status: TaskStatus) {
   selected.value = new Set()
 }
 
+async function bulkArchive(archived: boolean) {
+  let changed = 0
+  try {
+    for (const task of selectedTasks.value) {
+      await tasks.setArchived(task, archived)
+      changed++
+    }
+  } catch (err) {
+    toast.error(errorMessage(err))
+  }
+  if (changed) toast.success(t('tasks.bulk.updated', changed))
+  selected.value = new Set()
+}
+const anyArchived = computed(() => selectedTasks.value.some((x) => x.archived))
+
 const deleteOpen = ref(false)
 async function bulkDelete() {
   let deleted = 0
@@ -107,7 +122,7 @@ async function toggle(task: TaskItem) {
     <table class="w-full min-w-[1160px] table-fixed text-sm">
       <colgroup>
         <col class="w-8" /><col /><col class="w-[9%]" /><col class="w-[10%]" /><col class="w-[14%]" /><col class="w-[12%]" />
-        <col class="w-[120px]" /><col class="w-[80px]" /><col class="w-[200px]" /><col class="w-10" />
+        <col class="w-[120px]" /><col class="w-[80px]" /><col class="w-[164px]" /><col class="w-[76px]" />
       </colgroup>
       <thead class="text-left text-xs text-muted-foreground">
         <tr class="border-b">
@@ -157,7 +172,7 @@ async function toggle(task: TaskItem) {
           <td class="px-3 py-1.5"><TaskStatusBadge :status="task.status" /></td>
           <td class="whitespace-nowrap px-3 py-1.5"><TaskDue :task="task" /></td>
           <td class="px-3 py-1.5"><TaskTracked :task="task" inline /></td>
-          <td class="px-1 py-0.5" @click.stop><div class="flex justify-end"><TaskStart :task="task" class="size-7" /></div></td>
+          <td class="px-1 py-0.5" @click.stop><div class="flex justify-end"><TaskStart :task="task" compact /></div></td>
         </tr>
       </tbody>
     </table>
@@ -186,6 +201,8 @@ async function toggle(task: TaskItem) {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+          <Button size="sm" variant="outline" @click="bulkArchive(true)"><Archive /> {{ $t('tasks.bulk.archive') }}</Button>
+          <Button v-if="anyArchived" size="sm" variant="outline" @click="bulkArchive(false)"><ArchiveRestore /> {{ $t('tasks.bulk.unarchive') }}</Button>
           <Button size="sm" variant="outline" class="text-destructive" @click="deleteOpen = true"><Trash2 /> {{ $t('common.delete') }}</Button>
           <Button size="icon" variant="ghost" class="size-7" :title="$t('timesheet.bulk.clear')" :aria-label="$t('timesheet.bulk.clear')" @click="selected = new Set()">
             <X />

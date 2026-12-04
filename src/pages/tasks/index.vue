@@ -3,7 +3,7 @@ import { useStorage } from '@vueuse/core'
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
-import { Plus } from '@lucide/vue'
+import { Archive, Plus } from '@lucide/vue'
 import type { TaskItem, TaskStatus } from '@/bindings'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -16,7 +16,7 @@ import TaskDialog from '@/components/tasks/TaskDialog.vue'
 import TaskTimerConflictDialog from '@/components/tasks/TaskTimerConflictDialog.vue'
 import TaskList from '@/components/tasks/TaskList.vue'
 import { errorMessage } from '@/lib/ipc'
-import { STATUSES, counts, matchesProjects, matchesStatuses, statusColor } from '@/lib/tasks'
+import { STATUSES, counts, hasActiveTaskFilter, matchesArchived, matchesProjects, matchesStatuses, statusColor } from '@/lib/tasks'
 import { useProjectsStore } from '@/stores/projects'
 import { useTasksStore } from '@/stores/tasks'
 
@@ -30,6 +30,7 @@ const projects = useProjectsStore()
 const view = useStorage<'list' | 'board'>('tasks.view', 'list')
 const projectFilter = useStorage<(string | null)[]>('tasks.projectFilter', [])
 const statusFilter = useStorage<(string | null)[]>('tasks.statusFilter', [])
+const showArchived = useStorage('tasks.showArchived', false)
 
 const projectOptions = computed<FilterOption[]>(() => [
   ...projects.all.map((p) => ({ value: p.id, label: p.name, color: p.color })),
@@ -40,7 +41,7 @@ const statusOptions = computed<FilterOption[]>(() =>
 )
 
 /** The project-filtered set: what the board shows, and what the counts are of. */
-const inProjects = computed(() => tasks.all.filter((x) => matchesProjects(x, projectFilter.value)))
+const inProjects = computed(() => tasks.all.filter((x) => matchesArchived(x, showArchived.value) && matchesProjects(x, projectFilter.value)))
 const summary = computed(() => counts(inProjects.value))
 const { search, matches, searching } = useTableSearch<TaskItem>([], (x) => [
   x.title,
@@ -50,11 +51,14 @@ const { search, matches, searching } = useTableSearch<TaskItem>([], (x) => [
 /** What the board shows: the project filter and the search. */
 const boardItems = computed(() => inProjects.value.filter(matches))
 const listed = computed(() => boardItems.value.filter((x) => matchesStatuses(x, statusFilter.value)))
-const hasFilter = computed(() => searching.value || projectFilter.value.length > 0 || (view.value === 'list' && statusFilter.value.length > 0))
+const hasFilter = computed(() =>
+  hasActiveTaskFilter({ searching: searching.value, projects: projectFilter.value, statuses: statusFilter.value, list: view.value === 'list', showArchived: showArchived.value }),
+)
 function clearFilter() {
   search.value = ''
   projectFilter.value = []
   statusFilter.value = []
+  showArchived.value = false
 }
 
 const dialogOpen = ref(false)
@@ -90,6 +94,9 @@ const fail = (err: unknown) => toast.error(errorMessage(err))
     </Tabs>
     <MultiFilter v-model="projectFilter" :label="$t('tasks.project')" :options="projectOptions" />
     <MultiFilter v-if="view === 'list'" v-model="statusFilter" :label="$t('tasks.status')" :options="statusOptions" />
+    <Button size="sm" :variant="showArchived ? 'secondary' : 'outline'" class="h-8" :aria-pressed="showArchived" @click="showArchived = !showArchived">
+      <Archive /> {{ $t('tasks.showArchived') }}
+    </Button>
   </TableToolbar>
 
   <TaskList v-if="view === 'list'" :items="listed" @open="openTask" @error="fail" />

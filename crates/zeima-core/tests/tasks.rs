@@ -36,6 +36,7 @@ fn task(title: &str) -> TaskInput {
         assignee_ids: vec![],
         tag_ids: vec![],
         note: String::new(),
+        archived_override: None,
     }
 }
 
@@ -637,6 +638,67 @@ async fn a_timer_on_something_else_is_a_conflict_that_changes_nothing() {
 }
 
 #[tokio::test]
+async fn an_explicit_stop_marks_the_task_done_but_implicit_ones_pause_it() {
+    let (core, clock) = setup().await;
+    let a = with_activity_task(&core, "A", true).await;
+    let b = with_activity_task(&core, "B", true).await;
+
+    // Explicit stop: done, with a completion time.
+    core.start_timer(start(Some(&a.id))).await.unwrap();
+    clock.advance(MIN);
+    core.stop_timer_explicit().await.unwrap();
+    let done = core.get_task(&a.id).await.unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done.completed_at.is_some());
+
+    // Explicit stop of a paused timer: its task is done too.
+    core.start_timer(start(Some(&b.id))).await.unwrap();
+    core.pause_timer().await.unwrap();
+    assert_eq!(status_of(&core, &b.id).await, TaskStatus::Paused);
+    core.stop_timer_explicit().await.unwrap();
+    assert_eq!(status_of(&core, &b.id).await, TaskStatus::Done);
+
+    // Implicit stop and switching: paused.
+    core.set_task_status(&a.id, TaskStatus::Todo, None).await.unwrap();
+    core.start_timer(start(Some(&a.id))).await.unwrap();
+    core.stop_timer().await.unwrap();
+    assert_eq!(status_of(&core, &a.id).await, TaskStatus::Paused);
+    core.start_timer(start(Some(&a.id))).await.unwrap();
+    core.start_timer(start(Some(&b.id))).await.unwrap();
+    assert_eq!(status_of(&core, &a.id).await, TaskStatus::Paused);
+
+    // An entry without a task changes no task.
+    core.start_timer(start(None)).await.unwrap();
+    core.stop_timer_explicit().await.unwrap();
+    assert_eq!(status_of(&core, &a.id).await, TaskStatus::Paused);
+    assert_eq!(status_of(&core, &b.id).await, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn status_only_moves_the_task_and_leaves_the_timer_alone() {
+    let (core, _) = setup().await;
+    let a = with_activity_task(&core, "A", true).await;
+    let b = with_activity_task(&core, "B", true).await;
+    core.set_task_status(&a.id, TaskStatus::Progress, None)
+        .await
+        .unwrap();
+    let before = core.timer_state().await.unwrap();
+
+    let b_now = core
+        .set_task_status(&b.id, TaskStatus::Progress, Some(ConflictChoice::StatusOnly))
+        .await
+        .unwrap();
+    assert_eq!(b_now.status, TaskStatus::Progress);
+    // Two tasks in progress, the timer still on A and unchanged.
+    assert_eq!(status_of(&core, &a.id).await, TaskStatus::Progress);
+    assert_eq!(core.timer_state().await.unwrap(), before);
+    let TimerState::Running { entry } = core.timer_state().await.unwrap() else {
+        panic!("running")
+    };
+    assert_eq!(entry.task_id.as_deref(), Some(a.id.as_str()));
+}
+
+#[tokio::test]
 async fn pausing_the_previous_task_switches() {
     let (core, _) = setup().await;
     let a = with_activity_task(&core, "A", true).await;
@@ -704,4 +766,97 @@ async fn completing_needs_a_previous_task() {
     .await
     .unwrap();
     assert_eq!(status_of(&core, &b.id).await, TaskStatus::Progress);
+}
+
+#[tokio::test]
+async fn done_tasks_are_archived_after_a_week_and_reopening_clears_it() {
+    const DAY: i64 = 24 * 60 * MIN;
+    let (core, clock) = setup().await;
+    let t = core.create_task(task("Old")).await.unwrap();
+    core.set_task_status(&t.id, TaskStatus::Done, None).await.unwrap();
+    let all = TaskFilter {
+        include_archived: true,
+        ..Default::default()
+    };
+
+    clock.advance(6 * DAY);
+    let items = core.list_tasks(TaskFilter::default()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].archived);
+
+    clock.advance(DAY + MIN);
+    assert!(core.list_tasks(TaskFilter::default()).await.unwrap().is_empty());
+    let items = core.list_tasks(all.clone()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].archived);
+
+    // Reopening clears the completion time, so the task is listed again.
+    core.set_task_status(&t.id, TaskStatus::Todo, None).await.unwrap();
+    assert!(core.get_task(&t.id).await.unwrap().completed_at.is_none());
+    let items = core.list_tasks(TaskFilter::default()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].archived);
+}
+
+#[tokio::test]
+async fn manual_archive_overrides_the_automatic_rule() {
+    const DAY: i64 = 24 * 60 * MIN;
+    let (core, clock) = setup().await;
+    let with = |t: &zeima_core::model::Task, want: Option<bool>| TaskInput {
+        title: t.title.clone(),
+        status: t.status,
+        archived_override: want,
+        ..task(&t.title)
+    };
+    // A to do task archived by hand is hidden, and shows as archived when asked for.
+    let t = core.create_task(task("Todo")).await.unwrap();
+    // Rows (new, or from before the migration) have no override.
+    assert_eq!(t.archived_override, None);
+    let t = core.update_task(&t.id, with(&t, Some(true))).await.unwrap();
+    assert_eq!(t.archived_override, Some(true));
+    assert_eq!(visible(&core).await, 0);
+    let all = core
+        .list_tasks(TaskFilter {
+            include_archived: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(all[0].archived);
+
+    // Setting the state the automatic rule gives stores nothing.
+    let t = core.update_task(&t.id, with(&t, Some(false))).await.unwrap();
+    assert_eq!(t.archived_override, None);
+    assert_eq!(visible(&core).await, 1);
+
+    // An old done task kept by hand stays visible.
+    let t = core
+        .update_task(
+            &t.id,
+            TaskInput {
+                status: TaskStatus::Done,
+                ..with(&t, None)
+            },
+        )
+        .await
+        .unwrap();
+    clock.advance(8 * DAY);
+    assert_eq!(visible(&core).await, 0);
+    let t = core.update_task(&t.id, with(&t, Some(false))).await.unwrap();
+    assert_eq!(t.archived_override, Some(false));
+    assert_eq!(visible(&core).await, 1);
+
+    // A status change puts it back under the automatic rule.
+    core.set_task_status(&t.id, TaskStatus::Todo, None).await.unwrap();
+    assert_eq!(core.get_task(&t.id).await.unwrap().archived_override, None);
+    let t = core.update_task(&t.id, with(&t, Some(true))).await.unwrap();
+    assert_eq!(t.archived_override, Some(true));
+    core.set_task_status(&t.id, TaskStatus::Paused, None)
+        .await
+        .unwrap();
+    assert_eq!(core.get_task(&t.id).await.unwrap().archived_override, None);
+}
+
+async fn visible(core: &Core) -> usize {
+    core.list_tasks(TaskFilter::default()).await.unwrap().len()
 }

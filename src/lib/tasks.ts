@@ -1,4 +1,4 @@
-import type { TaskItem, TaskStatus } from '@/bindings'
+import type { TaskItem, TaskStatus, TimerState } from '@/bindings'
 
 export const STATUSES: { value: TaskStatus; color: string }[] = [
   { value: 'todo', color: '#64748b' },
@@ -96,3 +96,27 @@ export async function dropTask(
   }
   return true
 }
+
+/** The task the timer (running, or paused with an entry to resume) is on, if any. */
+export function timerTaskId(state: TimerState): string | null {
+  if (state.status === 'running') return state.entry.taskId ?? null
+  if (state.status === 'paused') return state.resumeEntry?.taskId ?? null
+  return null
+}
+
+/** Archived tasks (done for over a week) are hidden unless asked for. */
+export const matchesArchived = (t: { archived: boolean }, showArchived: boolean) => showArchived || !t.archived
+
+/** Whether anything narrows the Tasks page (for "Clear filters"); the archived toggle counts only while on. */
+export function hasActiveTaskFilter(f: {
+  searching: boolean
+  projects: unknown[]
+  statuses: unknown[]
+  list: boolean
+  showArchived: boolean
+}): boolean {
+  return f.searching || f.projects.length > 0 || (f.list && f.statuses.length > 0) || f.showArchived
+}
+
+/** What the dialog sends for the archive switch: the wanted state only when it differs from the task's, else `null` (unchanged). */
+export const archivedPayload = (current: boolean, wanted: boolean): boolean | null => (wanted === current ? null : wanted)

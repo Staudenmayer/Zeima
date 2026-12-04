@@ -14,7 +14,7 @@ import { useTasksStore } from '@/stores/tasks'
 const task = (over: Partial<TaskItem>): TaskItem => ({
   id: 't1', workspaceId: 'w', userId: 'u', title: 'Write', projectId: 'p1', activityId: 'a1', status: 'todo',
   dueDate: null, estimateMinutes: null, assigneeIds: [], tagIds: [], note: '', completedAt: null,
-  createdAt: 0, updatedAt: 0, trackedSecs: 0, ...over,
+  createdAt: 0, updatedAt: 0, trackedSecs: 0, archived: false, ...over,
 })
 const entry = (over: Partial<TimeEntry> = {}): TimeEntry => ({
   id: 'e1', workspaceId: 'w', userId: 'u', activityId: 'a1', projectId: null, startAt: 1_699_999_980_000,

@@ -195,10 +195,12 @@ function act(action: 'continue' | 'duplicate' | 'split' | 'delete' | 'more') {
           ><Maximize2 /></Button>
         </div>
 
-        <ActivitySelect v-model="activityId" :invalid="activityMissing" />
-        <ProjectSelect v-model="projectId" include-archived />
-        <!-- Start and end each with a date: entries may span several days. -->
+        <!-- One grid, so all labels share a column. Start and end each with a date: entries may span several days. -->
         <div class="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,5.5rem)] items-center gap-x-2 gap-y-1.5">
+          <span class="text-xs text-muted-foreground">{{ $t('entry.activity') }}</span>
+          <div class="col-span-2 min-w-0"><ActivitySelect v-model="activityId" :invalid="activityMissing" /></div>
+          <span class="text-xs text-muted-foreground">{{ $t('entry.project') }}</span>
+          <div class="col-span-2 min-w-0"><ProjectSelect v-model="projectId" include-archived /></div>
           <span class="text-xs text-muted-foreground">{{ $t('entry.start') }}</span>
           <DateInput v-model="date" class="min-w-0" required :aria-label="$t('entry.start')" />
           <TimeInput v-model="start" class="min-w-0" required :aria-label="$t('entry.start')" />

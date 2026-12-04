@@ -19,7 +19,7 @@ const ok = <T>(data: T) => Promise.resolve({ status: 'ok' as const, data })
 const item = (over: Partial<TaskItem> = {}): TaskItem => ({
   id: 't1', workspaceId: 'w', userId: 'u', title: 'Write', projectId: null, activityId: null, status: 'todo',
   dueDate: null, estimateMinutes: null, assigneeIds: [], tagIds: [], note: '', completedAt: null,
-  createdAt: 0, updatedAt: 0, trackedSecs: 0, ...over,
+  createdAt: 0, updatedAt: 0, trackedSecs: 0, archived: false, ...over,
 })
 
 beforeEach(() => {
@@ -32,7 +32,7 @@ describe('tasks store', () => {
     commands.taskList.mockReturnValue(ok([item(), item({ id: 't2' })]))
     const tasks = useTasksStore()
     await tasks.load()
-    expect(commands.taskList).toHaveBeenCalledWith({ projectIds: null, statuses: null, assignedToMe: false })
+    expect(commands.taskList).toHaveBeenCalledWith({ projectIds: null, statuses: null, assignedToMe: false, includeArchived: true })
     expect(tasks.all).toHaveLength(2)
     expect(tasks.byId.get('t2')?.id).toBe('t2')
   })
@@ -53,5 +53,14 @@ describe('tasks store', () => {
 
   it('makes an input out of a task', () => {
     expect(taskToInput(item({ title: 'A', estimateMinutes: 90 }))).toMatchObject({ title: 'A', estimateMinutes: 90, status: 'todo' })
+  })
+
+  it('archives and unarchives by hand through an update with the wanted state', async () => {
+    commands.taskUpdate.mockReturnValue(ok(item()))
+    const tasks = useTasksStore()
+    await tasks.setArchived(item({ id: 't9' }), true)
+    expect(commands.taskUpdate).toHaveBeenLastCalledWith('t9', expect.objectContaining({ archivedOverride: true }), null)
+    await tasks.setArchived(item({ id: 't9', archived: true }), false)
+    expect(commands.taskUpdate).toHaveBeenLastCalledWith('t9', expect.objectContaining({ archivedOverride: false }), null)
   })
 })

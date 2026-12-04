@@ -9,8 +9,8 @@ use sqlx::{Row, Sqlite};
 use crate::db::{Core, WriteTx};
 use crate::model::{EntryInput, EntrySource, Pause, PauseKind, Project, StartTimer, TimerState};
 use crate::repo::{
-    check_entry_activity, fetch_entry, fetch_running, insert_entry, live_task_id, mark_started, new_entry,
-    pause_if_progress, update_entry_row,
+    check_entry_activity, complete_task, fetch_entry, fetch_running, insert_entry, live_task_id,
+    mark_started, new_entry, pause_if_progress, update_entry_row,
 };
 use crate::{Error, Result};
 
@@ -211,22 +211,44 @@ impl Core {
     pub async fn start_timer(&self, start: StartTimer) -> Result<TimerState> {
         let mut tx = self.begin().await?;
         check_entry_activity(&mut tx, start.activity_id.as_deref(), None).await?;
-        stop_running(&mut tx).await?;
+        stop_running(&mut tx, false).await?;
         close_pause(&mut tx).await?;
         start_entry(&mut tx, start).await?;
         tx.commit().await?;
         self.timer_state().await
     }
 
+    /// Stops tracking as an implicit side effect (idle stop, switching to another timer): the entry's task is
+    /// paused, not finished.
     pub async fn stop_timer(&self) -> Result<TimerState> {
+        self.stop_timer_inner(false).await
+    }
+
+    /// Stops tracking because the user asked to: the entry's task (running, or the one of a paused timer) is
+    /// done, unless it already is or no longer exists.
+    pub async fn stop_timer_explicit(&self) -> Result<TimerState> {
+        self.stop_timer_inner(true).await
+    }
+
+    async fn stop_timer_inner(&self, complete: bool) -> Result<TimerState> {
+        let paused_task = match self.timer_state().await? {
+            TimerState::Paused {
+                resume_entry: Some(e),
+                ..
+            } => e.task_id,
+            _ => None,
+        };
         // A policy may ask for a project or tags before the entry is finished.
         if let TimerState::Running { entry } = self.timer_state().await? {
             self.check_entry_policy(entry.project_id.as_deref(), entry.tag_ids.len())
                 .await?;
         }
         let mut tx = self.begin().await?;
-        stop_running(&mut tx).await?;
+        stop_running(&mut tx, complete).await?;
         close_pause(&mut tx).await?;
+        if let (true, Some(task_id)) = (complete, &paused_task) {
+            complete_task(&mut tx, task_id).await?;
+        }
         tx.commit().await?;
         self.timer_state().await
     }
@@ -234,7 +256,7 @@ impl Core {
     /// Stops the running entry and opens a pause that remembers it.
     pub async fn pause_timer(&self) -> Result<TimerState> {
         let mut tx = self.begin().await?;
-        let Some(stopped) = stop_running(&mut tx).await? else {
+        let Some(stopped) = stop_running(&mut tx, false).await? else {
             return Err(Error::Conflict("Nothing is being tracked.".into()));
         };
         let s = tx.stamp();
@@ -334,7 +356,7 @@ impl Core {
 }
 
 /// Ends the running entry at `now`. Returns its id.
-async fn stop_running(tx: &mut WriteTx<'_>) -> Result<Option<String>> {
+async fn stop_running(tx: &mut WriteTx<'_>, complete: bool) -> Result<Option<String>> {
     let user = tx.ctx().user_id.clone();
     let ws = tx.ctx().workspace_id.clone();
     let Some(entry) = fetch_running(tx.conn(), &ws, &user).await? else {
@@ -351,7 +373,11 @@ async fn stop_running(tx: &mut WriteTx<'_>) -> Result<Option<String>> {
     )
     .await?;
     if let Some(task_id) = &stopped.task_id {
-        pause_if_progress(tx, task_id).await?;
+        if complete {
+            complete_task(tx, task_id).await?;
+        } else {
+            pause_if_progress(tx, task_id).await?;
+        }
     }
     tx.emit(crate::events::DomainEvent::EntryStopped { entry: stopped });
     Ok(Some(id))

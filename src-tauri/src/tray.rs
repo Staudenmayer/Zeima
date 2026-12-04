@@ -463,7 +463,7 @@ async fn handle_async(app: &AppHandle, id: &str) -> zeima_core::Result<()> {
             return Ok(());
         }
         "stop" => {
-            core.stop_timer().await?;
+            core.stop_timer_explicit().await?;
         }
         "pause" => {
             core.pause_timer().await?;

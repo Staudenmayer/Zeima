@@ -31,6 +31,12 @@ describe('timer conflict flow', () => {
     expect(run.mock.calls.map((c) => c[0])).toEqual([null, 'switchCompletePrevious'])
   })
 
+  it('retries with statusOnly', async () => {
+    const run = vi.fn().mockRejectedValueOnce(conflictError()).mockResolvedValueOnce('done')
+    expect(await withConflict(run, vi.fn().mockResolvedValue('statusOnly'))).toEqual({ cancelled: false, value: 'done' })
+    expect(run.mock.calls.map((c) => c[0])).toEqual([null, 'statusOnly'])
+  })
+
   it('changes nothing when cancelled', async () => {
     const run = vi.fn().mockRejectedValue(conflictError())
     expect(await withConflict(run, vi.fn().mockResolvedValue(null))).toEqual({ cancelled: true })

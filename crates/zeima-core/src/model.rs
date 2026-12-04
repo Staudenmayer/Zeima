@@ -212,6 +212,9 @@ pub enum ConflictChoice {
     SwitchPausePrevious,
     /// Like [`ConflictChoice::SwitchPausePrevious`], and its task is done. Only for an entry with a task.
     SwitchCompletePrevious,
+    /// Only set the task's status: the timer, its entry and every other task stay as they are (so two tasks can
+    /// be in progress, one of them not tracked).
+    StatusOnly,
 }
 
 /// The timer entry in the way of a task being put in progress.
@@ -253,6 +256,10 @@ pub struct Task {
     pub created_at: i64,
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
     pub updated_at: i64,
+    /// Manual archive state: `None` follows the automatic rule ([`ARCHIVE_AFTER_DAYS`]), `Some(true)` archives at
+    /// any status, `Some(false)` keeps the task visible. Reset to `None` by any status change.
+    #[serde(default)]
+    pub archived_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +283,10 @@ pub struct TaskInput {
     pub tag_ids: Vec<String>,
     #[serde(default)]
     pub note: String,
+    /// The archive state the user wants (what the task should show as); `None` leaves it as it is. Stored as an
+    /// override only when it differs from the automatic rule, otherwise the override is cleared.
+    #[serde(default)]
+    pub archived_override: Option<bool>,
 }
 
 /// Which tasks to list; unset = all.
@@ -286,7 +297,12 @@ pub struct TaskFilter {
     pub project_ids: Option<Vec<String>>,
     pub statuses: Option<Vec<TaskStatus>>,
     pub assigned_to_me: bool,
+    /// Also list archived tasks (done for more than [`ARCHIVE_AFTER_DAYS`] days). Off by default.
+    pub include_archived: bool,
 }
+
+/// A done task is archived once it was completed more than this many days ago.
+pub const ARCHIVE_AFTER_DAYS: i64 = 7;
 
 /// A task with the time tracked on it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +314,9 @@ pub struct TaskItem {
     /// Seconds of live linked entries; a running entry counts up to now.
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
     pub tracked_secs: i64,
+    /// Done for more than [`ARCHIVE_AFTER_DAYS`] days. Derived when listing, never stored: reopening the task
+    /// (which clears `completed_at`) brings it back.
+    pub archived: bool,
 }
 
 /// Kostenstelle: accounting unit time is allocated to.

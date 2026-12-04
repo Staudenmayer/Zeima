@@ -28,8 +28,15 @@ const open = computed({
         <DialogDescription>{{ $t('tasks.conflict.body', { what }) }}</DialogDescription>
       </DialogHeader>
       <DialogFooter class="sm:flex-col sm:space-x-0">
-        <Button @click="pendingConflict?.resolve('switchPausePrevious')">{{ $t('tasks.conflict.pause') }}</Button>
+        <Button class="h-auto flex-col items-start gap-0.5 whitespace-normal text-left" @click="pendingConflict?.resolve('switchPausePrevious')">
+          <span>{{ $t('tasks.conflict.start') }}</span>
+          <span class="text-xs font-normal opacity-80">{{ $t('tasks.conflict.startHint') }}</span>
+        </Button>
         <Button v-if="conflict?.taskId" variant="outline" @click="pendingConflict?.resolve('switchCompletePrevious')">{{ $t('tasks.conflict.complete') }}</Button>
+        <Button variant="outline" class="h-auto flex-col items-start gap-0.5 whitespace-normal text-left" @click="pendingConflict?.resolve('statusOnly')">
+          <span>{{ $t('tasks.conflict.statusOnly') }}</span>
+          <span class="text-xs font-normal text-muted-foreground">{{ $t('tasks.conflict.statusOnlyHint') }}</span>
+        </Button>
         <Button variant="ghost" @click="pendingConflict?.resolve(null)">{{ $t('common.cancel') }}</Button>
       </DialogFooter>
     </DialogContent>

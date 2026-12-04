@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Plus } from '@lucide/vue'
 import type { TaskItem, TaskStatus } from '@/bindings'
 import { Button } from '@/components/ui/button'
+import { pointAnchor, type Anchor } from '@/lib/anchor'
 import { useLiveTracked } from '@/composables/useLiveTracked'
 import { STATUSES, dropTask, overEstimate, progressPct, sortForBoard, statusColor } from '@/lib/tasks'
 import { useTasksStore } from '@/stores/tasks'
+import TaskPopover from './TaskPopover.vue'
 import TaskDue from './TaskDue.vue'
 import TaskStart from './TaskStart.vue'
 import TaskTitle from './TaskTitle.vue'
@@ -61,10 +63,39 @@ async function run(action: () => Promise<unknown>) {
   }
 }
 const move = (task: TaskItem, by: -1 | 1) => run(() => tasks.setStatusAsking(task.id, STATUSES[STATUSES.findIndex((s) => s.value === task.status) + by]!.value))
+
+// Clicking a card edits it in a popover next to it, like a block of the timesheet calendar. A drag starts with
+// `dragstart`, and the browser sends no click after it, so a drag never opens it.
+const POPOVER_ROOM_PX = 320
+const JUST_CLOSED_MS = 250
+const popoverOpen = ref(false)
+const popoverId = ref<string | null>(null)
+/** The current version of the task (it reloads after saves). */
+const popoverTask = computed(() => props.items.find((t) => t.id === popoverId.value) ?? null)
+const popoverAnchor = shallowRef<Anchor | null>(null)
+let closed = { id: null as string | null, at: 0 }
+watch(popoverOpen, (isOpen) => {
+  if (!isOpen && popoverId.value) closed = { id: popoverId.value, at: Date.now() }
+})
+function onCardClick(task: TaskItem, event: MouseEvent) {
+  // The click that closed it (an outside click on this card) must not reopen it at once.
+  if (closed.id === task.id && Date.now() - closed.at < JUST_CLOSED_MS) return
+  if (popoverOpen.value && popoverId.value === task.id) {
+    popoverOpen.value = false
+    return
+  }
+  const el = event.currentTarget as HTMLElement
+  const rect = el.getBoundingClientRect()
+  // Keyboard activation has no pointer position: use the card's top.
+  const pointer = event.detail !== 0
+  popoverId.value = task.id
+  popoverAnchor.value = pointAnchor(el, pointer ? event.clientY : rect.top, pointer && rect.width > POPOVER_ROOM_PX ? event.clientX : undefined)
+  popoverOpen.value = true
+}
 </script>
 
 <template>
-  <div class="grid h-full min-h-0 gap-4 overflow-x-auto" style="grid-template-columns: repeat(4, minmax(240px, 1fr))">
+  <div data-task-board class="grid h-full min-h-0 gap-4 overflow-x-auto" style="grid-template-columns: repeat(4, minmax(240px, 1fr))">
     <section
       v-for="col in columns"
       :key="col.value"
@@ -96,9 +127,10 @@ const move = (task: TaskItem, by: -1 | 1) => run(() => tasks.setStatusAsking(tas
         draggable="true"
         @dragstart="onDragStart($event, task)"
         @dragend="onDragEnd"
+        @click="onCardClick(task, $event)"
       >
         <div class="flex items-start gap-2">
-          <TaskTitle class="flex-1" :task="task" @open="emit('open', task)" />
+          <TaskTitle class="flex-1" :task="task" />
           <TaskStart class="flex-none" :task="task" />
         </div>
         <p v-if="task.note.trim()" class="line-clamp-2 whitespace-pre-line text-xs text-muted-foreground">{{ task.note }}</p>
@@ -141,4 +173,5 @@ const move = (task: TaskItem, by: -1 | 1) => run(() => tasks.setStatusAsking(tas
       </article>
     </section>
   </div>
+  <TaskPopover v-model:open="popoverOpen" :task="popoverTask" :reference="popoverAnchor" @more="emit('open', $event)" />
 </template>

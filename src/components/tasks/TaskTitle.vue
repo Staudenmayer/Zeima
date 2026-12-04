@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { Archive } from '@lucide/vue'
 import type { TaskItem } from '@/bindings'
 import { useProjectsStore } from '@/stores/projects'
 import { useTagsStore } from '@/stores/tags'
@@ -23,12 +24,13 @@ const hasTags = computed(() => props.task.tagIds.some((id) => tags.byId.has(id))
       :class="task.status === 'done' ? 'text-muted-foreground line-through' : ''"
       @click="emit('open')"
     >{{ task.title }}</button>
-    <div v-if="project || hasTags" class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+    <div v-if="project || hasTags || task.archived" class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
       <span v-if="project" class="inline-flex min-w-0 items-center gap-1.5">
         <span class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: project.color }" />
         <span class="truncate">{{ project.name }}</span>
       </span>
       <TagList v-if="hasTags" :ids="task.tagIds" />
+      <span v-if="task.archived" class="inline-flex items-center gap-1"><Archive class="size-3" />{{ $t('tasks.archived') }}</span>
     </div>
   </div>
 </template>
