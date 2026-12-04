@@ -345,11 +345,11 @@ pub(crate) async fn serve_connection_with<S, B, G>(
             return;
         }
     };
-    let name = svc
+    let (name, client_kind) = svc
         .core
         .ai_integration(&integration_id)
         .await
-        .map(|i| super::approvals::clean(&i.name, 80))
+        .map(|i| (super::approvals::clean(&i.name, 80), i.client))
         .unwrap_or_default();
     reply(&mut write, &format!("OK {name}")).await;
     let _ = svc.core.ai_integration_touch(&integration_id).await;
@@ -374,6 +374,8 @@ pub(crate) async fn serve_connection_with<S, B, G>(
             svc.gate.clone(),
             ConnCtx {
                 integration_id: integration_id.clone(),
+                integration_name: name.clone(),
+                client_kind,
             },
         ),
         calls: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),

@@ -27,8 +27,11 @@ pub mod tools;
 pub mod types;
 
 pub use backend::Backend;
-pub use category::{decide, AlwaysAllowRefused, Category, Decision, Policy};
+pub use category::{
+    decide, decide_all, readable, Category, Decision, Perm, Policy, PolicyMatrix, PolicyPreset, Resource,
+    ResourcePolicy, ResourceSet,
+};
 pub use error::{ToolError, ToolErrorKind};
 pub use gate::{AuditOutcome, DenyReason, Gate, GateOutcome, OpDetail, PendingOp};
-pub use server::{ConnCtx, ZeimaServer};
+pub use server::{ConnCtx, Redact, ZeimaServer, ORG_REFUSED};
 pub use tools::{registry, spec, ToolSpec};

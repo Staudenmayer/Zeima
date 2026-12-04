@@ -4,6 +4,7 @@ import { Bot, Plus, TriangleAlert } from '@lucide/vue'
 import { commands, events, type AiIntegrationView, type CreatedIntegration, type McpStatus } from '@/bindings'
 import { Button } from '@/components/ui/button'
 import AiIntegrationCard from '@/components/time/AiIntegrationCard.vue'
+import AiActivityLog from '@/components/time/AiActivityLog.vue'
 import AiSetupDialog from '@/components/time/AiSetupDialog.vue'
 import EmptyState from '@/components/time/EmptyState.vue'
 import PageHeader from '@/components/time/PageHeader.vue'
@@ -30,13 +31,16 @@ async function load() {
 
 const setupOpen = ref(false)
 const seed = ref<CreatedIntegration | null>(null)
+const regenerating = ref(false)
 function add() {
   seed.value = null
+  regenerating.value = false
   setupOpen.value = true
 }
-/** A new token for an existing integration: shown in the same setup dialog, once. */
-function rotated(integration: AiIntegrationView, token: string) {
+/** A regenerated token: the same setup dialog as for a new client, with the command that updates the existing one. */
+function regenerated(integration: AiIntegrationView, token: string) {
   seed.value = { integration, token }
+  regenerating.value = true
   setupOpen.value = true
 }
 
@@ -51,9 +55,9 @@ onScopeDispose(() => void unlisten.then((fn) => fn()))
   </PageHeader>
   <SettingsNav />
 
-  <div class="grid max-w-3xl gap-4">
+  <div class="grid w-full gap-4">
     <p class="text-sm text-muted-foreground">{{ $t('settings.ai.intro') }}</p>
-    <div class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm" data-testid="read-warning">
+    <div class="flex w-full items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm" data-testid="read-warning">
       <TriangleAlert class="mt-0.5 size-4 shrink-0 text-amber-600" />
       <p>{{ $t('settings.ai.warning') }}</p>
     </div>
@@ -61,8 +65,9 @@ onScopeDispose(() => void unlisten.then((fn) => fn()))
     <EmptyState v-else-if="!integrations.length" :icon="Bot" :text="$t('settings.ai.empty')">
       <Button @click="add"><Plus /> {{ $t('settings.ai.add') }}</Button>
     </EmptyState>
-    <AiIntegrationCard v-for="i in integrations" :key="i.id" :integration="i" @changed="load" @rotated="(token) => rotated(i, token)" />
+    <AiIntegrationCard v-for="i in integrations" :key="i.id" :integration="i" @changed="load" @regenerated="(token) => regenerated(i, token)" />
+    <AiActivityLog />
   </div>
 
-  <AiSetupDialog v-model:open="setupOpen" :status="status" :seed="seed" @changed="load" />
+  <AiSetupDialog v-model:open="setupOpen" :status="status" :seed="seed" :regenerate="regenerating" @changed="load" />
 </template>

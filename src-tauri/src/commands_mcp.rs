@@ -3,11 +3,11 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
-use zeima_core::AiAuditRow;
-use zeima_mcp::{Decision, Policy};
+use zeima_core::{AiAuditClient, AiAuditFilter, AiAuditRow};
+use zeima_mcp::{PolicyMatrix, PolicyPreset, Resource};
 
 use crate::commands::{CmdError, CmdResult};
-use crate::mcp::approvals::{decision_str, policy_of, AnswerError, ApprovalAnswer, ApprovalRequest};
+use crate::mcp::approvals::{cells_of, legacy_of, policy_of, AnswerError, ApprovalAnswer, ApprovalRequest};
 use crate::mcp::{listener, Mcp};
 use crate::state::AppState;
 
@@ -28,8 +28,10 @@ pub struct AiIntegrationView {
     pub name: String,
     /// `claude_desktop`, `claude_code`, `codex`, `gemini_cli`, `vscode`, `cursor` or `custom`.
     pub client: String,
-    pub policy: Policy,
-    pub always_allow_write: bool,
+    /// One cell per resource (what the client may read, change and delete; "always allowed" per cell).
+    pub policy: PolicyMatrix,
+    /// The preset the matrix equals (the "always allowed" flags do not count), `None` when it is custom.
+    pub preset: Option<PolicyPreset>,
     #[specta(type = specta_typescript::Number)]
     pub created_at: i64,
     #[specta(type = Option<specta_typescript::Number>)]
@@ -62,24 +64,18 @@ pub struct McpStatus {
 }
 
 fn view(i: zeima_core::AiIntegration, connected: &[String]) -> AiIntegrationView {
+    let policy = policy_of(&i);
     AiIntegrationView {
         connected: connected.contains(&i.id),
-        policy: policy_stored(&i),
+        preset: policy.matches_preset(),
+        policy,
         id: i.id,
         name: i.name,
         client: i.client,
-        always_allow_write: i.always_allow_write,
         created_at: i.created_at,
         last_used_at: i.last_used_at,
         revoked_at: i.revoked_at,
     }
-}
-
-/// The three stored decisions (without the "always allow" effect, which the flag shows).
-fn policy_stored(i: &zeima_core::AiIntegration) -> Policy {
-    let mut plain = i.clone();
-    plain.always_allow_write = false;
-    policy_of(&plain)
 }
 
 fn parse_client(client: &str) -> CmdResult<&'static str> {
@@ -119,7 +115,7 @@ pub async fn mcp_integration_list(
         .collect())
 }
 
-/// Creates an integration with the default policy (read allow, write ask, delete ask) and a new token.
+/// Creates an integration with the default policy ("Full access with approval") and a new token.
 #[tauri::command]
 #[specta::specta]
 pub async fn mcp_integration_create(
@@ -139,9 +135,16 @@ pub async fn mcp_integration_create(
         })
         .unwrap_or_default();
     let token = listener::new_token();
+    let policy = PolicyMatrix::default();
     let created = state
         .core
-        .ai_integration_create(client, &name, &listener::token_hash(&token))
+        .ai_integration_create(
+            client,
+            &name,
+            &listener::token_hash(&token),
+            &cells_of(&policy),
+            legacy_of(&policy),
+        )
         .await?;
     mcp.host.refresh().await;
     Ok(CreatedIntegration {
@@ -156,24 +159,57 @@ pub async fn mcp_integration_rename(state: State<'_, AppState>, id: String, name
     Ok(state.core.ai_integration_rename(&id, &name).await?)
 }
 
+/// Replaces the matrix (normalized: a missing resource is all deny, an action a resource lacks is deny). An
+/// "always allowed" flag stays only where it was set and the write decision did not change.
 #[tauri::command]
 #[specta::specta]
 pub async fn mcp_integration_set_policy(
     state: State<'_, AppState>,
     id: String,
-    policy: Policy,
+    policy: PolicyMatrix,
 ) -> CmdResult<()> {
-    let d = |x: Decision| decision_str(x);
+    let policy = PolicyMatrix::from_cells(policy.cells);
     Ok(state
         .core
-        .ai_integration_set_policy(&id, d(policy.read), d(policy.write), d(policy.delete))
+        .ai_policy_set(&id, &cells_of(&policy), legacy_of(&policy))
         .await?)
 }
 
-/// Replaces the token (the old one stops working, open connections close) and returns the new one, once.
+/// Applies one of the presets and clears every "always allowed".
 #[tauri::command]
 #[specta::specta]
-pub async fn mcp_integration_rotate_token(
+pub async fn mcp_integration_apply_preset(
+    state: State<'_, AppState>,
+    id: String,
+    preset: PolicyPreset,
+) -> CmdResult<()> {
+    let policy = PolicyMatrix::preset(preset);
+    Ok(state
+        .core
+        .ai_policy_set(&id, &cells_of(&policy), legacy_of(&policy))
+        .await?)
+}
+
+/// Takes "always allow" back for one resource: its writes are asked again.
+#[tauri::command]
+#[specta::specta]
+pub async fn mcp_integration_reset_always_allow(
+    state: State<'_, AppState>,
+    id: String,
+    resource: Resource,
+) -> CmdResult<()> {
+    Ok(state
+        .core
+        .ai_policy_reset_always_allow(&id, resource.as_str())
+        .await?)
+}
+
+/// Regenerates the token: the old one stops working at once (open connections close, pending prompts are dropped,
+/// the generation is bumped) and the new one is returned, once. Also re-activates a legacy revoked integration. The
+/// app then shows the command that updates the AI client.
+#[tauri::command]
+#[specta::specta]
+pub async fn mcp_integration_regenerate(
     state: State<'_, AppState>,
     mcp: State<'_, Mcp>,
     id: String,
@@ -189,33 +225,70 @@ pub async fn mcp_integration_rotate_token(
     Ok(token)
 }
 
-/// The integration's token stops working at once; open connections close and pending prompts are dropped.
+/// Removes the integration: the client loses access at once (the row goes, so its token matches nothing; open
+/// connections close, pending prompts are dropped). Its activity log stays (rows keep the name and kind). The
+/// client's own configuration is not touched.
 #[tauri::command]
 #[specta::specta]
-pub async fn mcp_integration_revoke(
+pub async fn mcp_integration_delete(
     state: State<'_, AppState>,
     mcp: State<'_, Mcp>,
     id: String,
 ) -> CmdResult<()> {
-    state.core.ai_integration_revoke(&id).await?;
+    state.core.ai_integration_delete(&id).await?;
     mcp.host.conns().close_integration(&id);
     mcp.gate.withdraw_integration(&id);
     mcp.host.refresh().await;
     Ok(())
 }
 
+fn audit_filter<'a>(integration_id: &'a Option<String>, outcome: &'a Option<String>) -> AiAuditFilter<'a> {
+    AiAuditFilter {
+        integration_id: integration_id.as_deref().filter(|s| !s.is_empty()),
+        outcome: outcome.as_deref().filter(|s| !s.is_empty()),
+    }
+}
+
+/// The global activity log, newest first, optionally of one client and/or one outcome. Rows of deleted clients
+/// are included (`integrationExists` is false).
 #[tauri::command]
 #[specta::specta]
 pub async fn mcp_audit_list(
     state: State<'_, AppState>,
     integration_id: Option<String>,
+    outcome: Option<String>,
     before: Option<f64>,
+    before_id: Option<String>,
     limit: u32,
 ) -> CmdResult<Vec<AiAuditRow>> {
+    // `before` and `before_id` are the `ts` and `id` of the last row of the previous page: rows written in the
+    // same millisecond must not fall between two pages.
+    let cursor = before.map(|b| (b as i64, before_id.as_deref().unwrap_or("")));
     Ok(state
         .core
-        .ai_audit_list(integration_id.as_deref(), before.map(|b| b as i64), limit)
+        .ai_audit_filtered(&audit_filter(&integration_id, &outcome), cursor, limit)
         .await?)
+}
+
+/// Rows of the activity log matching the filter (merged reads and denials count once).
+#[tauri::command]
+#[specta::specta]
+pub async fn mcp_audit_count(
+    state: State<'_, AppState>,
+    integration_id: Option<String>,
+    outcome: Option<String>,
+) -> CmdResult<f64> {
+    Ok(state
+        .core
+        .ai_audit_count(&audit_filter(&integration_id, &outcome))
+        .await? as f64)
+}
+
+/// The clients that appear in the log, deleted ones included (for the filter).
+#[tauri::command]
+#[specta::specta]
+pub async fn mcp_audit_clients(state: State<'_, AppState>) -> CmdResult<Vec<AiAuditClient>> {
+    Ok(state.core.ai_audit_clients().await?)
 }
 
 /// The requests waiting for an answer, oldest first (the one on screen is the first).
@@ -370,12 +443,14 @@ mod tests {
         let f = fixture().await;
         let core = &f.host.state.core;
         let (ta, tb) = (listener::new_token(), listener::new_token());
+        let p = PolicyMatrix::default();
+        let (cells, legacy) = (cells_of(&p), legacy_of(&p));
         let a = core
-            .ai_integration_create("gemini_cli", "A", &listener::token_hash(&ta))
+            .ai_integration_create("gemini_cli", "A", &listener::token_hash(&ta), &cells, legacy)
             .await
             .unwrap();
         let b = core
-            .ai_integration_create("gemini_cli", "B", &listener::token_hash(&tb))
+            .ai_integration_create("gemini_cli", "B", &listener::token_hash(&tb), &cells, legacy)
             .await
             .unwrap();
         let denied = |r: CmdResult<_>| matches!(r, Err(e) if e.code == "not_found");
@@ -386,7 +461,7 @@ mod tests {
         ) -> CmdResult<Result<crate::mcp::clientconfig::Plan, &'static str>> {
             client_plan(&f.host.state, "/e", "gemini_cli", id, t).await
         }
-        // An invented token, another integration's token, and a token that was rotated away.
+        // An invented token, another integration's token, and a token that was regenerated away.
         assert!(denied(plan(&f, &a.id, "zmcp_made_up").await));
         assert!(denied(plan(&f, &a.id, &tb).await));
         core.ai_integration_set_token(&a.id, &listener::token_hash(&listener::new_token()))

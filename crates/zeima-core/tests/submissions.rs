@@ -924,3 +924,74 @@ async fn a_room_is_booked_by_one_meeting_at_a_time() {
         .await
         .is_ok());
 }
+
+#[tokio::test]
+async fn a_task_update_whose_timer_stop_is_refused_by_policy_writes_nothing() {
+    use zeima_core::model::{StartTimer, TaskInput, TaskStatus};
+    use zeima_core::policy::PolicySettings;
+    let (_, ada, _) = setup().await;
+    let activity = ada
+        .create_activity(zeima_core::model::ActivityInput {
+            name: "Work".into(),
+            color: "#111111".into(),
+            archived: false,
+        })
+        .await
+        .unwrap()
+        .id;
+    let task = ada
+        .create_task(TaskInput {
+            title: "Old title".into(),
+            project_id: None,
+            activity_id: None,
+            status: TaskStatus::Todo,
+            due_date: None,
+            estimate_minutes: None,
+            assignee_ids: vec![],
+            tag_ids: vec![],
+            note: String::new(),
+            archived_override: None,
+        })
+        .await
+        .unwrap();
+    ada.start_timer(StartTimer {
+        activity_id: Some(activity),
+        project_id: None,
+        tag_ids: vec![],
+        note: String::new(),
+        billable: None,
+        task_id: Some(task.id.clone()),
+        addon_fields: None,
+    })
+    .await
+    .unwrap();
+    ada.save_policy(
+        None,
+        PolicySettings {
+            require_project: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let before = ada.get_task(&task.id).await.unwrap();
+    let rename_and_complete = TaskInput {
+        title: "New title".into(),
+        project_id: None,
+        activity_id: None,
+        status: TaskStatus::Done,
+        due_date: None,
+        estimate_minutes: None,
+        assignee_ids: vec![],
+        tag_ids: vec![],
+        note: "changed".into(),
+        archived_override: None,
+    };
+    let err = ada
+        .update_task_expecting(&task.id, rename_and_complete, None, Some(before.updated_at))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation { .. }), "{err}");
+    let after = ada.get_task(&task.id).await.unwrap();
+    assert_eq!(after, before, "no field, status or stamp changed");
+}

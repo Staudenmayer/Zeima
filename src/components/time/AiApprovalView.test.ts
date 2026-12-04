@@ -23,6 +23,8 @@ const request = (over: Partial<ApprovalRequest> = {}): ApprovalRequest => ({
   client: 'claude_code',
   tool: 'entry_create',
   category: 'write',
+  resource: 'timeEntries',
+  also: [],
   workspaceName: 'Personal',
   summary: 'Add entry <img src=x onerror=alert(1)>',
   details: [{ label: 'Note', value: '<b>bold</b> & more' }],
@@ -69,5 +71,23 @@ describe('approval view', () => {
     expect(await render(request())).toContain('data-testid="always"')
     expect(await render(request({ alwaysAllowOffered: false }))).not.toContain('data-testid="always"')
     expect(await render(request({ category: 'delete', alwaysAllowOffered: true }))).not.toContain('data-testid="always"')
+  })
+
+  it('shows the resource and what the call also needs', async () => {
+    const html = await render(request({ resource: 'projects', category: 'delete', also: [{ resource: 'tags', action: 'delete' }, { resource: 'tags', action: 'read' }] }))
+    expect(html).toContain('data-testid="resource"')
+    expect(html).toContain('Projects')
+    expect(html).toContain('This also needs:')
+    expect(html).toContain('delete tags, read tags')
+    expect(await render(request())).not.toContain('data-testid="also"')
+  })
+
+  it('translates the catalogue detail labels and keeps the backend values', async () => {
+    const html = await render(
+      request({ details: [{ label: 'Also deletes', value: '2 project tags' }, { label: 'Used on', value: '5 entries' }, { label: 'Note', value: 'x' }] }),
+    )
+    expect(html).toContain('Also deletes:')
+    expect(html).toContain('2 project tags')
+    expect(html).toContain('Used on:')
   })
 })

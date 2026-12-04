@@ -97,11 +97,29 @@ impl Core {
         Ok(activity)
     }
 
+    pub async fn get_activity(&self, id: &str) -> Result<Activity> {
+        fetch_activity(self.pool(), &self.ctx().workspace_id, id).await
+    }
+
     pub async fn update_activity(&self, id: &str, input: ActivityInput) -> Result<Activity> {
+        self.update_activity_expecting(id, input, None).await
+    }
+
+    /// Like [`Core::update_activity`], but fails with `Error::Conflict` (writing nothing) when the stored
+    /// activity's `updated_at` is not `expect_updated_at`. The check runs in the transaction of the write.
+    pub async fn update_activity_expecting(
+        &self,
+        id: &str,
+        input: ActivityInput,
+        expect_updated_at: Option<i64>,
+    ) -> Result<Activity> {
         let input = input.normalized()?;
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
         let existing = fetch_activity(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The activity changed in the meantime.".into()));
+        }
         let s = tx.stamp();
         let activity = Activity {
             name: input.name,
@@ -118,9 +136,17 @@ impl Core {
     /// Soft-deletes an activity. Activities with time entries cannot be
     /// deleted; archive them instead.
     pub async fn delete_activity(&self, id: &str) -> Result<()> {
+        self.delete_activity_expecting(id, None).await
+    }
+
+    /// Like [`Core::delete_activity`], with the `updated_at` check of [`Core::update_activity_expecting`].
+    pub async fn delete_activity_expecting(&self, id: &str, expect_updated_at: Option<i64>) -> Result<()> {
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
-        fetch_activity(tx.conn(), &ws, id).await?;
+        let existing = fetch_activity(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The activity changed in the meantime.".into()));
+        }
         let has_entries: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM time_entry WHERE activity_id = ? AND deleted_at IS NULL)",
         )

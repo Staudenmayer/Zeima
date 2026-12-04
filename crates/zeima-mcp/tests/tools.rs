@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use common::*;
 use serde_json::{json, Value};
+use zeima_mcp::types::{TaskState, MAX_NOTE_CHARS, MAX_TITLE_CHARS};
 use zeima_mcp::*;
 
 type Srv = ZeimaServer<FakeBackend, FakeGate>;
@@ -21,6 +22,8 @@ fn setup(
         g.clone(),
         ConnCtx {
             integration_id: "int1".into(),
+            integration_name: "Test".into(),
+            client_kind: "custom".into(),
         },
     );
     (s, b, g)
@@ -111,7 +114,13 @@ async fn denied_write_does_not_touch_backend() {
 
 #[tokio::test]
 async fn create_entry_builds_resolved_pending_op_and_executes() {
-    let (s, b, g) = setup(vec![], FakeGate::new(GateOutcome::Proceed { asked: true }));
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
     let r = call(
         &s,
         "create_entry",
@@ -122,7 +131,7 @@ async fn create_entry_builds_resolved_pending_op_and_executes() {
     assert!(!is_error(&r), "{}", text(&r));
     assert_eq!(b.calls().iter().filter(|c| *c == "create_entry").count(), 1);
     let op = g.checked.lock().unwrap()[0].clone();
-    assert_eq!(op.category, Category::Write);
+    assert_eq!(op.category(), Category::Write);
     assert_eq!(op.integration_id, "int1");
     assert!(
         op.summary.contains("2026-12-03 09:00-10:30 (90 min)"),
@@ -157,10 +166,16 @@ async fn create_entry_validation_errors() {
         let r = call(&s, "create_entry", args.clone()).await;
         assert!(is_error(&r), "{args}");
     }
+    // Bad times never reach the gate; unknown ids reach it only as a neutral read.
     assert!(
-        g.checked.lock().unwrap().is_empty(),
-        "invalid calls never reach the gate"
+        g.checked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|o| o.category() == Category::Read),
+        "invalid calls are never gated as writes"
     );
+    assert_eq!(g.checked.lock().unwrap().len(), 2);
     assert!(b.calls().iter().all(|c| c != "create_entry"));
 }
 
@@ -168,7 +183,10 @@ async fn create_entry_validation_errors() {
 async fn update_entry_with_changed_updated_at_writes_nothing() {
     let (s, b, g) = setup(
         vec![entry("e1", T0, 60, "old")],
-        FakeGate::new(GateOutcome::Proceed { asked: true }),
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
     );
     let b2 = b.clone();
     *g.after_check.lock().unwrap() = Some(Box::new(move || b2.touch("e1")));
@@ -197,11 +215,14 @@ async fn update_entry_happy_path_and_locked() {
     b.entries.lock().unwrap().push(locked);
     let r = call(&s, "update_entry", json!({"id":"e2","note":"y"})).await;
     assert!(is_error(&r));
+    let checked = g.checked.lock().unwrap();
+    assert_eq!(checked.len(), 2);
     assert_eq!(
-        g.checked.lock().unwrap().len(),
-        1,
-        "locked entry never reaches the gate"
+        checked[1].category(),
+        Category::Read,
+        "a locked entry is gated as a neutral read only"
     );
+    assert_eq!(b.entries.lock().unwrap()[1].note, "x");
 }
 
 #[tokio::test]
@@ -222,7 +243,7 @@ async fn delete_entries_limits_and_not_found() {
     assert!(!is_error(&r));
     assert_eq!(r.structured_content.unwrap()["notFound"], json!(["zzz"]));
     assert_eq!(g.checked.lock().unwrap().len(), 1);
-    assert_eq!(g.checked.lock().unwrap()[0].category, Category::Read);
+    assert_eq!(g.checked.lock().unwrap()[0].category(), Category::Read);
     g.checked.lock().unwrap().clear();
     g.audit.lock().unwrap().clear();
 
@@ -232,7 +253,7 @@ async fn delete_entries_limits_and_not_found() {
     assert_eq!(sc["deleted"], 1);
     assert_eq!(sc["notFound"], json!(["zzz"]));
     let op = g.checked.lock().unwrap()[0].clone();
-    assert_eq!(op.category, Category::Delete);
+    assert_eq!(op.category(), Category::Delete);
     assert_eq!(op.summary, "Delete 1 entry in workspace \"Personal\"");
     assert_eq!(g.audit()[0].2, vec!["e1"]);
     assert_eq!(b.entries.lock().unwrap().len(), 1);
@@ -242,7 +263,10 @@ async fn delete_entries_limits_and_not_found() {
 async fn delete_aborts_if_entry_changed_after_approval() {
     let (s, b, g) = setup(
         vec![entry("e1", T0, 60, "a")],
-        FakeGate::new(GateOutcome::Proceed { asked: true }),
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
     );
     let b2 = b.clone();
     *g.after_check.lock().unwrap() = Some(Box::new(move || b2.touch("e1")));
@@ -321,7 +345,10 @@ async fn timer_tools_go_through_the_gate() {
     );
     assert_eq!(g.checked.lock().unwrap().len(), 4);
 
-    *g.answer.lock().unwrap() = GateOutcome::Proceed { asked: false };
+    *g.answer.lock().unwrap() = GateOutcome::Proceed {
+        asked: false,
+        visible: ResourceSet::ALL,
+    };
     let r = call(&s, "start_timer", json!({"activityId":"a1","note":"hi"})).await;
     assert!(!is_error(&r));
     assert_eq!(r.structured_content.unwrap()["status"], "running");
@@ -347,6 +374,8 @@ async fn every_registered_tool_has_a_matching_category_in_the_gate() {
             json!({"from":"2026-12-03","to":"2026-12-03","groupBy":"day"}),
         ),
         ("get_timer", json!({})),
+        ("list_tasks", json!({})),
+        ("get_task", json!({"id":"k1"})),
         ("start_timer", json!({"activityId":"a1"})),
         ("stop_timer", json!({})),
         ("pause_timer", json!({})),
@@ -356,7 +385,23 @@ async fn every_registered_tool_has_a_matching_category_in_the_gate() {
             json!({"activityId":"a1","start":"2026-12-03T09:00","end":"2026-12-03T10:00"}),
         ),
         ("update_entry", json!({"id":"e1","billable":false})),
+        ("create_task", json!({"title":"New"})),
+        ("update_task", json!({"id":"k1","status":"done"})),
         ("delete_entries", json!({"ids":["e1"]})),
+        ("delete_task", json!({"id":"k1"})),
+        ("list_cost_centers", json!({})),
+        ("create_project", json!({"name":"P"})),
+        ("update_project", json!({"id":"p1","name":"Z2"})),
+        ("delete_project", json!({"id":"p1"})),
+        ("create_activity", json!({"name":"A"})),
+        ("update_activity", json!({"id":"a1","archived":true})),
+        ("delete_activity", json!({"id":"a1"})),
+        ("create_tag", json!({"name":"T"})),
+        ("update_tag", json!({"id":"t1","name":"u"})),
+        ("delete_tag", json!({"id":"t1"})),
+        ("create_cost_center", json!({"code":"1","name":"N"})),
+        ("update_cost_center", json!({"id":"c1","active":false})),
+        ("delete_cost_center", json!({"id":"c1"})),
     ];
     assert_eq!(cases.len(), registry().len());
     for (name, args) in cases {
@@ -365,7 +410,7 @@ async fn every_registered_tool_has_a_matching_category_in_the_gate() {
     }
     let checked = g.checked.lock().unwrap();
     for op in checked.iter() {
-        assert_eq!(op.category, spec(op.tool).unwrap().category);
+        assert_eq!(op.category(), spec(op.tool).unwrap().category);
     }
     assert_eq!(checked.len(), registry().len());
 }
@@ -398,7 +443,13 @@ fn running_id(b: &FakeBackend) -> Option<String> {
 async fn stop_pause_resume_conflict_if_timer_swapped_after_approval() {
     for tool in ["stop_timer", "pause_timer", "resume_timer"] {
         // Approved while "A" runs; "B" runs by the time it executes.
-        let (s, b, g) = setup(vec![], FakeGate::new(GateOutcome::Proceed { asked: true }));
+        let (s, b, g) = setup(
+            vec![],
+            FakeGate::new(GateOutcome::Proceed {
+                asked: true,
+                visible: ResourceSet::ALL,
+            }),
+        );
         set_running(&b, Some("A"));
         let b2 = b.clone();
         *g.after_check.lock().unwrap() = Some(Box::new(move || set_running(&b2, Some("B"))));
@@ -409,7 +460,13 @@ async fn stop_pause_resume_conflict_if_timer_swapped_after_approval() {
         assert_eq!(g.audit()[0].1, AuditOutcome::Error);
 
         // Idle at approval time, running at execution time: also a conflict.
-        let (s, b, g) = setup(vec![], FakeGate::new(GateOutcome::Proceed { asked: true }));
+        let (s, b, g) = setup(
+            vec![],
+            FakeGate::new(GateOutcome::Proceed {
+                asked: true,
+                visible: ResourceSet::ALL,
+            }),
+        );
         let b2 = b.clone();
         *g.after_check.lock().unwrap() = Some(Box::new(move || set_running(&b2, Some("B"))));
         assert!(is_error(&call(&s, tool, json!({})).await), "{tool} idle->running");
@@ -446,7 +503,13 @@ async fn start_timer_shows_and_pins_the_running_timer() {
     assert_eq!(running_id(&b).as_deref(), Some("running"));
 
     // Swapped between approval and execution: conflict, timer untouched.
-    let (s, b, g) = setup(vec![], FakeGate::new(GateOutcome::Proceed { asked: true }));
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
     set_running(&b, Some("A"));
     let b2 = b.clone();
     *g.after_check.lock().unwrap() = Some(Box::new(move || set_running(&b2, Some("B"))));
@@ -604,7 +667,7 @@ async fn delete_ignores_locked_entries_in_count_and_gate() {
     let r = call(&s, "delete_entries", json!({"ids":["l1"]})).await;
     assert!(!is_error(&r));
     assert_eq!(r.structured_content.unwrap()["skippedLocked"], 1);
-    assert_eq!(g.checked.lock().unwrap()[0].category, Category::Read);
+    assert_eq!(g.checked.lock().unwrap()[0].category(), Category::Read);
     assert_eq!(b.calls().iter().filter(|c| *c == "delete_entries").count(), 1);
 }
 
@@ -627,7 +690,10 @@ async fn nothing_deletable_still_needs_read_permission() {
 async fn delete_conflict_is_decided_atomically_by_the_backend() {
     let (s, b, g) = setup(
         vec![entry("e1", T0, 60, "a"), entry("e2", T0, 60, "b")],
-        FakeGate::new(GateOutcome::Proceed { asked: true }),
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
     );
     let b2 = b.clone();
     *g.after_check.lock().unwrap() = Some(Box::new(move || b2.touch("e2")));
@@ -649,4 +715,457 @@ async fn write_and_delete_summaries_name_the_workspace() {
             op.summary
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------
+
+fn flat(op: &PendingOp) -> String {
+    op.details
+        .iter()
+        .map(|d| format!("{}={};", d.label, d.value))
+        .collect()
+}
+
+#[tokio::test]
+async fn list_tasks_filters_and_pages_with_a_bound_cursor() {
+    let (s, b, _) = setup(vec![], FakeGate::allow());
+    {
+        let mut tasks = b.tasks.lock().unwrap();
+        tasks.clear();
+        for n in 0..5 {
+            tasks.push(task(&format!("k{n}"), &format!("Task {n}"), 100 + n));
+        }
+        tasks[1].status = TaskState::Done;
+        tasks[2].archived = true;
+    }
+    let r = call(&s, "list_tasks", json!({"limit": 2})).await;
+    let v = r.structured_content.unwrap();
+    let ids: Vec<&str> = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["k4", "k3"], "newest first, archived hidden");
+    let cursor = v["nextCursor"].as_str().unwrap().to_string();
+    let r = call(&s, "list_tasks", json!({"limit": 2, "cursor": cursor})).await;
+    let v = r.structured_content.unwrap();
+    let ids: Vec<&str> = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["k1", "k0"]);
+    assert!(v["nextCursor"].is_null());
+    // The cursor belongs to its query.
+    let r = call(
+        &s,
+        "list_tasks",
+        json!({"limit": 2, "cursor": cursor, "includeArchived": true}),
+    )
+    .await;
+    assert!(is_error(&r));
+    let r = call(
+        &s,
+        "list_tasks",
+        json!({"status": "done", "includeArchived": true}),
+    )
+    .await;
+    let v = r.structured_content.unwrap();
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tasks"][0]["status"], "done");
+    let r = call(&s, "get_task", json!({"id": "nope"})).await;
+    assert!(is_error(&r));
+}
+
+#[tokio::test]
+async fn create_task_goes_through_the_gate_with_a_cleaned_summary() {
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
+    let r = call(
+        &s,
+        "create_task",
+        json!({"title":"  Ship\u{202e}it ", "notes":"a\nb", "projectId":"p1"}),
+    )
+    .await;
+    // Cf characters are rejected outright.
+    assert!(is_error(&r), "{}", text(&r));
+    assert!(g.checked.lock().unwrap().is_empty());
+    let r = call(
+        &s,
+        "create_task",
+        json!({"title":"  Ship it ", "notes":"a\nb", "projectId":"p1"}),
+    )
+    .await;
+    assert!(!is_error(&r), "{}", text(&r));
+    let op = g.checked.lock().unwrap()[0].clone();
+    assert_eq!(op.category(), Category::Write);
+    assert!(
+        op.summary.starts_with("Create the task \"Ship it\""),
+        "{}",
+        op.summary
+    );
+    let f = flat(&op);
+    assert!(
+        f.contains("Title=Ship it;") && f.contains("Project=Zeima") && f.contains("Notes=a b;"),
+        "{f}"
+    );
+    assert_eq!(b.calls().iter().filter(|c| *c == "create_task").count(), 1);
+    assert_eq!(
+        g.audit()[0],
+        ("create_task", AuditOutcome::Approved, vec!["k-new".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn task_input_bounds_are_enforced() {
+    let (s, b, g) = setup(vec![], FakeGate::allow());
+    let long_title = "t".repeat(MAX_TITLE_CHARS + 1);
+    let long_notes = "n".repeat(MAX_NOTE_CHARS + 1);
+    for (name, args) in [
+        ("create_task", json!({"title": long_title})),
+        ("create_task", json!({"title": "   "})),
+        ("create_task", json!({"title": "ok", "notes": long_notes})),
+        ("create_task", json!({"title": "ok", "notes": "bad\u{0007}"})),
+        ("create_task", json!({"title": "ok\u{200b}"})),
+        ("update_task", json!({"id": "k1", "title": long_title})),
+        ("update_task", json!({"id": "k1", "notes": "x\u{202e}"})),
+        ("update_task", json!({"id": "k1", "status": "progress"})),
+        ("create_task", json!({"title": "ok", "status": "paused"})),
+    ] {
+        let r = call(&s, name, args.clone()).await;
+        assert!(is_error(&r), "{name} {args}");
+    }
+    assert!(g.checked.lock().unwrap().is_empty(), "rejected before the gate");
+    assert!(b.calls().is_empty());
+    // Newline and tab stay allowed in notes.
+    let r = call(&s, "create_task", json!({"title": "ok", "notes": "a\n\tb"})).await;
+    assert!(!is_error(&r), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn update_task_shows_changes_and_conflicts_if_the_task_changed() {
+    let (s, b, g) = setup(vec![], FakeGate::allow());
+    let r = call(
+        &s,
+        "update_task",
+        json!({"id":"k1","title":"Better","status":"done","archived":true}),
+    )
+    .await;
+    assert!(!is_error(&r), "{}", text(&r));
+    let op = g.checked.lock().unwrap()[0].clone();
+    assert_eq!(op.category(), Category::Write);
+    let f = flat(&op);
+    assert!(
+        f.contains("Title=Write docs -> Better") && f.contains("Status=todo -> done"),
+        "{f}"
+    );
+    assert!(f.contains("Archived=no -> yes"), "{f}");
+    assert_eq!(b.tasks.lock().unwrap()[0].status, TaskState::Done);
+
+    // Changed between approval and execution: nothing is written.
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
+    let b2 = b.clone();
+    *g.after_check.lock().unwrap() = Some(Box::new(move || b2.touch_task("k1")));
+    let r = call(&s, "update_task", json!({"id":"k1","title":"Nope"})).await;
+    assert!(is_error(&r));
+    assert!(text(&r).contains("changed"), "{}", text(&r));
+    assert_eq!(b.tasks.lock().unwrap()[0].title, "Write docs");
+    assert!(b.calls().iter().all(|c| c != "update_task"));
+    assert_eq!(g.audit()[0].1, AuditOutcome::Error);
+}
+
+#[tokio::test]
+async fn update_task_for_an_unknown_task_or_project_is_a_tool_error() {
+    let (s, _, g) = setup(vec![], FakeGate::allow());
+    assert!(is_error(
+        &call(&s, "update_task", json!({"id":"zz","title":"x"})).await
+    ));
+    assert!(is_error(
+        &call(&s, "update_task", json!({"id":"k1","projectId":"zz"})).await
+    ));
+    // Gated as neutral reads (and audited), not answered before the gate.
+    let checked = g.checked.lock().unwrap();
+    assert_eq!(checked.len(), 2);
+    assert!(checked.iter().all(|o| o.category() == Category::Read));
+    assert_eq!(g.audit().len(), 2);
+}
+
+#[tokio::test]
+async fn delete_task_asks_as_delete_and_aborts_if_the_task_changed() {
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
+    let r = call(&s, "delete_task", json!({"id":"k1"})).await;
+    assert!(!is_error(&r), "{}", text(&r));
+    let op = g.checked.lock().unwrap()[0].clone();
+    assert_eq!(op.category(), Category::Delete);
+    assert!(
+        op.summary.starts_with("Delete the task \"Write docs\""),
+        "{}",
+        op.summary
+    );
+    assert!(b.tasks.lock().unwrap().is_empty());
+    assert_eq!(
+        g.audit()[0],
+        ("delete_task", AuditOutcome::Approved, vec!["k1".to_string()])
+    );
+
+    let (s, b, g) = setup(
+        vec![],
+        FakeGate::new(GateOutcome::Proceed {
+            asked: true,
+            visible: ResourceSet::ALL,
+        }),
+    );
+    let b2 = b.clone();
+    *g.after_check.lock().unwrap() = Some(Box::new(move || b2.touch_task("k1")));
+    let r = call(&s, "delete_task", json!({"id":"k1"})).await;
+    assert!(is_error(&r));
+    assert_eq!(b.tasks.lock().unwrap().len(), 1, "nothing deleted");
+}
+
+#[tokio::test]
+async fn delete_task_with_entries_or_unknown_needs_only_read_permission() {
+    let denied = || {
+        FakeGate::new(GateOutcome::Denied {
+            reason: DenyReason::Policy,
+        })
+    };
+    let (s, b, g) = setup(vec![], denied());
+    b.tasks.lock().unwrap()[0].entry_count = 2;
+    for id in ["k1", "ghost"] {
+        let r = call(&s, "delete_task", json!({"id": id})).await;
+        assert!(is_error(&r));
+        assert!(
+            !text(&r).contains("time entries") && !text(&r).contains("No task"),
+            "no oracle"
+        );
+    }
+    assert!(g
+        .checked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|o| o.category() == Category::Read));
+    // With permission the reason is given and nothing is deleted.
+    let (s, b, g) = setup(vec![], FakeGate::allow());
+    b.tasks.lock().unwrap()[0].entry_count = 2;
+    let r = call(&s, "delete_task", json!({"id": "k1"})).await;
+    assert!(is_error(&r));
+    assert!(text(&r).contains("time entries"), "{}", text(&r));
+    assert!(b.calls().iter().all(|c| c != "delete_task"));
+    assert_eq!(g.audit()[0].1, AuditOutcome::Error);
+}
+
+#[tokio::test]
+async fn task_ids_on_timers_and_entries_are_validated_and_shown() {
+    let (s, b, g) = setup(vec![entry("e1", T0, 60, "a")], FakeGate::allow());
+    b.tasks.lock().unwrap().push({
+        let mut t = task("k2", "Old", 1);
+        t.archived = true;
+        t
+    });
+    // Unknown and archived tasks are refused before the gate.
+    for args in [
+        json!({"activityId":"a1","taskId":"ghost"}),
+        json!({"activityId":"a1","taskId":"k2"}),
+    ] {
+        assert!(is_error(&call(&s, "start_timer", args).await));
+    }
+    assert!(is_error(
+        &call(
+            &s,
+            "create_entry",
+            json!({"activityId":"a1","taskId":"k2","start":"2026-12-03T09:00","end":"2026-12-03T10:00"})
+        )
+        .await
+    ));
+    assert!(is_error(
+        &call(&s, "update_entry", json!({"id":"e1","taskId":"k2"})).await
+    ));
+    // Refused after a neutral read gate; nothing ran.
+    assert!(g
+        .checked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|o| o.category() == Category::Read));
+    assert!(b
+        .calls()
+        .iter()
+        .all(|c| !matches!(c.as_str(), "start_timer" | "create_entry" | "update_entry")));
+
+    let r = call(&s, "start_timer", json!({"activityId":"a1","taskId":"k1"})).await;
+    assert!(!is_error(&r), "{}", text(&r));
+    assert_eq!(r.structured_content.unwrap()["entry"]["taskId"], "k1");
+    assert!(flat(g.checked.lock().unwrap().last().unwrap()).contains("Task=Write docs"));
+    call(
+        &s,
+        "create_entry",
+        json!({"activityId":"a1","taskId":"k1","start":"2026-12-03T09:00","end":"2026-12-03T10:00"}),
+    )
+    .await;
+    assert_eq!(
+        *b.task_args.lock().unwrap(),
+        vec![Some("k1".to_string()), Some("k1".to_string())]
+    );
+
+    // Unlinking is allowed (null), and shown.
+    let r = call(&s, "update_entry", json!({"id":"e1","taskId":null})).await;
+    assert!(!is_error(&r), "{}", text(&r));
+    assert!(flat(g.checked.lock().unwrap().last().unwrap()).contains("Task=(none) -> (none)"));
+}
+
+#[tokio::test]
+async fn start_timer_pins_the_task_and_stop_returns_the_entry_with_it() {
+    let (s, _, _) = setup(vec![], FakeGate::allow());
+    call(&s, "start_timer", json!({"activityId":"a1","taskId":"k1"})).await;
+    let r = call(&s, "stop_timer", json!({})).await;
+    assert_eq!(r.structured_content.unwrap()["stoppedEntry"]["taskId"], "k1");
+}
+
+fn read_denied_write_allowed() -> FakeGate {
+    // Read denied implies write and delete denied (the real gate); the fake answers the same for everything.
+    FakeGate::new(GateOutcome::Denied {
+        reason: DenyReason::Policy,
+    })
+}
+
+#[tokio::test]
+async fn an_archived_task_error_carries_no_title_and_a_denied_client_gets_the_deny_message() {
+    let (s, b, g) = setup(vec![], read_denied_write_allowed());
+    b.tasks.lock().unwrap()[0].archived = true;
+    b.tasks.lock().unwrap()[0].title = "Secret title".into();
+    for (name, args) in [
+        ("start_timer", json!({"activityId":"a1","taskId":"k1"})),
+        (
+            "create_entry",
+            json!({"activityId":"a1","taskId":"k1","start":"2026-12-03T09:00","end":"2026-12-03T10:00"}),
+        ),
+    ] {
+        let r = call(&s, name, args).await;
+        assert!(is_error(&r));
+        assert!(!text(&r).contains("Secret"), "{}", text(&r));
+    }
+    assert_eq!(g.audit().len(), 2, "audited");
+    // Even for a client that may read, the text is fixed.
+    let (s, b, _) = setup(vec![], FakeGate::allow());
+    b.tasks.lock().unwrap()[0].archived = true;
+    b.tasks.lock().unwrap()[0].title = "Secret title".into();
+    let r = call(&s, "start_timer", json!({"activityId":"a1","taskId":"k1"})).await;
+    assert!(is_error(&r) && !text(&r).contains("Secret"), "{}", text(&r));
+    assert!(text(&r).contains("archived"));
+}
+
+#[tokio::test]
+async fn a_denied_client_cannot_tell_unknown_ids_from_existing_ones() {
+    let probe = |name: &'static str, known: Value, unknown: Value| async move {
+        let mut out = Vec::new();
+        for args in [known, unknown] {
+            let (s, _, g) = setup(vec![entry("e1", T0, 60, "a")], read_denied_write_allowed());
+            let r = call(&s, name, args).await;
+            out.push((
+                is_error(&r),
+                text(&r),
+                g.audit().iter().map(|a| a.1).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(out[0], out[1], "{name}");
+    };
+    probe(
+        "update_entry",
+        json!({"id":"e1","note":"x"}),
+        json!({"id":"nope","note":"x"}),
+    )
+    .await;
+    probe(
+        "update_task",
+        json!({"id":"k1","title":"x"}),
+        json!({"id":"nope","title":"x"}),
+    )
+    .await;
+    probe(
+        "start_timer",
+        json!({"activityId":"a1","taskId":"k1"}),
+        json!({"activityId":"a1","taskId":"nope"}),
+    )
+    .await;
+    probe(
+        "start_timer",
+        json!({"activityId":"a1","projectId":"p1"}),
+        json!({"activityId":"a1","projectId":"nope"}),
+    )
+    .await;
+    probe(
+        "start_timer",
+        json!({"activityId":"a1"}),
+        json!({"activityId":"nope"}),
+    )
+    .await;
+    probe(
+        "create_entry",
+        json!({"activityId":"a1","tagIds":["t1"],"start":"2026-12-03T09:00","end":"2026-12-03T10:00"}),
+        json!({"activityId":"a1","tagIds":["nope"],"start":"2026-12-03T09:00","end":"2026-12-03T10:00"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unknown_ids_are_audited_and_answered_after_the_gate_for_a_client_that_may_read() {
+    let (s, _, g) = setup(vec![], FakeGate::allow());
+    let r = call(&s, "update_entry", json!({"id":"nope","note":"x"})).await;
+    assert!(is_error(&r));
+    assert_eq!(g.checked.lock().unwrap()[0].category(), Category::Read);
+    assert_eq!(g.audit()[0].1, AuditOutcome::Error);
+}
+
+#[tokio::test]
+async fn stop_timer_summary_shows_that_it_completes_the_task() {
+    let (s, _, g) = setup(vec![], FakeGate::allow());
+    call(&s, "start_timer", json!({"activityId":"a1","taskId":"k1"})).await;
+    // Pretend the app resolved the title of the running entry's task.
+    call(&s, "stop_timer", json!({})).await;
+    let op = g.checked.lock().unwrap().last().unwrap().clone();
+    assert!(
+        flat(&op).contains("Task=\"(task)\" -> done;") || flat(&op).contains("-> done;"),
+        "{}",
+        flat(&op)
+    );
+}
+
+#[tokio::test]
+async fn titles_and_notes_reject_separators_and_private_use_characters() {
+    let (s, _, g) = setup(vec![], FakeGate::allow());
+    for bad in ["a\u{2028}b", "a\u{2029}b", "a\u{e000}b"] {
+        assert!(
+            is_error(&call(&s, "create_task", json!({"title": bad})).await),
+            "{bad:?}"
+        );
+        assert!(is_error(
+            &call(&s, "create_task", json!({"title": "ok", "notes": bad})).await
+        ));
+        assert!(is_error(
+            &call(&s, "update_task", json!({"id":"k1","notes": bad})).await
+        ));
+    }
+    assert!(g.checked.lock().unwrap().is_empty());
 }

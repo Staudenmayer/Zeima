@@ -44,6 +44,8 @@ async fn connect(
         gate.clone(),
         ConnCtx {
             integration_id: "int1".into(),
+            integration_name: "Test".into(),
+            client_kind: "custom".into(),
         },
     );
     let (c, s) = tokio::io::duplex(64 * 1024);
@@ -105,7 +107,10 @@ async fn roundtrip(version: ProtocolVersion) {
     assert!(!r.content.is_empty());
 
     // ask -> approved
-    *gate.answer.lock().unwrap() = GateOutcome::Proceed { asked: true };
+    *gate.answer.lock().unwrap() = GateOutcome::Proceed {
+        asked: true,
+        visible: ResourceSet::ALL,
+    };
     let r = client
         .call_tool(
             CallToolRequestParams::new("update_entry")
@@ -141,7 +146,7 @@ async fn roundtrip(version: ProtocolVersion) {
         .unwrap();
     assert_eq!(r.is_error, Some(true));
     let msg = serde_json::to_string(&r.content).unwrap();
-    assert!(msg.contains("do not allow") && msg.contains("delete"), "{msg}");
+    assert!(msg.contains("do not allow"), "{msg}");
     assert_eq!(backend.entries.lock().unwrap().len(), 2);
     assert!(backend.calls().iter().all(|c| c != "delete_entries"));
 

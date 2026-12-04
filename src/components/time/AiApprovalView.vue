@@ -3,6 +3,7 @@ import { nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 import type { ApprovalAnswer, ApprovalRequest } from '@/bindings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { alsoNeeds, detailLabelKey } from '@/lib/mcpSetup'
 
 // What the approval window shows for the request on screen. Everything from the request is plain text (never v-html):
 // names and notes in it come from user data. The page owns the commands; this only displays and asks.
@@ -44,6 +45,8 @@ onScopeDispose(() => window.removeEventListener('keydown', onKey))
   <div class="flex h-full flex-col gap-3 bg-popover p-4 text-popover-foreground">
     <div class="flex items-center justify-between gap-2">
       <h1 class="text-sm font-semibold">{{ $t('aiApproval.title') }}</h1>
+      <div class="flex items-center gap-1.5">
+      <Badge variant="outline" data-testid="resource">{{ $t(`settings.ai.resources.${request.resource}`) }}</Badge>
       <Badge
         data-testid="category"
         :variant="request.category === 'read' ? 'outline' : 'default'"
@@ -51,12 +54,17 @@ onScopeDispose(() => window.removeEventListener('keydown', onKey))
       >
         {{ $t(`aiApproval.categories.${request.category}`) }}
       </Badge>
+      </div>
     </div>
     <p class="text-sm text-muted-foreground" data-testid="from">{{ $t('aiApproval.from', { name: request.integrationName }) }}</p>
     <p class="text-base font-medium break-words whitespace-pre-wrap" data-testid="summary">{{ request.summary }}</p>
+    <p v-if="request.also.length" class="text-xs text-muted-foreground" data-testid="also">
+      {{ $t('aiApproval.also') }}
+      {{ alsoNeeds(request.also).map((p) => $t('aiApproval.alsoItem', { action: $t(`aiApproval.alsoActions.${p.action}`), resource: $t(`aiApproval.alsoResources.${p.resource}`) })).join(', ') }}
+    </p>
     <ul v-if="request.details.length" class="min-h-0 flex-1 space-y-1 overflow-y-auto rounded-md border p-2 text-xs" data-testid="details">
       <li v-for="(d, i) in request.details" :key="i" class="break-words whitespace-pre-wrap">
-        <span class="text-muted-foreground">{{ d.label }}:</span> {{ d.value }}
+        <span class="text-muted-foreground">{{ detailLabelKey(d.label) ? $t(`aiApproval.detailLabels.${detailLabelKey(d.label)}`) : d.label }}:</span> {{ d.value }}
       </li>
     </ul>
     <div v-else class="flex-1" />

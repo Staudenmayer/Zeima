@@ -61,11 +61,30 @@ impl Core {
         Ok(tag)
     }
 
+    pub async fn get_tag(&self, id: &str) -> Result<Tag> {
+        let mut conn = self.pool().acquire().await?;
+        fetch_tag(&mut conn, &self.ctx().workspace_id, id).await
+    }
+
     pub async fn update_tag(&self, id: &str, input: TagInput) -> Result<Tag> {
+        self.update_tag_expecting(id, input, None).await
+    }
+
+    /// Like [`Core::update_tag`], but fails with `Error::Conflict` (writing nothing) when the stored tag's
+    /// `updated_at` is not `expect_updated_at`. The check runs in the transaction of the write.
+    pub async fn update_tag_expecting(
+        &self,
+        id: &str,
+        input: TagInput,
+        expect_updated_at: Option<i64>,
+    ) -> Result<Tag> {
         let input = input.normalized()?;
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
         let existing = fetch_tag(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The tag changed in the meantime.".into()));
+        }
         if existing.project_id != input.project_id {
             return Err(Error::validation(
                 "projectId",
@@ -87,9 +106,17 @@ impl Core {
 
     /// Soft-deletes a tag. Entries keep the link but no longer report it.
     pub async fn delete_tag(&self, id: &str) -> Result<()> {
+        self.delete_tag_expecting(id, None).await
+    }
+
+    /// Like [`Core::delete_tag`], with the `updated_at` check of [`Core::update_tag_expecting`].
+    pub async fn delete_tag_expecting(&self, id: &str, expect_updated_at: Option<i64>) -> Result<()> {
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
-        fetch_tag(tx.conn(), &ws, id).await?;
+        let existing = fetch_tag(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The tag changed in the meantime.".into()));
+        }
         soft_delete(&mut tx, "tag", id).await?;
         tx.commit().await
     }

@@ -21,7 +21,7 @@ use serde_json::Value;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 use crate::backend::Backend;
-use crate::category::Category;
+use crate::category::{Category, Perm, Resource, ResourceSet};
 use crate::cursor;
 use crate::error::ToolError;
 use crate::gate::{AuditOutcome, DenyReason, Gate, GateOutcome, OpDetail, PendingOp};
@@ -30,6 +30,9 @@ use crate::time::{
 };
 use crate::tools::{self, ToolSpec};
 use crate::types::*;
+
+mod catalogue;
+pub use catalogue::ORG_REFUSED;
 
 pub const MAX_DELETE_IDS: usize = 50;
 pub const DEFAULT_LIMIT: u32 = 100;
@@ -45,6 +48,9 @@ user's approval in the Zeima app and can be denied; do not retry a denied call."
 #[derive(Clone, Debug)]
 pub struct ConnCtx {
     pub integration_id: String,
+    /// Name and kind of the client at connection time (recorded with every audit row).
+    pub integration_name: String,
+    pub client_kind: String,
 }
 
 pub struct ZeimaServer<B: Backend, G: Gate> {
@@ -70,6 +76,11 @@ enum Action {
     ListProjects(ListProjects),
     ListActivities(ListActivities),
     ListTags,
+    ListCostCenters {
+        include_inactive: bool,
+    },
+    /// A catalogue create, update or delete (see `catalogue.rs`).
+    Catalogue(catalogue::CatalogueOp),
     ListEntries {
         q: EntryQuery,
         limit: usize,
@@ -77,6 +88,13 @@ enum Action {
         query_hash: String,
     },
     GetEntry(String),
+    ListTasks {
+        q: ListTasks,
+        limit: usize,
+        after: Option<cursor::Cursor>,
+        query_hash: String,
+    },
+    GetTask(String),
     Summarize(SummaryQuery),
     GetTimer,
     StartTimer {
@@ -97,6 +115,21 @@ enum Action {
         id: String,
         change: EntryChange,
         expect_updated_at: i64,
+    },
+    /// Fails after the gate with this error (nothing runs).
+    Fail(ToolError),
+    CreateTask(NewTask),
+    UpdateTask {
+        id: String,
+        change: TaskChange,
+        expect_updated_at: i64,
+    },
+    DeleteTask {
+        id: String,
+        expect_updated_at: i64,
+        /// Why nothing can be deleted (unknown id, task has entries). The call passes the gate as a read, so a
+        /// denied integration learns nothing, and then fails with this error.
+        blocked: Option<ToolError>,
     },
     DeleteEntries {
         /// Deletable entries found at preparation time with the `updated_at`
@@ -119,6 +152,7 @@ struct Refs {
     activity: Option<String>,
     project: Option<String>,
     tags: Vec<String>,
+    task: Option<String>,
 }
 
 impl<B: Backend, G: Gate> ZeimaServer<B, G> {
@@ -152,18 +186,20 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
         let prepared = match self.prepare(spec, args).await {
             Ok(p) => p,
             Err(PrepareEnd::Error(e)) => return Ok(error_result(&e)),
+            // `prepare` turns neutral failures into a prepared `Fail`.
+            Err(PrepareEnd::Neutral(e, _)) => return Ok(error_result(&e)),
         };
         let Prepared { op, ws, action } = prepared;
 
         // 4. Gate.
-        let asked = match first(self.gate.check(&op), cancelled).await {
+        let (asked, redact) = match first(self.gate.check(&op), cancelled).await {
             None => {
                 self.gate.record(&op, AuditOutcome::Cancelled, &[]).await;
                 return Ok(error_result(&ToolError::internal(
                     "The request was cancelled. Nothing was changed.",
                 )));
             }
-            Some(GateOutcome::Proceed { asked }) => asked,
+            Some(GateOutcome::Proceed { asked, visible }) => (asked, Redact(visible)),
             Some(GateOutcome::Denied { reason }) => {
                 // 5. Denied: tool-level error, no args echoed, backend untouched.
                 self.gate
@@ -171,13 +207,12 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     .await;
                 return Ok(CallToolResult::error(vec![ContentBlock::text(deny_message(
                     reason,
-                    op.category,
                 ))]));
             }
         };
 
         // 6-7. Execute exactly the prepared op, then audit.
-        match self.execute(&ws, action).await {
+        match self.execute(&ws, action, redact).await {
             Ok((value, affected)) => {
                 let outcome = if asked {
                     AuditOutcome::Approved
@@ -198,6 +233,9 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
         self.backend.zone()
     }
 
+    /// The operation with its primary permission from the tool's registry entry. A write or delete also needs the
+    /// read of its own resource (its result returns that resource's data); anything else the call needs is added
+    /// with [`with_needs`].
     fn pending(
         &self,
         spec: &ToolSpec,
@@ -210,10 +248,19 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
         } else {
             format!("{summary} in workspace \"{}\"", clean(&ws.name, 80))
         };
+        let primary = Perm::new(spec.resource, spec.category);
+        let also = if spec.category == Category::Read {
+            vec![]
+        } else {
+            vec![Perm::read(spec.resource)]
+        };
         PendingOp {
             integration_id: self.ctx.integration_id.clone(),
+            integration_name: self.ctx.integration_name.clone(),
+            client_kind: self.ctx.client_kind.clone(),
             tool: spec.name,
-            category: spec.category,
+            primary,
+            also,
             workspace: ws.clone(),
             summary,
             details,
@@ -226,7 +273,8 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
         activity_id: Option<&str>,
         project_id: Option<&str>,
         tag_ids: &[String],
-    ) -> Result<Refs, ToolError> {
+        task_id: Option<&str>,
+    ) -> Result<Refs, PrepareEnd> {
         let mut refs = Refs::default();
         if let Some(id) = activity_id {
             let all = self
@@ -239,7 +287,10 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                 )
                 .await?;
             let a = all.iter().find(|a| a.id == id).ok_or_else(|| {
-                ToolError::invalid(format!("Unknown activityId \"{id}\". Use list_activities."))
+                PrepareEnd::Neutral(
+                    ToolError::invalid(format!("Unknown activityId \"{id}\". Use list_activities.")),
+                    ws.clone(),
+                )
             })?;
             refs.activity = Some(a.name.clone());
         }
@@ -255,17 +306,43 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                 )
                 .await?;
             let p = all.iter().find(|p| p.id == id).ok_or_else(|| {
-                ToolError::invalid(format!("Unknown projectId \"{id}\". Use list_projects."))
+                PrepareEnd::Neutral(
+                    ToolError::invalid(format!("Unknown projectId \"{id}\". Use list_projects.")),
+                    ws.clone(),
+                )
             })?;
             refs.project = Some(p.name.clone());
+        }
+        if let Some(id) = task_id {
+            let t = self.backend.get_task(ws, id).await.map_err(|e| {
+                if e.kind == crate::error::ToolErrorKind::NotFound {
+                    PrepareEnd::Neutral(
+                        ToolError::invalid(format!("Unknown taskId \"{id}\". Use list_tasks.")),
+                        ws.clone(),
+                    )
+                } else {
+                    PrepareEnd::Error(e)
+                }
+            })?;
+            if t.archived {
+                // No title: the error is only shown to an integration that passed the read gate, and carries
+                // nothing it could not have read; a fixed text keeps it that way.
+                return Err(PrepareEnd::Neutral(
+                    ToolError::invalid("This task is archived. Unarchive it with update_task first."),
+                    ws.clone(),
+                ));
+            }
+            refs.task = Some(t.title);
         }
         if !tag_ids.is_empty() {
             let all = self.backend.list_tags(ws).await?;
             for id in tag_ids {
-                let t = all
-                    .iter()
-                    .find(|t| &t.id == id)
-                    .ok_or_else(|| ToolError::invalid(format!("Unknown tagId \"{id}\". Use list_tags.")))?;
+                let t = all.iter().find(|t| &t.id == id).ok_or_else(|| {
+                    PrepareEnd::Neutral(
+                        ToolError::invalid(format!("Unknown tagId \"{id}\". Use list_tags.")),
+                        ws.clone(),
+                    )
+                })?;
                 refs.tags.push(t.name.clone());
             }
         }
@@ -276,6 +353,29 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
         &self,
         spec: &'static ToolSpec,
         args: Option<JsonObject>,
+    ) -> Result<Prepared, PrepareEnd> {
+        // The reads the input names, filled in by `prepare_inner` before it looks anything up.
+        let mut reads: Vec<Perm> = Vec::new();
+        match self.prepare_inner(spec, args, &mut reads).await {
+            Err(PrepareEnd::Neutral(e, ws)) => {
+                // Gated as a read whatever the tool: unknown and existing ids look alike to a denied client.
+                let op = self.pending(spec, &ws, "Check a reference (not available)".into(), vec![]);
+                let op = probe(op, &reads);
+                Ok(Prepared {
+                    op,
+                    ws,
+                    action: Action::Fail(e),
+                })
+            }
+            other => other,
+        }
+    }
+
+    async fn prepare_inner(
+        &self,
+        spec: &'static ToolSpec,
+        args: Option<JsonObject>,
+        reads: &mut Vec<Perm>,
     ) -> Result<Prepared, PrepareEnd> {
         let tz = self.zone();
         let read_summary = |ws: &WorkspaceRef| format!("{} ({})", spec.title, clean(&ws.name, 80));
@@ -330,6 +430,18 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     action: Action::ListTags,
                 })
             }
+            "list_cost_centers" => {
+                let a: ListCostCentersIn = parse_args(args)?;
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                Ok(Prepared {
+                    op: self.pending(spec, &ws, read_summary(&ws), vec![]),
+                    ws,
+                    action: Action::ListCostCenters {
+                        include_inactive: a.include_inactive.unwrap_or(false),
+                    },
+                })
+            }
+            name if catalogue::is_catalogue_tool(name) => self.prepare_catalogue(spec, args, reads).await,
             "list_entries" => {
                 let a: ListEntriesIn = parse_args(args)?;
                 let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
@@ -382,6 +494,231 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     action: Action::GetEntry(a.id),
                 })
             }
+            "list_tasks" => {
+                let a: ListTasksIn = parse_args(args)?;
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                let q = ListTasks {
+                    status: a.status,
+                    project_id: a.project_id,
+                    include_archived: a.include_archived.unwrap_or(false),
+                };
+                let canonical = serde_json::json!([
+                    ws.id,
+                    q.status.map(TaskState::as_str),
+                    q.project_id,
+                    q.include_archived
+                ])
+                .to_string();
+                let query_hash = cursor::query_hash(&canonical);
+                let after = a
+                    .cursor
+                    .as_deref()
+                    .map(|c| cursor::decode(c, &query_hash))
+                    .transpose()?;
+                let limit = a.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+                Ok(Prepared {
+                    op: self.pending(spec, &ws, read_summary(&ws), vec![]),
+                    ws,
+                    action: Action::ListTasks {
+                        q,
+                        limit,
+                        after,
+                        query_hash,
+                    },
+                })
+            }
+            "get_task" => {
+                let a: GetTaskIn = parse_args(args)?;
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                Ok(Prepared {
+                    op: self.pending(spec, &ws, read_summary(&ws), vec![]),
+                    ws,
+                    action: Action::GetTask(a.id),
+                })
+            }
+            "create_task" => {
+                let a: CreateTaskIn = parse_args(args)?;
+                *reads = lookup_reads(false, a.project_id.is_some(), false, false);
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                let refs = self
+                    .resolve_refs(&ws, None, a.project_id.as_deref(), &[], None)
+                    .await?;
+                let title = a.title.trim().to_string();
+                let notes = a.notes.unwrap_or_default();
+                let status = a.status.unwrap_or(TaskTarget::Todo);
+                let summary = format!("Create the task \"{}\"", clean(&title, 80));
+                let mut details = vec![OpDetail {
+                    label: "Title".into(),
+                    value: clean(&title, MAX_TITLE_CHARS),
+                }];
+                if let Some(p) = &refs.project {
+                    details.push(OpDetail {
+                        label: "Project".into(),
+                        value: clean(p, 80),
+                    });
+                }
+                if status == TaskTarget::Done {
+                    details.push(OpDetail {
+                        label: "Status".into(),
+                        value: "done".into(),
+                    });
+                }
+                if !notes.is_empty() {
+                    details.push(OpDetail {
+                        label: "Notes".into(),
+                        value: clean(&notes, MAX_NOTE_CHARS),
+                    });
+                }
+                Ok(Prepared {
+                    op: with_needs(self.pending(spec, &ws, summary, details), reads.iter().copied()),
+                    ws,
+                    action: Action::CreateTask(NewTask {
+                        title,
+                        notes,
+                        project_id: a.project_id,
+                        status,
+                    }),
+                })
+            }
+            "update_task" => {
+                let a: UpdateTaskIn = parse_args(args)?;
+                let project_given = matches!(&a.project_id, Some(Some(_)));
+                *reads = lookup_reads(false, project_given, false, false);
+                if a.status.is_some() {
+                    // Whether the timer runs on the task decides the side effect below: a client that may not
+                    // read the timer must not learn it from the decision.
+                    reads.push(Perm::read(Resource::Timer));
+                }
+                let mut side: Vec<Perm> = Vec::new();
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                let current = self
+                    .backend
+                    .get_task(&ws, &a.id)
+                    .await
+                    .map_err(|e| neutral_if_missing(e, &ws))?;
+                let refs = self
+                    .resolve_refs(
+                        &ws,
+                        None,
+                        a.project_id.as_ref().and_then(|p| p.as_deref()),
+                        &[],
+                        None,
+                    )
+                    .await?;
+                let title = a.title.as_ref().map(|t| t.trim().to_string());
+                let mut details = Vec::new();
+                if let Some(t) = &title {
+                    details.push(change_detail("Title", Some(&current.title), Some(t)));
+                }
+                if let Some(n) = &a.notes {
+                    details.push(change_detail("Notes", Some(&current.notes), Some(n)));
+                }
+                if let Some(p) = &a.project_id {
+                    details.push(change_detail(
+                        "Project",
+                        current.project_name.as_deref(),
+                        p.as_ref().and(refs.project.as_deref()),
+                    ));
+                }
+                if let Some(st) = a.status {
+                    details.push(change_detail(
+                        "Status",
+                        Some(current.status.as_str()),
+                        Some(st.as_str()),
+                    ));
+                    // Completing or reopening stops the timer that runs on the task.
+                    let timer = self.backend.timer().await?;
+                    if timer
+                        .entry
+                        .as_ref()
+                        .is_some_and(|e| e.task_id.as_deref() == Some(current.id.as_str()))
+                        && current.status.as_str() != st.as_str()
+                    {
+                        details.push(OpDetail {
+                            label: "Timer".into(),
+                            value: "The timer on this task is stopped".into(),
+                        });
+                        side.push(Perm::write(Resource::Timer));
+                    }
+                }
+                if let Some(ar) = a.archived {
+                    details.push(change_detail(
+                        "Archived",
+                        Some(yes_no(current.archived)),
+                        Some(yes_no(ar)),
+                    ));
+                }
+                let summary = format!("Edit the task \"{}\"", clean(&current.title, 80));
+                let change = TaskChange {
+                    title,
+                    notes: a.notes,
+                    project_id: a.project_id,
+                    status: a.status,
+                    archived: a.archived,
+                };
+                Ok(Prepared {
+                    op: with_needs(
+                        self.pending(spec, &ws, summary, details),
+                        reads.iter().copied().chain(side),
+                    ),
+                    ws,
+                    action: Action::UpdateTask {
+                        id: a.id,
+                        change,
+                        expect_updated_at: current.updated_at,
+                    },
+                })
+            }
+            "delete_task" => {
+                let a: DeleteTaskIn = parse_args(args)?;
+                let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
+                let (current, blocked) = match self.backend.get_task(&ws, &a.id).await {
+                    Ok(t) if t.entry_count > 0 => {
+                        let e = ToolError::invalid(
+                            "This task has time entries and cannot be deleted. Complete or archive it instead.",
+                        );
+                        (Some(t), Some(e))
+                    }
+                    Ok(t) => (Some(t), None),
+                    Err(e) if e.kind == crate::error::ToolErrorKind::NotFound => (None, Some(e)),
+                    Err(e) => return Err(e.into()),
+                };
+                let op = match (&current, &blocked) {
+                    (Some(t), None) => {
+                        let details = vec![OpDetail {
+                            label: "Task".into(),
+                            value: describe_task(t),
+                        }];
+                        self.pending(
+                            spec,
+                            &ws,
+                            format!("Delete the task \"{}\"", clean(&t.title, 80)),
+                            details,
+                        )
+                    }
+                    _ => {
+                        // Nothing can be deleted: see `Action::DeleteTask::blocked`.
+                        probe(
+                            self.pending(
+                                spec,
+                                &ws,
+                                "Check a task for deletion (not deletable)".into(),
+                                vec![],
+                            ),
+                            &[],
+                        )
+                    }
+                };
+                Ok(Prepared {
+                    op,
+                    ws,
+                    action: Action::DeleteTask {
+                        id: a.id,
+                        expect_updated_at: current.map_or(0, |t| t.updated_at),
+                        blocked,
+                    },
+                })
+            }
             "summarize_time" => {
                 let a: SummarizeIn = parse_args(args)?;
                 let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
@@ -399,10 +736,22 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
             }
             "start_timer" => {
                 let a: StartTimerIn = parse_args(args)?;
+                *reads = lookup_reads(
+                    true,
+                    a.project_id.is_some(),
+                    a.tag_ids.as_ref().is_some_and(|t| !t.is_empty()),
+                    a.task_id.is_some(),
+                );
                 let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
                 let tag_ids = a.tag_ids.unwrap_or_default();
                 let refs = self
-                    .resolve_refs(&ws, Some(&a.activity_id), a.project_id.as_deref(), &tag_ids)
+                    .resolve_refs(
+                        &ws,
+                        Some(&a.activity_id),
+                        a.project_id.as_deref(),
+                        &tag_ids,
+                        a.task_id.as_deref(),
+                    )
                     .await?;
                 let note = a.note.unwrap_or_default();
                 let activity = refs.activity.clone().unwrap_or_default();
@@ -426,8 +775,16 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     );
                 }
                 let expect_running = running.entry.as_ref().map(|e| e.id.clone());
+                // The task of the timer is put in progress, and the task of a timer it stops is completed.
+                let mut side = Vec::new();
+                if a.task_id.is_some() || running.entry.as_ref().is_some_and(|e| e.task_id.is_some()) {
+                    side.push(Perm::write(Resource::Tasks));
+                }
                 Ok(Prepared {
-                    op: self.pending(spec, &ws, summary, details),
+                    op: with_needs(
+                        self.pending(spec, &ws, summary, details),
+                        reads.iter().copied().chain(side),
+                    ),
                     ws,
                     action: Action::StartTimer {
                         args: StartTimerArgs {
@@ -436,6 +793,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                             tag_ids,
                             note,
                             billable: a.billable,
+                            task_id: a.task_id,
                         },
                         expect_running,
                     },
@@ -454,29 +812,49 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     _ => "Resume",
                 };
                 let (summary, details) = match &timer.entry {
-                    Some(e) => (
-                        format!("{verb} the timer"),
-                        vec![OpDetail {
+                    Some(e) => {
+                        let mut details = vec![OpDetail {
                             label: "Entry".into(),
                             value: describe_entry(e),
-                        }],
-                    ),
+                        }];
+                        // An MCP stop is the user's explicit stop: it completes the task of the timer.
+                        if spec.name == "stop_timer" && e.task_id.is_some() {
+                            details.push(OpDetail {
+                                label: "Task".into(),
+                                value: format!(
+                                    "\"{}\" -> done",
+                                    clean(e.task_title.as_deref().unwrap_or("(task)"), 80)
+                                ),
+                            });
+                        }
+                        (format!("{verb} the timer"), details)
+                    }
                     None => (format!("{verb} the timer (no timer is active)"), vec![]),
                 };
                 let expect = timer.entry.as_ref().map(|e| e.id.clone());
+                // Stopping completes the task of the timer.
+                let side = (spec.name == "stop_timer"
+                    && timer.entry.as_ref().is_some_and(|e| e.task_id.is_some()))
+                .then(|| Perm::write(Resource::Tasks));
                 let action = match spec.name {
                     "stop_timer" => Action::StopTimer { expect },
                     "pause_timer" => Action::PauseTimer { expect },
                     _ => Action::ResumeTimer { expect },
                 };
                 Ok(Prepared {
-                    op: self.pending(spec, &ws, summary, details),
+                    op: with_needs(self.pending(spec, &ws, summary, details), side),
                     ws,
                     action,
                 })
             }
             "create_entry" => {
                 let a: CreateEntryIn = parse_args(args)?;
+                *reads = lookup_reads(
+                    true,
+                    a.project_id.is_some(),
+                    a.tag_ids.as_ref().is_some_and(|t| !t.is_empty()),
+                    a.task_id.is_some(),
+                );
                 let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
                 let start_ms = parse_instant(&a.start, tz)?;
                 let end_ms = parse_instant(&a.end, tz)?;
@@ -486,7 +864,13 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                 check_span(start_ms, end_ms)?;
                 let tag_ids = a.tag_ids.unwrap_or_default();
                 let refs = self
-                    .resolve_refs(&ws, Some(&a.activity_id), a.project_id.as_deref(), &tag_ids)
+                    .resolve_refs(
+                        &ws,
+                        Some(&a.activity_id),
+                        a.project_id.as_deref(),
+                        &tag_ids,
+                        a.task_id.as_deref(),
+                    )
                     .await?;
                 let note = a.note.unwrap_or_default();
                 let zone_name = tz.name();
@@ -497,7 +881,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                 }];
                 details.extend(ref_details(&refs, &note));
                 Ok(Prepared {
-                    op: self.pending(spec, &ws, summary, details),
+                    op: with_needs(self.pending(spec, &ws, summary, details), reads.iter().copied()),
                     ws,
                     action: Action::CreateEntry(NewEntry {
                         activity_id: a.activity_id,
@@ -507,34 +891,62 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                         note,
                         tag_ids,
                         billable: a.billable,
+                        task_id: a.task_id,
                     }),
                 })
             }
             "update_entry" => {
                 let a: UpdateEntryIn = parse_args(args)?;
+                *reads = lookup_reads(
+                    a.activity_id.is_some(),
+                    matches!(&a.project_id, Some(Some(_))),
+                    a.tag_ids.as_ref().is_some_and(|t| !t.is_empty()),
+                    matches!(&a.task_id, Some(Some(_))),
+                );
                 let ws = self.backend.resolve_workspace(a.workspace.as_deref()).await?;
-                let current = self.backend.get_entry(&ws, &a.id).await?;
-                if current.locked {
-                    return Err(ToolError::invalid("This entry is locked and cannot be changed.").into());
-                }
+                // What the input alone decides is checked before anything is looked up, so the answer cannot
+                // depend on the stored entry: an unknown id and an existing one look alike to a client that may
+                // not read entries.
                 let start_ms = a.start.as_deref().map(|s| parse_instant(s, tz)).transpose()?;
                 let end_ms = a.end.as_deref().map(|s| parse_instant(s, tz)).transpose()?;
                 let now = self.backend.now_ms();
                 for ms in start_ms.iter().chain(end_ms.iter()) {
                     check_bounds(*ms, now)?;
                 }
+                if let (Some(start), Some(end)) = (start_ms, end_ms) {
+                    check_span(start, end)?;
+                }
+                let current = self
+                    .backend
+                    .get_entry(&ws, &a.id)
+                    .await
+                    .map_err(|e| neutral_if_missing(e, &ws))?;
+                if current.locked {
+                    return Err(PrepareEnd::Neutral(
+                        ToolError::invalid("This entry is locked and cannot be changed."),
+                        ws.clone(),
+                    ));
+                }
                 let merged_start = start_ms.unwrap_or(current.start_ms);
                 let merged_end = end_ms.or(current.end_ms);
                 if let Some(end) = merged_end {
-                    check_span(merged_start, end)?;
+                    // Depends on the stored times (one of start and end was not given): gated like a read.
+                    check_span(merged_start, end).map_err(|e| PrepareEnd::Neutral(e, ws.clone()))?;
                 }
                 let tag_ids = a.tag_ids.clone();
+                // An entry keeps a task it already has, even an archived one; a new one is validated.
+                let new_task = a
+                    .task_id
+                    .as_ref()
+                    .and_then(|t| t.as_deref())
+                    .filter(|t| current.task_id.as_deref() != Some(*t));
                 let refs = self
                     .resolve_refs(
                         &ws,
                         a.activity_id.as_deref(),
                         a.project_id.as_ref().and_then(|p| p.as_deref()),
                         tag_ids.as_deref().unwrap_or(&[]),
+                        new_task,
                     )
                     .await?;
                 let mut details = Vec::new();
@@ -570,6 +982,16 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                         Some(&refs.tags.join(", ")),
                     ));
                 }
+                if let Some(t) = &a.task_id {
+                    let new = match t {
+                        Some(id) if current.task_id.as_deref() == Some(id.as_str()) => {
+                            current.task_title.as_deref()
+                        }
+                        Some(_) => refs.task.as_deref(),
+                        None => None,
+                    };
+                    details.push(change_detail("Task", current.task_title.as_deref(), new));
+                }
                 if let Some(n) = &a.note {
                     details.push(change_detail("Note", Some(&current.note), Some(n)));
                 }
@@ -589,9 +1011,10 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     note: a.note,
                     tag_ids: a.tag_ids,
                     billable: a.billable,
+                    task_id: a.task_id,
                 };
                 Ok(Prepared {
-                    op: self.pending(spec, &ws, summary, details),
+                    op: with_needs(self.pending(spec, &ws, summary, details), reads.iter().copied()),
                     ws,
                     action: Action::UpdateEntry {
                         id: a.id,
@@ -638,26 +1061,27 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let mut op;
-                if found.is_empty() {
+                let op = if found.is_empty() {
                     // Nothing can be deleted. The call still passes the gate,
                     // as a read: a denied or revoked integration must not
                     // learn which ids exist.
-                    op = self.pending(
-                        spec,
-                        &ws,
-                        "Check entries for deletion (none deletable)".into(),
-                        vec![],
-                    );
-                    op.category = Category::Read;
+                    probe(
+                        self.pending(
+                            spec,
+                            &ws,
+                            "Check entries for deletion (none deletable)".into(),
+                            vec![],
+                        ),
+                        &[],
+                    )
                 } else {
                     let summary = format!(
                         "Delete {} {}",
                         found.len(),
                         if found.len() == 1 { "entry" } else { "entries" }
                     );
-                    op = self.pending(spec, &ws, summary, details);
-                }
+                    self.pending(spec, &ws, summary, details)
+                };
                 Ok(Prepared {
                     op,
                     ws,
@@ -674,9 +1098,15 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
 
     /// Runs the prepared action. Returns the structured result and the ids of
     /// affected entries (for the audit log).
-    async fn execute(&self, ws: &WorkspaceRef, action: Action) -> Result<(Value, Vec<String>), ToolError> {
+    async fn execute(
+        &self,
+        ws: &WorkspaceRef,
+        action: Action,
+        redact: Redact,
+    ) -> Result<(Value, Vec<String>), ToolError> {
         let now = self.backend.now_ms();
         match action {
+            Action::Fail(e) => Err(e),
             Action::GetContext => {
                 let c = self.backend.context().await?;
                 let tz = time::parse_tz(&c.time_zone);
@@ -687,11 +1117,14 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     locale: c.locale,
                     active_workspace: c.active_workspace,
                     workspaces: c.workspaces,
-                    timer: timer_out(&c.timer, None, now),
+                    timer: redact
+                        .shows(Resource::Timer)
+                        .then(|| redact.timer(&c.timer, None, now)),
                 };
                 Ok((to_value(&out), vec![]))
             }
             Action::ListProjects(q) => {
+                self.require_org_read(ws, CatalogueRes::Project).await?;
                 let projects = self.backend.list_projects(ws, q).await?;
                 Ok((
                     to_value(&ProjectsOut {
@@ -721,6 +1154,18 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     vec![],
                 ))
             }
+            Action::ListCostCenters { include_inactive } => {
+                self.require_org_read(ws, CatalogueRes::CostCenter).await?;
+                let cost_centers = self.backend.list_cost_centers(ws, include_inactive).await?;
+                Ok((
+                    to_value(&CostCentersOut {
+                        cost_centers,
+                        workspace: ws.clone(),
+                    }),
+                    vec![],
+                ))
+            }
+            Action::Catalogue(op) => self.execute_catalogue(ws, op).await,
             Action::ListEntries {
                 q,
                 limit,
@@ -739,7 +1184,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                 } else {
                     None
                 };
-                let entries = all.iter().map(|e| entry_out(e, now)).collect();
+                let entries = all.iter().map(|e| redact.entry(e, now)).collect();
                 let out = EntriesOut {
                     entries,
                     next_cursor,
@@ -749,9 +1194,78 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
             }
             Action::GetEntry(id) => {
                 let e = self.backend.get_entry(ws, &id).await?;
-                Ok((to_value(&entry_out(&e, now)), vec![]))
+                Ok((to_value(&redact.entry(&e, now)), vec![]))
+            }
+            Action::ListTasks {
+                q,
+                limit,
+                after,
+                query_hash,
+            } => {
+                let mut all = self.backend.list_tasks(ws, q).await?;
+                all.sort_by(|a, b| (b.created_ms, &b.id).cmp(&(a.created_ms, &a.id)));
+                if let Some(c) = &after {
+                    all.retain(|t| (t.created_ms, t.id.as_str()) < (c.s, c.i.as_str()));
+                }
+                let more = all.len() > limit;
+                all.truncate(limit);
+                let next_cursor = if more {
+                    all.last()
+                        .map(|t| cursor::encode(t.created_ms, &t.id, &query_hash))
+                } else {
+                    None
+                };
+                let tz = self.zone();
+                let out = TasksOut {
+                    tasks: all.iter().map(|t| redact.task(t, tz.name())).collect(),
+                    next_cursor,
+                    workspace: ws.clone(),
+                };
+                Ok((to_value(&out), vec![]))
+            }
+            Action::GetTask(id) => {
+                let t = self.backend.get_task(ws, &id).await?;
+                Ok((to_value(&redact.task(&t, self.zone().name())), vec![]))
+            }
+            Action::CreateTask(t) => {
+                let created = self.backend.create_task(ws, t).await?;
+                let ids = vec![created.id.clone()];
+                Ok((to_value(&redact.task(&created, self.zone().name())), ids))
+            }
+            Action::UpdateTask {
+                id,
+                change,
+                expect_updated_at,
+            } => {
+                // Re-check right before writing; the backend checks again, atomically.
+                let current = self.backend.get_task(ws, &id).await?;
+                if current.updated_at != expect_updated_at {
+                    return Err(task_changed_error());
+                }
+                let updated = self
+                    .backend
+                    .update_task(ws, &id, change, expect_updated_at)
+                    .await?;
+                Ok((to_value(&redact.task(&updated, self.zone().name())), vec![id]))
+            }
+            Action::DeleteTask {
+                id,
+                expect_updated_at,
+                blocked,
+            } => {
+                if let Some(e) = blocked {
+                    return Err(e);
+                }
+                self.backend.delete_task(ws, &id, expect_updated_at).await?;
+                let out = DeleteTaskOut {
+                    deleted: true,
+                    id: id.clone(),
+                    workspace: ws.clone(),
+                };
+                Ok((to_value(&out), vec![id]))
             }
             Action::Summarize(q) => {
+                let q_group = q.group_by;
                 let d = self.backend.summarize(ws, q).await?;
                 let out = SummaryOut {
                     total_minutes: d.total_minutes,
@@ -760,8 +1274,8 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                         .groups
                         .into_iter()
                         .map(|g| SummaryGroup {
+                            label: redact.summary_label(q_group, &g.key, g.label),
                             key: g.key,
-                            label: g.label,
                             minutes: g.minutes,
                             billable_minutes: g.billable_minutes,
                         })
@@ -772,7 +1286,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
             }
             Action::GetTimer => {
                 let t = self.backend.timer().await?;
-                Ok((to_value(&timer_out(&t, None, now)), vec![]))
+                Ok((to_value(&redact.timer(&t, None, now)), vec![]))
             }
             Action::StartTimer { args, expect_running } => {
                 let t = self
@@ -780,7 +1294,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     .start_timer(ws, args, expect_running.as_deref())
                     .await?;
                 let ids = t.entry.iter().map(|e| e.id.clone()).collect();
-                Ok((to_value(&timer_out(&t, None, now)), ids))
+                Ok((to_value(&redact.timer(&t, None, now)), ids))
             }
             Action::StopTimer { expect } => {
                 let stopped = self.backend.stop_timer(ws, expect.as_deref()).await?;
@@ -790,22 +1304,22 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     paused_since_ms: None,
                 };
                 let ids = stopped.iter().map(|e| e.id.clone()).collect();
-                Ok((to_value(&timer_out(&idle, stopped.as_ref(), now)), ids))
+                Ok((to_value(&redact.timer(&idle, stopped.as_ref(), now)), ids))
             }
             Action::PauseTimer { expect } => {
                 let t = self.backend.pause_timer(ws, expect.as_deref()).await?;
                 let ids = t.entry.iter().map(|e| e.id.clone()).collect();
-                Ok((to_value(&timer_out(&t, None, now)), ids))
+                Ok((to_value(&redact.timer(&t, None, now)), ids))
             }
             Action::ResumeTimer { expect } => {
                 let t = self.backend.resume_timer(ws, expect.as_deref()).await?;
                 let ids = t.entry.iter().map(|e| e.id.clone()).collect();
-                Ok((to_value(&timer_out(&t, None, now)), ids))
+                Ok((to_value(&redact.timer(&t, None, now)), ids))
             }
             Action::CreateEntry(e) => {
                 let created = self.backend.create_entry(ws, e).await?;
                 let ids = vec![created.id.clone()];
-                Ok((to_value(&entry_out(&created, now)), ids))
+                Ok((to_value(&redact.entry(&created, now)), ids))
             }
             Action::UpdateEntry {
                 id,
@@ -821,7 +1335,7 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
                     .backend
                     .update_entry(ws, &id, change, expect_updated_at)
                     .await?;
-                Ok((to_value(&entry_out(&updated, now)), vec![id]))
+                Ok((to_value(&redact.entry(&updated, now)), vec![id]))
             }
             Action::DeleteEntries {
                 found,
@@ -849,6 +1363,10 @@ impl<B: Backend, G: Gate> ZeimaServer<B, G> {
 
 enum PrepareEnd {
     Error(ToolError),
+    /// A reference (id) the call names is unknown, archived or locked. It must not be answered before the gate:
+    /// the call passes it as a neutral read (see `Action::Fail`), so an integration that may not read learns
+    /// nothing about which ids exist, and the attempt is audited.
+    Neutral(ToolError, WorkspaceRef),
 }
 
 impl From<ToolError> for PrepareEnd {
@@ -857,8 +1375,21 @@ impl From<ToolError> for PrepareEnd {
     }
 }
 
+/// `NotFound` of a lookup by id becomes a neutral (gated) failure, other errors stay as they are.
+fn neutral_if_missing(e: ToolError, ws: &WorkspaceRef) -> PrepareEnd {
+    if e.kind == crate::error::ToolErrorKind::NotFound {
+        PrepareEnd::Neutral(e, ws.clone())
+    } else {
+        PrepareEnd::Error(e)
+    }
+}
+
 fn changed_error() -> ToolError {
     ToolError::conflict("The entry changed since it was shown for approval; nothing was changed.")
+}
+
+fn task_changed_error() -> ToolError {
+    ToolError::conflict("The task changed since it was shown for approval; nothing was changed.")
 }
 
 fn parse_args<T: DeserializeOwned + Validate>(args: Option<JsonObject>) -> Result<T, ToolError> {
@@ -892,12 +1423,12 @@ async fn first<T>(work: impl Future<Output = T>, cancelled: impl Future<Output =
     .await
 }
 
-pub fn deny_message(reason: DenyReason, category: Category) -> String {
+pub fn deny_message(reason: DenyReason) -> String {
     match reason {
-        DenyReason::Policy => format!(
-            "Zeima's settings do not allow this integration to {} data.",
-            category.as_str()
-        ),
+        // The same text for every resource and action: a call that fails an existence check is gated as a read,
+        // and a denied client must not tell it from one that got as far as its write or delete, nor learn which
+        // of the things the call needs was refused.
+        DenyReason::Policy => "Zeima's settings do not allow this integration to do this.".into(),
         DenyReason::User => "The user declined this action in Zeima.".into(),
         DenyReason::Timeout => {
             "The user did not answer the approval request in Zeima within 2 minutes.".into()
@@ -986,8 +1517,22 @@ fn describe_entry(e: &EntryView) -> String {
     s
 }
 
+fn describe_task(t: &TaskView) -> String {
+    let mut s = format!("{} ({})", clean(&t.title, 80), t.status.as_str());
+    if let Some(p) = &t.project_name {
+        s.push_str(&format!(", {}", clean(p, 80)));
+    }
+    s
+}
+
 fn ref_details(refs: &Refs, note: &str) -> Vec<OpDetail> {
     let mut d = Vec::new();
+    if let Some(t) = &refs.task {
+        d.push(OpDetail {
+            label: "Task".into(),
+            value: clean(t, 80),
+        });
+    }
     if let Some(a) = &refs.activity {
         d.push(OpDetail {
             label: "Activity".into(),
@@ -1026,38 +1571,133 @@ fn change_detail(label: &str, old: Option<&str>, new: Option<&str>) -> OpDetail 
     }
 }
 
-pub fn entry_out(e: &EntryView, now_ms: i64) -> EntryOut {
-    EntryOut {
-        id: e.id.clone(),
-        start: format_in_zone(e.start_ms, &e.tz),
-        end: e.end_ms.map(|ms| format_in_zone(ms, &e.tz)),
-        duration_minutes: duration_minutes(e.start_ms, e.end_ms, now_ms),
-        running: e.end_ms.is_none(),
-        activity_id: e.activity_id.clone(),
-        activity_name: e.activity_name.clone(),
-        project_id: e.project_id.clone(),
-        project_name: e.project_name.clone(),
-        tag_ids: e.tag_ids.clone(),
-        tag_names: e.tag_names.clone(),
-        note: e.note.clone(),
-        billable: e.billable,
-        locked: e.locked,
-        source: e.source.clone(),
-        workspace: e.workspace.clone(),
+/// Which resources' names may appear in a result: what the gate returned in `GateOutcome::Proceed::visible`.
+/// Names of the others are dropped and only ids stay (they are opaque and let the client round-trip an update).
+/// The timer's entry is shown only with time entries visible.
+#[derive(Clone, Copy, Debug)]
+pub struct Redact(pub ResourceSet);
+
+impl Redact {
+    /// Everything shown (tests, and callers that already know the person may see it).
+    pub const ALL: Redact = Redact(ResourceSet::ALL);
+
+    pub fn shows(self, r: Resource) -> bool {
+        self.0.contains(r)
+    }
+
+    pub fn entry(self, e: &EntryView, now_ms: i64) -> EntryOut {
+        EntryOut {
+            id: e.id.clone(),
+            start: format_in_zone(e.start_ms, &e.tz),
+            end: e.end_ms.map(|ms| format_in_zone(ms, &e.tz)),
+            duration_minutes: duration_minutes(e.start_ms, e.end_ms, now_ms),
+            running: e.end_ms.is_none(),
+            activity_id: e.activity_id.clone(),
+            activity_name: e
+                .activity_name
+                .clone()
+                .filter(|_| self.shows(Resource::Activities)),
+            project_id: e.project_id.clone(),
+            project_name: e.project_name.clone().filter(|_| self.shows(Resource::Projects)),
+            tag_ids: e.tag_ids.clone(),
+            tag_names: if self.shows(Resource::Tags) {
+                e.tag_names.clone()
+            } else {
+                vec![]
+            },
+            task_id: e.task_id.clone(),
+            task_title: e.task_title.clone().filter(|_| self.shows(Resource::Tasks)),
+            note: e.note.clone(),
+            billable: e.billable,
+            locked: e.locked,
+            source: e.source.clone(),
+            workspace: e.workspace.clone(),
+        }
+    }
+
+    pub fn task(self, t: &TaskView, tz_name: &str) -> TaskOut {
+        TaskOut {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            notes: t.notes.clone(),
+            project_id: t.project_id.clone(),
+            project_name: t.project_name.clone().filter(|_| self.shows(Resource::Projects)),
+            status: t.status,
+            archived: t.archived,
+            created: format_in_zone(t.created_ms, tz_name),
+            completed: t.completed_ms.map(|ms| format_in_zone(ms, tz_name)),
+            tracked_minutes: t.tracked_minutes,
+            entry_count: t.entry_count,
+            workspace: t.workspace.clone(),
+        }
+    }
+
+    pub fn timer(self, t: &TimerView, stopped: Option<&EntryView>, now_ms: i64) -> TimerOut {
+        let entries = self.shows(Resource::TimeEntries);
+        TimerOut {
+            status: t.status,
+            entry: t
+                .entry
+                .as_ref()
+                .filter(|_| entries)
+                .map(|e| self.entry(e, now_ms)),
+            paused_since: t.paused_since_ms.map(|ms| {
+                let tz = t.entry.as_ref().map(|e| e.tz.as_str()).unwrap_or("UTC");
+                format_in_zone(ms, tz)
+            }),
+            stopped_entry: stopped.filter(|_| entries).map(|e| self.entry(e, now_ms)),
+            workspace: t.entry.as_ref().or(stopped).map(|e| e.workspace.clone()),
+        }
+    }
+
+    /// The label of a summary group: the name, or the id (`key`) when the grouped resource may not be shown.
+    pub fn summary_label(self, group_by: GroupBy, key: &str, label: String) -> String {
+        let resource = match group_by {
+            GroupBy::Project => Resource::Projects,
+            GroupBy::Activity => Resource::Activities,
+            GroupBy::Tag => Resource::Tags,
+            GroupBy::Day => return label,
+        };
+        if key == "none" || self.shows(resource) {
+            label
+        } else {
+            key.to_string()
+        }
     }
 }
 
-fn timer_out(t: &TimerView, stopped: Option<&EntryView>, now_ms: i64) -> TimerOut {
-    TimerOut {
-        status: t.status,
-        entry: t.entry.as_ref().map(|e| entry_out(e, now_ms)),
-        paused_since: t.paused_since_ms.map(|ms| {
-            let tz = t.entry.as_ref().map(|e| e.tz.as_str()).unwrap_or("UTC");
-            format_in_zone(ms, tz)
-        }),
-        stopped_entry: stopped.map(|e| entry_out(e, now_ms)),
-        workspace: t.entry.as_ref().or(stopped).map(|e| e.workspace.clone()),
+/// The reads of the resources whose ids a call names (looked up by `prepare`). Computed from the input alone,
+/// before anything is looked up, so a neutral probe carries them whatever happens next.
+fn lookup_reads(activity: bool, project: bool, tags: bool, task: bool) -> Vec<Perm> {
+    [
+        (activity, Resource::Activities),
+        (project, Resource::Projects),
+        (tags, Resource::Tags),
+        (task, Resource::Tasks),
+    ]
+    .into_iter()
+    .filter(|(named, _)| *named)
+    .map(|(_, r)| Perm::read(r))
+    .collect()
+}
+
+/// Adds needs (reads of named ids, writes of side effects); duplicates and the primary are not repeated.
+fn with_needs(mut op: PendingOp, extra: impl IntoIterator<Item = Perm>) -> PendingOp {
+    for p in extra {
+        if p != op.primary && !op.also.contains(&p) {
+            op.also.push(p);
+        }
     }
+    op
+}
+
+/// A neutral probe: the call fails (unknown, locked, archived or blocked), so it is gated as a read of the tool's
+/// resource and of the resources its input names, nothing more. A client that may read all of those learns only
+/// what it could list anyway; one that may not is denied the same way whether or not the id exists.
+fn probe(mut op: PendingOp, reads: &[Perm]) -> PendingOp {
+    op.primary = Perm::read(op.primary.resource);
+    op.also.clear();
+    with_needs(op, reads.iter().copied())
 }
 
 fn to_rmcp_tool(spec: &ToolSpec) -> Tool {

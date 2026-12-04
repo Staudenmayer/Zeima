@@ -96,10 +96,24 @@ impl Core {
     }
 
     pub async fn update_project(&self, id: &str, input: ProjectInput) -> Result<Project> {
+        self.update_project_expecting(id, input, None).await
+    }
+
+    /// Like [`Core::update_project`], but fails with `Error::Conflict` (writing nothing) when the stored
+    /// project's `updated_at` is not `expect_updated_at`. The check runs in the transaction of the write.
+    pub async fn update_project_expecting(
+        &self,
+        id: &str,
+        input: ProjectInput,
+        expect_updated_at: Option<i64>,
+    ) -> Result<Project> {
         let input = input.normalized()?;
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
         let existing = fetch_project(&mut *tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The project changed in the meantime.".into()));
+        }
         check_parent(&mut tx, id, input.parent_id.as_deref()).await?;
         check_cost_center_ref(&mut tx, "costCenterId", input.cost_center_id.as_deref()).await?;
         let s = tx.stamp();
@@ -118,9 +132,29 @@ impl Core {
     /// Soft-deletes a project and its project-scoped tags. Projects with
     /// time entries cannot be deleted; archive them instead.
     pub async fn delete_project(&self, id: &str) -> Result<()> {
+        self.delete_project_expecting(id, None).await
+    }
+
+    /// Like [`Core::delete_project`], with the `updated_at` check of [`Core::update_project_expecting`].
+    pub async fn delete_project_expecting(&self, id: &str, expect_updated_at: Option<i64>) -> Result<()> {
+        self.delete_project_checked(id, expect_updated_at, None).await
+    }
+
+    /// Like [`Core::delete_project_expecting`], and also fails with `Error::Conflict` (writing nothing) when the
+    /// number of project-scoped tags that go with the project is not `expect_tags` (a tag was added or removed
+    /// after the delete was approved). The check runs in the transaction of the write.
+    pub async fn delete_project_checked(
+        &self,
+        id: &str,
+        expect_updated_at: Option<i64>,
+        expect_tags: Option<u32>,
+    ) -> Result<()> {
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
-        fetch_project(&mut *tx.conn(), &ws, id).await?;
+        let existing = fetch_project(&mut *tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The project changed in the meantime.".into()));
+        }
         let has_entries: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM time_entry WHERE project_id = ? AND deleted_at IS NULL)",
         )
@@ -147,6 +181,11 @@ impl Core {
                 .bind(id)
                 .fetch_all(&mut *tx.conn())
                 .await?;
+        if expect_tags.is_some_and(|n| usize::try_from(n).ok() != Some(tag_ids.len())) {
+            return Err(Error::Conflict(
+                "The project's tags changed in the meantime.".into(),
+            ));
+        }
         for tag_id in tag_ids {
             soft_delete(&mut tx, "tag", &tag_id).await?;
         }

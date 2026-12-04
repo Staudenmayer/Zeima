@@ -60,6 +60,14 @@ describe('what each window may call', () => {
     for (const c of BARE_DENIED as string[]) expect(committed('main.json').permissions, c).toContain(allow(c))
   })
 
+  it('lets only the main window delete, create, regenerate or change the permissions of an AI integration, and read the global activity log', () => {
+    for (const c of ['mcp_integration_delete', 'mcp_integration_regenerate', 'mcp_integration_create', 'mcp_integration_set_policy', 'mcp_integration_apply_preset', 'mcp_integration_reset_always_allow', 'mcp_audit_list', 'mcp_audit_count', 'mcp_audit_clients']) {
+      expect(committed('main.json').permissions, c).toContain(allow(c))
+      expect(committed('bare.json').permissions, c).not.toContain(allow(c))
+      expect(committed('ai-approval.json').permissions, c).not.toContain(allow(c))
+    }
+  })
+
   it('has no window that is not described here', () => {
     expect(committed('main.json').windows.concat(committed('bare.json').windows, committed('ai-approval.json').windows).sort()).toEqual(['ai-approval', 'main', 'prompt', 'quickswitch'])
   })

@@ -10,9 +10,12 @@
 pub mod approvals;
 pub mod backend;
 pub mod bridge;
+#[cfg(test)]
+mod catalogue_tests;
 pub mod clientconfig;
 pub mod endpoint;
 pub mod listener;
+pub mod orgrights;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -95,13 +98,13 @@ pub fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         conns: Arc::new(Conns::default()),
         events: ui,
     };
+    app.manage(orgrights::OrgRights::new());
     let host = McpHost::new(svc, endpoint);
     app.manage(Mcp {
         host: host.clone(),
         gate,
     });
     tauri::async_runtime::spawn(async move {
-        let _ = core.ai_audit_prune().await;
         host.refresh().await;
     });
     Ok(())

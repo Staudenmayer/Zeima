@@ -341,15 +341,39 @@ export const commands = {
 	syncDismissConflict: (table: string, rowId: string) => typedError<null, CmdError>(__TAURI_INVOKE("sync_dismiss_conflict", { table, rowId })),
 	mcpStatus: () => typedError<McpStatus, CmdError>(__TAURI_INVOKE("mcp_status")),
 	mcpIntegrationList: () => typedError<AiIntegrationView[], CmdError>(__TAURI_INVOKE("mcp_integration_list")),
-	/**  Creates an integration with the default policy (read allow, write ask, delete ask) and a new token. */
+	/**  Creates an integration with the default policy ("Full access with approval") and a new token. */
 	mcpIntegrationCreate: (client: string, name: string | null) => typedError<CreatedIntegration, CmdError>(__TAURI_INVOKE("mcp_integration_create", { client, name })),
 	mcpIntegrationRename: (id: string, name: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_rename", { id, name })),
-	mcpIntegrationSetPolicy: (id: string, policy: Policy) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_set_policy", { id, policy })),
-	/**  Replaces the token (the old one stops working, open connections close) and returns the new one, once. */
-	mcpIntegrationRotateToken: (id: string) => typedError<string, CmdError>(__TAURI_INVOKE("mcp_integration_rotate_token", { id })),
-	/**  The integration's token stops working at once; open connections close and pending prompts are dropped. */
-	mcpIntegrationRevoke: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_revoke", { id })),
-	mcpAuditList: (integrationId: string | null, before: number | null, limit: number) => typedError<AiAuditRow[], CmdError>(__TAURI_INVOKE("mcp_audit_list", { integrationId, before, limit })),
+	/**
+	 *  Replaces the matrix (normalized: a missing resource is all deny, an action a resource lacks is deny). An
+	 *  "always allowed" flag stays only where it was set and the write decision did not change.
+	 */
+	mcpIntegrationSetPolicy: (id: string, policy: PolicyMatrix) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_set_policy", { id, policy })),
+	/**  Applies one of the presets and clears every "always allowed". */
+	mcpIntegrationApplyPreset: (id: string, preset: PolicyPreset) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_apply_preset", { id, preset })),
+	/**  Takes "always allow" back for one resource: its writes are asked again. */
+	mcpIntegrationResetAlwaysAllow: (id: string, resource: Resource) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_reset_always_allow", { id, resource })),
+	/**
+	 *  Regenerates the token: the old one stops working at once (open connections close, pending prompts are dropped,
+	 *  the generation is bumped) and the new one is returned, once. Also re-activates a legacy revoked integration. The
+	 *  app then shows the command that updates the AI client.
+	 */
+	mcpIntegrationRegenerate: (id: string) => typedError<string, CmdError>(__TAURI_INVOKE("mcp_integration_regenerate", { id })),
+	/**
+	 *  Removes the integration: the client loses access at once (the row goes, so its token matches nothing; open
+	 *  connections close, pending prompts are dropped). Its activity log stays (rows keep the name and kind). The
+	 *  client's own configuration is not touched.
+	 */
+	mcpIntegrationDelete: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_delete", { id })),
+	/**
+	 *  The global activity log, newest first, optionally of one client and/or one outcome. Rows of deleted clients
+	 *  are included (`integrationExists` is false).
+	 */
+	mcpAuditList: (integrationId: string | null, outcome: string | null, before: number | null, beforeId: string | null, limit: number) => typedError<AiAuditRow[], CmdError>(__TAURI_INVOKE("mcp_audit_list", { integrationId, outcome, before, beforeId, limit })),
+	/**  Rows of the activity log matching the filter (merged reads and denials count once). */
+	mcpAuditCount: (integrationId: string | null, outcome: string | null) => typedError<number | null, CmdError>(__TAURI_INVOKE("mcp_audit_count", { integrationId, outcome })),
+	/**  The clients that appear in the log, deleted ones included (for the filter). */
+	mcpAuditClients: () => typedError<AiAuditClient[], CmdError>(__TAURI_INVOKE("mcp_audit_clients")),
 	/**  The requests waiting for an answer, oldest first (the one on screen is the first). */
 	mcpApprovalPending: () => typedError<ApprovalRequest[], CmdError>(__TAURI_INVOKE("mcp_approval_pending")),
 	mcpApprovalAnswer: (id: string, answer: ApprovalAnswer) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_approval_answer", { id, answer })),
@@ -646,12 +670,30 @@ export type AddonTimelineItem = {
 	note: string,
 };
 
+/**  A client that appears in the activity log. */
+export type AiAuditClient = {
+	integrationId: string,
+	integrationName: string,
+	clientKind: string,
+	integrationExists: boolean,
+};
+
 export type AiAuditRow = {
 	id: string,
 	ts: number,
 	integrationId: string,
+	/**
+	 *  The client's name when the call was recorded (empty only for rows whose integration was already gone at the
+	 *  time of migration 0040).
+	 */
+	integrationName: string,
+	clientKind: string,
+	/**  The integration still exists (filled by the query, not stored). */
+	integrationExists: boolean,
 	tool: string,
 	category: string,
+	resource: string | null,
+	action: string | null,
 	outcome: string,
 	summary: string,
 	wsId: string | null,
@@ -665,8 +707,10 @@ export type AiIntegrationView = {
 	name: string,
 	/**  `claude_desktop`, `claude_code`, `codex`, `gemini_cli`, `vscode`, `cursor` or `custom`. */
 	client: string,
-	policy: Policy,
-	alwaysAllowWrite: boolean,
+	/**  One cell per resource (what the client may read, change and delete; "always allowed" per cell). */
+	policy: PolicyMatrix,
+	/**  The preset the matrix equals (the "always allowed" flags do not count), `None` when it is custom. */
+	preset: PolicyPreset | null,
 	createdAt: number,
 	lastUsedAt: number | null,
 	revokedAt: number | null,
@@ -740,7 +784,12 @@ export type ApprovalRequest = {
 	integrationName: string,
 	client: string,
 	tool: string,
+	/**  The action of the tool's primary permission. */
 	category: Category,
+	/**  The resource of the tool's primary permission. */
+	resource: Resource,
+	/**  Everything else the call needs (reads of what it names, writes of its side effects). */
+	also: Perm[],
 	workspaceName: string,
 	summary: string,
 	details: ApprovalDetail[],
@@ -1419,6 +1468,12 @@ export type Pause = {
 
 export type PauseKind = "manual" | "auto_lunch" | "auto_idle" | "auto_night" | "auto_lock";
 
+/**  One thing a call needs: an action on a resource. */
+export type Perm = {
+	resource: Resource,
+	action: Category,
+};
+
 /**
  *  What an addon may do. The user grants all requested permissions when
  *  installing; host functions check them on every call.
@@ -1472,12 +1527,12 @@ export type PlanStatus = "valid" | "grace" |
 /**  Whether colleagues can look up when they are busy (meetings, approved absences) while planning a meeting. */
 export type PlanningVisibility = "org" | "off";
 
-/**  Per-integration permissions. Default: read allow, write ask, delete ask. */
-export type Policy = {
-	read: Decision,
-	write: Decision,
-	delete: Decision,
+/**  One [`ResourcePolicy`] per [`Resource::ALL`], in that order. */
+export type PolicyMatrix = {
+	cells: ResourcePolicy[],
 };
+
+export type PolicyPreset = "readOnly" | "timeTracking" | "fullWithApproval";
 
 export type PolicySettings = {
 	/**  Finished entries must name a project. */
@@ -1692,6 +1747,21 @@ export type ReportRow = {
 	billableMs: number,
 	entryCount: number,
 	children: ReportRow[],
+};
+
+/**  What an integration may touch. Each has its own [`Policy`] cell in the [`PolicyMatrix`]. */
+export type Resource = "context" | "timeEntries" | "timer" | "tasks" | "reports" | "projects" | "activities" | "tags" | "costCenters";
+
+/**
+ *  The decisions for one resource, as stored. `always_allow_write` turns a write `ask` into `allow` (only where
+ *  [`Resource::always_allow_offered`]).
+ */
+export type ResourcePolicy = {
+	resource: Resource,
+	read: Decision,
+	write: Decision,
+	delete: Decision,
+	alwaysAllowWrite: boolean,
 };
 
 /**  A place for meetings, with room for `capacity` people. */

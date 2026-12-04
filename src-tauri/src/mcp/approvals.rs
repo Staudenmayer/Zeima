@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
-use zeima_core::{AiAuditInput, AiIntegration, Core};
-use zeima_mcp::{decide, AuditOutcome, Category, Decision, DenyReason, Gate, GateOutcome, PendingOp, Policy};
+use zeima_core::{AiAuditInput, AiIntegration, AiPolicyCell, Core};
+use zeima_mcp::{
+    decide_all, readable, AuditOutcome, Category, Decision, DenyReason, Gate, GateOutcome, PendingOp, Perm,
+    PolicyMatrix, Resource, ResourcePolicy, ResourceSet,
+};
 
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_PENDING_PER_INTEGRATION: usize = 3;
@@ -47,7 +50,12 @@ pub struct ApprovalRequest {
     pub integration_name: String,
     pub client: String,
     pub tool: String,
+    /// The action of the tool's primary permission.
     pub category: Category,
+    /// The resource of the tool's primary permission.
+    pub resource: Resource,
+    /// Everything else the call needs (reads of what it names, writes of its side effects).
+    pub also: Vec<Perm>,
     pub workspace_name: String,
     pub summary: String,
     pub details: Vec<ApprovalDetail>,
@@ -238,9 +246,26 @@ impl<U: ApprovalUi> DesktopGate<U> {
     }
 
     /// `generation`: the integration's withdrawal count from before it was read; if it changed since, the
-    /// integration was revoked meanwhile and nothing is queued.
-    async fn ask(&self, op: &PendingOp, integration: &AiIntegration, generation: u64) -> GateOutcome {
-        let always = Policy::always_allow_offered(op.category);
+    /// integration was revoked meanwhile and nothing is queued. `matrix` and `visible` come from the same read
+    /// of the policy as the decision that led here.
+    async fn ask(
+        &self,
+        op: &PendingOp,
+        integration: &AiIntegration,
+        generation: u64,
+        matrix: &PolicyMatrix,
+        visible: ResourceSet,
+    ) -> GateOutcome {
+        let always = always_allow_offered(op);
+        // The writes whose cell asks: "always allow" stores the flag for exactly these.
+        let always_for: Vec<Resource> = if always {
+            write_resources(op)
+                .into_iter()
+                .filter(|r| matrix.enforced(*r).write == Decision::Ask)
+                .collect()
+        } else {
+            vec![]
+        };
         let (id, rx) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.generation(&integration.id) != generation {
@@ -265,7 +290,9 @@ impl<U: ApprovalUi> DesktopGate<U> {
                 integration_name: clean(&integration.name, 80),
                 client: integration.client.clone(),
                 tool: op.tool.to_string(),
-                category: op.category,
+                category: op.category(),
+                resource: op.primary.resource,
+                also: op.also.clone(),
                 workspace_name: clean(&op.workspace.name, 80),
                 summary: clean(&op.summary, SUMMARY_MAX),
                 details: op
@@ -315,40 +342,89 @@ impl<U: ApprovalUi> DesktopGate<U> {
             Ok(Ok(_)) if !self.still_active(&integration.id).await => GateOutcome::Denied {
                 reason: DenyReason::IntegrationRevoked,
             },
-            Ok(Ok(ApprovalAnswer::Allow)) => GateOutcome::Proceed { asked: true },
+            Ok(Ok(ApprovalAnswer::Allow)) => GateOutcome::Proceed { asked: true, visible },
             Ok(Ok(ApprovalAnswer::AlwaysAllow)) => {
-                if always
-                    && self
+                if always {
+                    let names: Vec<&str> = always_for.iter().map(|r| r.as_str()).collect();
+                    if self
                         .core
-                        .ai_integration_always_allow_write(&integration.id)
+                        .ai_policy_always_allow_write(&integration.id, &names)
                         .await
                         .is_err()
-                {
-                    eprintln!("mcp: could not store \"always allow\"");
+                    {
+                        eprintln!("mcp: could not store \"always allow\"");
+                    }
                 }
-                GateOutcome::Proceed { asked: true }
+                GateOutcome::Proceed { asked: true, visible }
             }
         }
     }
 }
 
-/// The integration's policy as `zeima_mcp::Policy`. An unreadable value counts as `deny`; "always allow" turns a
-/// write `ask` into `allow` (never a `deny`).
-pub fn policy_of(i: &AiIntegration) -> Policy {
-    let parse = |s: &str| match s {
+/// The integration's matrix. An unreadable decision counts as `deny`, an unknown resource is ignored and a missing
+/// one is all `deny` (fail closed); "always allow" is kept only where the resource offers it.
+pub fn policy_of(i: &AiIntegration) -> PolicyMatrix {
+    PolicyMatrix::from_cells(i.policy.iter().filter_map(|c| {
+        Some(ResourcePolicy {
+            resource: Resource::parse(&c.resource)?,
+            read: parse_decision(&c.read),
+            write: parse_decision(&c.write),
+            delete: parse_decision(&c.delete),
+            always_allow_write: c.always_allow_write,
+        })
+    }))
+}
+
+fn parse_decision(s: &str) -> Decision {
+    match s {
         "allow" => Decision::Allow,
         "ask" => Decision::Ask,
         _ => Decision::Deny,
-    };
-    let mut policy = Policy {
-        read: parse(&i.policy_read),
-        write: parse(&i.policy_write),
-        delete: parse(&i.policy_delete),
-    };
-    if i.always_allow_write && policy.write == Decision::Ask {
-        policy.write = Decision::Allow;
     }
-    policy
+}
+
+/// The matrix as stored cells (`Resource::as_str`, decisions as strings).
+pub fn cells_of(m: &PolicyMatrix) -> Vec<AiPolicyCell> {
+    m.cells
+        .iter()
+        .map(|c| AiPolicyCell {
+            resource: c.resource.as_str().to_string(),
+            read: decision_str(c.read).to_string(),
+            write: decision_str(c.write).to_string(),
+            delete: decision_str(c.delete).to_string(),
+            always_allow_write: c.always_allow_write,
+        })
+        .collect()
+}
+
+/// The legacy `policy_*` columns: the strictest value per action, so an older app never grants more.
+pub fn legacy_of(m: &PolicyMatrix) -> [&'static str; 3] {
+    let p = m.legacy_summary();
+    [
+        decision_str(p.read),
+        decision_str(p.write),
+        decision_str(p.delete),
+    ]
+}
+
+/// The resources a call changes (every `Write` among its needs).
+fn write_resources(op: &PendingOp) -> Vec<Resource> {
+    let mut v: Vec<Resource> = Vec::new();
+    for p in op.needs().filter(|p| p.action == Category::Write) {
+        if !v.contains(&p.resource) {
+            v.push(p.resource);
+        }
+    }
+    v
+}
+
+/// "Always allow" may be offered when the call deletes nothing, changes something, and everything it changes is a
+/// resource that offers it (entries, timer, tasks; never the catalogue).
+fn always_allow_offered(op: &PendingOp) -> bool {
+    let writes = write_resources(op);
+    op.needs().all(|p| p.action != Category::Delete)
+        && !writes.is_empty()
+        && writes.iter().all(|r| r.always_allow_offered())
 }
 
 pub fn decision_str(d: Decision) -> &'static str {
@@ -416,20 +492,31 @@ impl<U: ApprovalUi> Gate for DesktopGate<U> {
                 };
             }
         };
-        match decide(&policy_of(&integration), None, op.category) {
+        // One read of the policy decides and tells which names may be shown.
+        let matrix = policy_of(&integration);
+        let needs: Vec<Perm> = op.needs().collect();
+        let visible = readable(&matrix, None).union(op.read_resources());
+        match decide_all(&matrix, None, &needs) {
             Decision::Deny => GateOutcome::Denied {
                 reason: DenyReason::Policy,
             },
-            Decision::Allow => GateOutcome::Proceed { asked: false },
-            Decision::Ask => self.ask(op, &integration, generation).await,
+            Decision::Allow => GateOutcome::Proceed {
+                asked: false,
+                visible,
+            },
+            Decision::Ask => self.ask(op, &integration, generation, &matrix, visible).await,
         }
     }
 
     async fn record(&self, op: &PendingOp, outcome: AuditOutcome, affected_ids: &[String]) {
         let row = AiAuditInput {
             integration_id: op.integration_id.clone(),
+            integration_name: clean(&op.integration_name, 80),
+            client_kind: op.client_kind.clone(),
             tool: op.tool.to_string(),
-            category: op.category.as_str().to_string(),
+            category: op.category().as_str().to_string(),
+            resource: Some(op.primary.resource.as_str().to_string()),
+            action: Some(op.primary.action.as_str().to_string()),
             outcome: outcome.as_str().to_string(),
             summary: clean(&op.summary, SUMMARY_MAX),
             ws_id: Some(op.workspace.id.clone()),
@@ -496,7 +583,13 @@ mod tests {
                 .unwrap(),
         );
         let integration = core
-            .ai_integration_create("claude_code", "Claude Code", &[7; 32])
+            .ai_integration_create(
+                "claude_code",
+                "Claude Code",
+                &[7; 32],
+                &cells_of(&PolicyMatrix::default()),
+                legacy_of(&PolicyMatrix::default()),
+            )
             .await
             .unwrap();
         let ui = Arc::new(TestUi::default());
@@ -514,18 +607,42 @@ mod tests {
         }
     }
 
+    /// Every resource gets the same three decisions (what the old three-column policy meant).
+    async fn set_policy(f: &Fixture, read: &str, write: &str, delete: &str) {
+        let d = |s: &str| parse_decision(s);
+        let m = PolicyMatrix::from_cells(Resource::ALL.into_iter().map(|resource| ResourcePolicy {
+            resource,
+            read: d(read),
+            write: d(write),
+            delete: d(delete),
+            always_allow_write: false,
+        }));
+        f.core
+            .ai_policy_set(&f.id, &cells_of(&m), legacy_of(&m))
+            .await
+            .unwrap();
+    }
+
     fn op(integration: &str, category: Category) -> PendingOp {
         PendingOp {
             integration_id: integration.into(),
+            integration_name: "Claude Code".into(),
+            client_kind: "claude_code".into(),
             tool: match category {
                 Category::Read => "list_entries",
                 Category::Write => "create_entry",
                 Category::Delete => "delete_entries",
             },
-            category,
+            primary: Perm::new(Resource::TimeEntries, category),
+            also: if category == Category::Read {
+                vec![]
+            } else {
+                vec![Perm::read(Resource::TimeEntries)]
+            },
             workspace: WorkspaceRef {
                 id: "w1".into(),
                 name: "Personal".into(),
+                shared: false,
             },
             summary: "Do the \u{202E}thing\u{0007}".into(),
             details: vec![OpDetail {
@@ -557,7 +674,10 @@ mod tests {
         let f = fixture().await;
         assert_eq!(
             f.gate.check(&op(&f.id, Category::Read)).await,
-            GateOutcome::Proceed { asked: false }
+            GateOutcome::Proceed {
+                asked: false,
+                visible: ResourceSet::ALL
+            }
         );
         let write = spawn_check(&f, op(&f.id, Category::Write));
         pending(&f, 1).await;
@@ -567,13 +687,13 @@ mod tests {
     #[tokio::test]
     async fn policy_deny_and_effective_semantics() {
         let f = fixture().await;
-        f.core
-            .ai_integration_set_policy(&f.id, "allow", "allow", "deny")
-            .await
-            .unwrap();
+        set_policy(&f, "allow", "allow", "deny").await;
         assert_eq!(
             f.gate.check(&op(&f.id, Category::Write)).await,
-            GateOutcome::Proceed { asked: false }
+            GateOutcome::Proceed {
+                asked: false,
+                visible: ResourceSet::ALL
+            }
         );
         assert_eq!(
             f.gate.check(&op(&f.id, Category::Delete)).await,
@@ -582,10 +702,7 @@ mod tests {
             }
         );
         // Read deny denies everything, whatever write says (`Policy::effective`).
-        f.core
-            .ai_integration_set_policy(&f.id, "deny", "allow", "allow")
-            .await
-            .unwrap();
+        set_policy(&f, "deny", "allow", "allow").await;
         for c in [Category::Read, Category::Write, Category::Delete] {
             assert_eq!(
                 f.gate.check(&op(&f.id, c)).await,
@@ -601,10 +718,7 @@ mod tests {
                 reason: DenyReason::IntegrationRevoked
             }
         );
-        f.core
-            .ai_integration_set_policy(&f.id, "allow", "allow", "allow")
-            .await
-            .unwrap();
+        set_policy(&f, "allow", "allow", "allow").await;
         f.core.ai_integration_revoke(&f.id).await.unwrap();
         assert_eq!(
             f.gate.check(&op(&f.id, Category::Read)).await,
@@ -630,7 +744,13 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert_eq!(f.gate.answer(&req.id, ApprovalAnswer::Allow), Ok(()));
-        assert_eq!(call.await.unwrap(), GateOutcome::Proceed { asked: true });
+        assert_eq!(
+            call.await.unwrap(),
+            GateOutcome::Proceed {
+                asked: true,
+                visible: ResourceSet::ALL
+            }
+        );
         assert!(f.gate.pending().is_empty());
         assert_eq!(
             f.gate.answer(&req.id, ApprovalAnswer::Allow),
@@ -664,11 +784,20 @@ mod tests {
         pending(&f, 1).await;
         let req = f.gate.pending_shown().remove(0);
         f.gate.answer(&req.id, ApprovalAnswer::AlwaysAllow).unwrap();
-        assert_eq!(call.await.unwrap(), GateOutcome::Proceed { asked: true });
+        assert_eq!(
+            call.await.unwrap(),
+            GateOutcome::Proceed {
+                asked: true,
+                visible: ResourceSet::ALL
+            }
+        );
         // The next write needs no prompt; deletes still ask.
         assert_eq!(
             f.gate.check(&op(&f.id, Category::Write)).await,
-            GateOutcome::Proceed { asked: false }
+            GateOutcome::Proceed {
+                asked: false,
+                visible: ResourceSet::ALL
+            }
         );
         let delete = spawn_check(&f, op(&f.id, Category::Delete));
         pending(&f, 1).await;
@@ -707,7 +836,13 @@ mod tests {
         // Another integration is not affected.
         let other = f
             .core
-            .ai_integration_create("custom", "Other", &[8; 32])
+            .ai_integration_create(
+                "custom",
+                "Other",
+                &[8; 32],
+                &cells_of(&PolicyMatrix::default()),
+                legacy_of(&PolicyMatrix::default()),
+            )
             .await
             .unwrap();
         let o = spawn_check(&f, op(&other.id, Category::Write));
@@ -796,7 +931,13 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert_eq!(f.gate.answer(&id, ApprovalAnswer::Allow), Ok(()));
-        assert_eq!(call.await.unwrap(), GateOutcome::Proceed { asked: true });
+        assert_eq!(
+            call.await.unwrap(),
+            GateOutcome::Proceed {
+                asked: true,
+                visible: ResourceSet::ALL
+            }
+        );
     }
 
     #[tokio::test]
@@ -808,7 +949,13 @@ mod tests {
         f.gate.withdraw_integration(&f.id);
         let outcome = f
             .gate
-            .ask(&op(&f.id, Category::Write), &integration, before)
+            .ask(
+                &op(&f.id, Category::Write),
+                &integration,
+                before,
+                &PolicyMatrix::default(),
+                ResourceSet::ALL,
+            )
             .await;
         assert_eq!(
             outcome,
@@ -852,6 +999,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_withdraws_pending_prompts_and_later_checks_are_denied() {
+        let f = fixture_with(Duration::from_secs(30), ARMING).await;
+        let call = spawn_check(&f, op(&f.id, Category::Write));
+        pending(&f, 1).await;
+        // What `mcp_integration_delete` does.
+        f.core.ai_integration_delete(&f.id).await.unwrap();
+        f.gate.withdraw_integration(&f.id);
+        assert_eq!(
+            call.await.unwrap(),
+            GateOutcome::Denied {
+                reason: DenyReason::IntegrationRevoked
+            }
+        );
+        assert!(f.gate.pending().is_empty());
+        assert_eq!(
+            f.gate.check(&op(&f.id, Category::Read)).await,
+            GateOutcome::Denied {
+                reason: DenyReason::IntegrationRevoked
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_finishes_after_the_integration_was_deleted_is_still_recorded() {
+        let f = fixture().await;
+        let write = op(&f.id, Category::Write);
+        f.core.ai_integration_delete(&f.id).await.unwrap();
+        f.gate
+            .record(&write, AuditOutcome::Approved, &["e1".into()])
+            .await;
+        let rows = f.core.ai_audit_list(Some(&f.id), None, 50).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].integration_name.as_str(),
+                rows[0].client_kind.as_str(),
+                rows[0].integration_exists
+            ),
+            ("Claude Code", "claude_code", false)
+        );
+    }
+
+    #[tokio::test]
     async fn reads_are_audited_coalesced_and_others_one_by_one() {
         let f = fixture().await;
         let read = op(&f.id, Category::Read);
@@ -882,5 +1072,352 @@ mod tests {
         assert_eq!(clean("  a\u{202E}b\n\tc\u{2066}  ", 50), "ab c");
         assert_eq!(clean("abcdef", 3), "abc\u{2026}");
         assert_eq!(clean("abc", 3), "abc");
+    }
+
+    // ---------------------------------------------------------------- per-resource policy
+
+    use Decision::{Allow, Ask, Deny};
+
+    fn perm_op(integration: &str, primary: Perm, also: &[Perm]) -> PendingOp {
+        let mut o = op(integration, primary.action);
+        o.primary = primary;
+        o.also = also.to_vec();
+        o
+    }
+
+    /// The default matrix with some cells replaced: `(resource, read, write, delete)`.
+    async fn set_cells(f: &Fixture, cells: &[(Resource, Decision, Decision, Decision)]) {
+        let base = PolicyMatrix::default();
+        let m =
+            PolicyMatrix::from_cells(base.cells.iter().map(
+                |c| match cells.iter().find(|x| x.0 == c.resource) {
+                    Some(&(resource, read, write, delete)) => ResourcePolicy {
+                        resource,
+                        read,
+                        write,
+                        delete,
+                        always_allow_write: false,
+                    },
+                    None => *c,
+                },
+            ));
+        f.core
+            .ai_policy_set(&f.id, &cells_of(&m), legacy_of(&m))
+            .await
+            .unwrap();
+    }
+
+    async fn matrix_of(f: &Fixture) -> PolicyMatrix {
+        policy_of(&f.core.ai_integration(&f.id).await.unwrap())
+    }
+
+    #[test]
+    fn policy_of_fails_closed_and_ignores_unknown_resources() {
+        let cell = |resource: &str, read: &str, write: &str| AiPolicyCell {
+            resource: resource.into(),
+            read: read.into(),
+            write: write.into(),
+            delete: "garbage".into(),
+            always_allow_write: true,
+        };
+        let i = AiIntegration {
+            id: "i".into(),
+            name: "n".into(),
+            client: "codex".into(),
+            policy: vec![
+                cell("time_entries", "allow", "ask"),
+                cell("from_the_future", "allow", "allow"),
+                cell("projects", "allow", "allow"),
+            ],
+            policy_version: 2,
+            created_at: 0,
+            last_used_at: None,
+            revoked_at: None,
+        };
+        let m = policy_of(&i);
+        let t = m.cell(Resource::TimeEntries);
+        assert_eq!((t.read, t.write, t.delete), (Allow, Ask, Deny));
+        assert!(t.always_allow_write);
+        // Never for the catalogue, even if a row says so.
+        assert!(!m.cell(Resource::Projects).always_allow_write);
+        // A missing resource is all deny.
+        let c = m.cell(Resource::Tasks);
+        assert_eq!((c.read, c.write, c.delete), (Deny, Deny, Deny));
+        assert_eq!(
+            m.enforced(Resource::TimeEntries).write,
+            Allow,
+            "always allow turns ask into allow"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_strictest_need_decides_and_the_resource_cells_are_independent() {
+        let f = fixture().await;
+        set_cells(
+            &f,
+            &[
+                (Resource::Tasks, Allow, Deny, Deny),
+                (Resource::Projects, Deny, Deny, Deny),
+            ],
+        )
+        .await;
+        let denied = GateOutcome::Denied {
+            reason: DenyReason::Policy,
+        };
+        // A timer write is fine on its own, denied when it also completes a task.
+        let start = [Perm::read(Resource::Timer)];
+        let timer_only = perm_op(&f.id, Perm::write(Resource::Timer), &start);
+        let with_task = perm_op(
+            &f.id,
+            Perm::write(Resource::Timer),
+            &[start[0], Perm::write(Resource::Tasks)],
+        );
+        let spawned = spawn_check(&f, timer_only);
+        pending(&f, 1).await;
+        spawned.abort();
+        assert_eq!(f.gate.check(&with_task).await, denied);
+        // Naming a project the client may not read denies an otherwise allowed entry read/write.
+        let named = perm_op(
+            &f.id,
+            Perm::read(Resource::TimeEntries),
+            &[Perm::read(Resource::Projects)],
+        );
+        assert_eq!(f.gate.check(&named).await, denied);
+        // A probe of a resource with read deny is denied like the real thing.
+        assert_eq!(
+            f.gate
+                .check(&perm_op(&f.id, Perm::read(Resource::Projects), &[]))
+                .await,
+            denied
+        );
+        // Another resource is untouched.
+        let GateOutcome::Proceed {
+            asked: false,
+            visible,
+        } = f
+            .gate
+            .check(&perm_op(&f.id, Perm::read(Resource::TimeEntries), &[]))
+            .await
+        else {
+            panic!("proceeds")
+        };
+        // `visible` comes from the same policy: everything readable, but not the denied projects.
+        assert!(!visible.contains(Resource::Projects));
+        assert!(visible.contains(Resource::Tasks) && visible.contains(Resource::TimeEntries));
+        assert_eq!(visible.iter().count(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_write_a_call_causes_does_not_make_that_resources_names_visible() {
+        let f = fixture_with(Duration::from_secs(30), Duration::ZERO).await;
+        // Tasks: reading asks, writing is allowed. A timer stop completes the task (a side-effect write).
+        set_cells(
+            &f,
+            &[
+                (Resource::Tasks, Ask, Allow, Allow),
+                (Resource::Timer, Allow, Allow, Allow),
+                (Resource::TimeEntries, Allow, Allow, Allow),
+            ],
+        )
+        .await;
+        let stop = perm_op(
+            &f.id,
+            Perm::write(Resource::Timer),
+            &[Perm::read(Resource::Timer), Perm::write(Resource::Tasks)],
+        );
+        let GateOutcome::Proceed {
+            asked: false,
+            visible,
+        } = f.gate.check(&stop).await
+        else {
+            panic!("proceeds without a prompt")
+        };
+        assert!(visible.contains(Resource::Timer));
+        assert!(
+            !visible.contains(Resource::Tasks),
+            "a task title must not be shown for a write the call only causes"
+        );
+        // Naming the task (its read is a need, so the person was asked) does show it.
+        let named = perm_op(
+            &f.id,
+            Perm::write(Resource::Timer),
+            &[
+                Perm::read(Resource::Timer),
+                Perm::read(Resource::Tasks),
+                Perm::write(Resource::Tasks),
+            ],
+        );
+        let call = spawn_check(&f, named);
+        pending(&f, 1).await;
+        let req = f.gate.pending_shown().remove(0);
+        f.gate.answer(&req.id, ApprovalAnswer::Allow).unwrap();
+        let GateOutcome::Proceed { visible, .. } = call.await.unwrap() else {
+            panic!("proceeds")
+        };
+        assert!(visible.contains(Resource::Tasks));
+    }
+
+    #[tokio::test]
+    async fn a_resource_the_call_names_is_visible_even_when_its_read_asks() {
+        let f = fixture_with(Duration::from_secs(30), Duration::ZERO).await;
+        set_cells(&f, &[(Resource::Projects, Ask, Deny, Deny)]).await;
+        // Without naming it: allowed, but the project names stay hidden.
+        let GateOutcome::Proceed { visible, .. } = f
+            .gate
+            .check(&perm_op(&f.id, Perm::read(Resource::TimeEntries), &[]))
+            .await
+        else {
+            panic!("proceeds")
+        };
+        assert!(!visible.contains(Resource::Projects));
+        // Naming it: one prompt, and afterwards its names may be shown.
+        let named = perm_op(
+            &f.id,
+            Perm::write(Resource::TimeEntries),
+            &[Perm::read(Resource::TimeEntries), Perm::read(Resource::Projects)],
+        );
+        let call = spawn_check(&f, named);
+        pending(&f, 1).await;
+        let req = f.gate.pending_shown().remove(0);
+        assert_eq!(req.resource, Resource::TimeEntries);
+        assert_eq!(req.category, Category::Write);
+        assert_eq!(
+            req.also,
+            vec![Perm::read(Resource::TimeEntries), Perm::read(Resource::Projects)]
+        );
+        f.gate.answer(&req.id, ApprovalAnswer::Allow).unwrap();
+        let GateOutcome::Proceed { asked: true, visible } = call.await.unwrap() else {
+            panic!("approved")
+        };
+        assert!(visible.contains(Resource::Projects));
+    }
+
+    #[tokio::test]
+    async fn always_allow_marks_only_the_offered_write_resources_that_were_asking() {
+        let f = fixture_with(Duration::from_secs(30), Duration::ZERO).await;
+        // Tasks write is already allowed, so only the timer cell was asking.
+        set_cells(&f, &[(Resource::Tasks, Allow, Allow, Ask)]).await;
+        let stop = perm_op(
+            &f.id,
+            Perm::write(Resource::Timer),
+            &[Perm::read(Resource::Timer), Perm::write(Resource::Tasks)],
+        );
+        let call = spawn_check(&f, stop.clone());
+        pending(&f, 1).await;
+        let req = f.gate.pending_shown().remove(0);
+        assert!(req.always_allow_offered);
+        f.gate.answer(&req.id, ApprovalAnswer::AlwaysAllow).unwrap();
+        assert!(matches!(
+            call.await.unwrap(),
+            GateOutcome::Proceed { asked: true, .. }
+        ));
+        let m = matrix_of(&f).await;
+        assert!(m.cell(Resource::Timer).always_allow_write);
+        assert!(!m.cell(Resource::Tasks).always_allow_write, "it was not asking");
+        assert!(!m.cell(Resource::TimeEntries).always_allow_write);
+        // The same call no longer asks; a write on entries still does.
+        assert!(matches!(
+            f.gate.check(&stop).await,
+            GateOutcome::Proceed { asked: false, .. }
+        ));
+        let entries = spawn_check(&f, op(&f.id, Category::Write));
+        pending(&f, 1).await;
+        entries.abort();
+        // The flag survives an unrelated policy edit and goes with the write decision.
+        let mut next = m.clone();
+        next.cells[1].write = Allow; // time entries
+        f.core
+            .ai_policy_set(&f.id, &cells_of(&next), legacy_of(&next))
+            .await
+            .unwrap();
+        assert!(matrix_of(&f).await.cell(Resource::Timer).always_allow_write);
+        let mut next = matrix_of(&f).await;
+        let timer = next
+            .cells
+            .iter_mut()
+            .find(|c| c.resource == Resource::Timer)
+            .unwrap();
+        timer.write = Deny;
+        f.core
+            .ai_policy_set(&f.id, &cells_of(&next), legacy_of(&next))
+            .await
+            .unwrap();
+        assert!(!matrix_of(&f).await.cell(Resource::Timer).always_allow_write);
+    }
+
+    #[tokio::test]
+    async fn always_allow_is_never_offered_for_the_catalogue_or_a_delete() {
+        let f = fixture_with(Duration::from_secs(30), Duration::ZERO).await;
+        let cases = [
+            // A catalogue write.
+            perm_op(
+                &f.id,
+                Perm::write(Resource::Projects),
+                &[Perm::read(Resource::Projects)],
+            ),
+            // A write on entries that also changes the catalogue.
+            perm_op(
+                &f.id,
+                Perm::write(Resource::TimeEntries),
+                &[Perm::read(Resource::TimeEntries), Perm::write(Resource::Tags)],
+            ),
+            // Any delete, even of an offered resource, and a delete with an offered write.
+            perm_op(
+                &f.id,
+                Perm::delete(Resource::TimeEntries),
+                &[Perm::read(Resource::TimeEntries)],
+            ),
+            perm_op(
+                &f.id,
+                Perm::write(Resource::TimeEntries),
+                &[Perm::delete(Resource::Tags)],
+            ),
+        ];
+        for case in cases {
+            let call = spawn_check(&f, case.clone());
+            pending(&f, 1).await;
+            let req = f.gate.pending_shown().remove(0);
+            assert!(!req.always_allow_offered, "{case:?}");
+            assert_eq!(
+                f.gate.answer(&req.id, ApprovalAnswer::AlwaysAllow),
+                Err(AnswerError::NotOffered)
+            );
+            f.gate.answer(&req.id, ApprovalAnswer::Allow).unwrap();
+            assert!(matches!(
+                call.await.unwrap(),
+                GateOutcome::Proceed { asked: true, .. }
+            ));
+        }
+        assert!(matrix_of(&f).await.cells.iter().all(|c| !c.always_allow_write));
+        // A read never offers it either.
+        let read = perm_op(&f.id, Perm::read(Resource::Tags), &[]);
+        assert!(!always_allow_offered(&read));
+    }
+
+    #[tokio::test]
+    async fn the_audit_row_carries_resource_and_action_of_the_primary_permission() {
+        let f = fixture().await;
+        let o = perm_op(
+            &f.id,
+            Perm::write(Resource::Timer),
+            &[Perm::read(Resource::Timer), Perm::write(Resource::Tasks)],
+        );
+        f.gate.record(&o, AuditOutcome::Approved, &[]).await;
+        let probe = perm_op(&f.id, Perm::read(Resource::TimeEntries), &[]);
+        f.gate.record(&probe, AuditOutcome::DeniedPolicy, &[]).await;
+        let rows = f.core.ai_audit_list(Some(&f.id), None, 10).await.unwrap();
+        let got: Vec<(&str, Option<&str>, Option<&str>, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.tool.as_str(),
+                    r.resource.as_deref(),
+                    r.action.as_deref(),
+                    r.category.as_str(),
+                )
+            })
+            .collect();
+        assert!(got.contains(&("create_entry", Some("timer"), Some("write"), "write")));
+        assert!(got.contains(&("list_entries", Some("time_entries"), Some("read"), "read")));
     }
 }

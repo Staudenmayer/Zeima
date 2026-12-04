@@ -3,13 +3,15 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
 import { Copy } from '@lucide/vue'
-import { commands, type ClientConfigPreview, type CreatedIntegration, type McpStatus } from '@/bindings'
+import { commands, type ClientConfigPreview, type CreatedIntegration, type McpStatus, type PolicyPreset } from '@/bindings'
 import { Button } from '@/components/ui/button'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { AppError, call, errorMessage } from '@/lib/ipc'
-import { CLIENT_KINDS, copyText, lineDiff, maskToken, osOf, WRITABLE, type ClientKind } from '@/lib/mcpSetup'
+import ConfirmDialog from '@/components/time/ConfirmDialog.vue'
+import { CLIENT_KINDS, DEFAULT_PRESET, PRESETS, loosened, presetMatrix, copyText, updateCommand, lineDiff, maskToken, osOf, WRITABLE, type ClientKind } from '@/lib/mcpSetup'
 
-const props = defineProps<{ status: McpStatus | null; seed: CreatedIntegration | null }>()
+const props = defineProps<{ status: McpStatus | null; seed: CreatedIntegration | null; regenerate?: boolean }>()
 const open = defineModel<boolean>('open', { required: true })
 const emit = defineEmits<{ changed: [] }>()
 
@@ -17,6 +19,8 @@ const { t } = useI18n()
 /** Set once the integration exists; the token in it is shown only in this dialog. */
 const created = ref<CreatedIntegration | null>(null)
 const busy = ref(false)
+/** What a new integration starts with; applied right after it is created, before the token is shown. */
+const preset = ref<PolicyPreset>(DEFAULT_PRESET)
 
 watch(open, (isOpen) => {
   preview.value = null
@@ -28,13 +32,31 @@ const client = computed(() => created.value?.integration.client as ClientKind | 
 const launch = computed(() =>
   created.value && props.status ? { executable: props.status.executable, endpoint: props.status.endpoint, token: created.value.token } : null,
 )
-const text = computed(() => (client.value && launch.value ? copyText(client.value, launch.value, osOf()) : null))
+/** After a regenerate the person updates an existing client: the `remove && add` form for the CLIs. */
+const text = computed(() => {
+  if (!client.value || !launch.value) return null
+  return props.regenerate ? updateCommand(client.value, launch.value, osOf()) : { ...copyText(client.value, launch.value, osOf()), remove: null }
+})
 const canWrite = computed(() => !!client.value && WRITABLE.includes(client.value))
+
+/** Starting from a looser preset than the default asks first; the default itself never does. */
+const confirmKind = ref<ClientKind | null>(null)
+const confirmOpen = ref(false)
+const confirmText = computed(() =>
+  [t('settings.ai.presets.confirmLoosen'), ...loosened(presetMatrix(DEFAULT_PRESET), presetMatrix(preset.value)).map((d) => `${t(`settings.ai.resources.${d.resource}`)} – ${t(`settings.ai.actions.${d.action}`)}: ${t(`settings.ai.decisions.${d.from}`)} → ${t(`settings.ai.decisions.${d.to}`)}`)].join(' '),
+)
+function choose(kind: ClientKind) {
+  if (loosened(presetMatrix(DEFAULT_PRESET), presetMatrix(preset.value)).length === 0) return void pick(kind)
+  confirmKind.value = kind
+  confirmOpen.value = true
+}
 
 async function pick(kind: ClientKind) {
   busy.value = true
   try {
-    created.value = await call(commands.mcpIntegrationCreate(kind, null))
+    const made = await call(commands.mcpIntegrationCreate(kind, null))
+    if (preset.value !== DEFAULT_PRESET) await call(commands.mcpIntegrationApplyPreset(made.integration.id, preset.value))
+    created.value = made
     emit('changed')
   } catch (err) {
     toast.error(errorMessage(err))
@@ -102,8 +124,17 @@ async function write() {
           <DialogTitle>{{ $t('settings.ai.setup.pickTitle') }}</DialogTitle>
         </DialogHeader>
         <p class="text-sm text-muted-foreground">{{ $t('settings.ai.setup.pickHint') }}</p>
+        <div class="grid gap-1" data-testid="setup-preset">
+          <label class="text-sm font-medium" for="setup-preset-select">{{ $t('settings.ai.presets.startWith') }}</label>
+          <Select v-model="preset">
+            <SelectTrigger id="setup-preset-select" class="w-full" data-testid="setup-preset-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem v-for="p in PRESETS" :key="p" :value="p">{{ $t(`settings.ai.presets.${p}`) }}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
         <div class="grid gap-2 sm:grid-cols-2">
-          <Button v-for="k in CLIENT_KINDS" :key="k" variant="outline" class="justify-start" :disabled="busy || !status" :data-testid="`pick-${k}`" @click="pick(k)">
+          <Button v-for="k in CLIENT_KINDS" :key="k" variant="outline" class="justify-start" :disabled="busy || !status" :data-testid="`pick-${k}`" @click="choose(k)">
             {{ $t(`settings.ai.clients.${k}`) }}
           </Button>
         </div>
@@ -112,12 +143,20 @@ async function write() {
       <!-- Step 2: the token-bearing setup, shown once -->
       <template v-else-if="client && text">
         <DialogHeader>
-          <DialogTitle>{{ $t('settings.ai.setup.title', { client: $t(`settings.ai.clients.${client}`) }) }}</DialogTitle>
+          <DialogTitle>{{ $t(regenerate ? 'settings.ai.setup.regenerateTitle' : 'settings.ai.setup.title', { client: $t(`settings.ai.clients.${client}`) }) }}</DialogTitle>
         </DialogHeader>
+        <p v-if="regenerate" class="text-sm" data-testid="regenerate-hint">{{ $t('settings.ai.setup.regenerateHint') }}</p>
         <p class="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-sm">{{ $t('settings.ai.setup.tokenOnce') }}</p>
 
         <section class="grid gap-2">
           <h3 class="text-sm font-medium">{{ text.kind === 'command' ? $t('settings.ai.setup.command') : $t('settings.ai.setup.json') }}</h3>
+          <template v-if="regenerate && text.remove">
+            <p class="text-xs text-muted-foreground" data-testid="remove-first">{{ $t('settings.ai.setup.regenerateStepRemove') }}</p>
+            <pre class="overflow-auto rounded-md bg-muted p-3 font-mono text-xs break-all whitespace-pre-wrap" data-testid="setup-remove">{{ text.remove }}</pre>
+            <div><Button variant="outline" size="sm" @click="copy(text.remove)"><Copy /> {{ $t('settings.ai.setup.copy') }}</Button></div>
+            <p class="text-xs text-muted-foreground">{{ $t('settings.ai.setup.regenerateStepAdd') }}</p>
+          </template>
+          <p v-if="regenerate && text.kind === 'json'" class="text-xs text-muted-foreground">{{ $t('settings.ai.setup.regenerateSnippet') }}</p>
           <p v-if="client === 'vscode'" class="text-xs text-muted-foreground">{{ $t('settings.ai.setup.vscodeHint') }}</p>
           <p v-if="client === 'cursor'" class="text-xs text-amber-600">{{ $t('settings.ai.setup.cursorUnverified') }}</p>
           <p v-if="client === 'custom'" class="text-xs text-muted-foreground">{{ $t('settings.ai.setup.customHint') }}</p>
@@ -164,4 +203,5 @@ async function write() {
       </template>
     </DialogContent>
   </Dialog>
+  <ConfirmDialog v-model:open="confirmOpen" :title="$t('settings.ai.presets.confirmTitle')" :description="confirmText" :confirm-label="$t('settings.ai.presets.confirmLoosenButton')" @confirm="confirmKind && pick(confirmKind)" />
 </template>

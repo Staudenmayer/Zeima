@@ -60,7 +60,7 @@ async function save() {
   </PageHeader>
   <SettingsNav />
 
-  <div v-if="form" class="grid max-w-3xl gap-6">
+  <div v-if="form" class="grid gap-6">
     <Card>
       <CardHeader>
         <div class="flex items-start justify-between gap-4">

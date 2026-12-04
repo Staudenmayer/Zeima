@@ -65,7 +65,7 @@ const hours = (minutes: number | null) => (minutes === null ? t('work.none') : `
   <PageHeader :title="$t('nav.settings')" />
   <SettingsNav />
 
-  <div class="grid max-w-4xl gap-6">
+  <div class="grid gap-6">
     <p v-if="readOnly" class="rounded-lg border bg-muted/50 p-3 text-sm text-muted-foreground">{{ $t('work.managedBy') }}</p>
     <Card>
       <CardHeader>

@@ -212,6 +212,40 @@ impl Core {
         fetch_task(self.pool(), &self.ctx().workspace_id, id).await
     }
 
+    /// One task like [`Core::list_tasks`] shows it: with the derived archive state and the tracked time.
+    pub async fn get_task_item(&self, id: &str) -> Result<TaskItem> {
+        let now = self.now_ms();
+        let task = self.get_task(id).await?;
+        let tracked_secs: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM((COALESCE(e.end_at, ?) - e.start_at) / 1000), 0) FROM time_entry e
+             WHERE e.task_id = ? AND e.workspace_id = ? AND e.deleted_at IS NULL AND COALESCE(e.end_at, ?) > e.start_at",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(&self.ctx().workspace_id)
+        .bind(now)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(TaskItem {
+            archived: is_archived(&task, now),
+            tracked_secs,
+            task,
+        })
+    }
+
+    /// How many live time entries each task has (tasks without entries are absent). A task with entries cannot
+    /// be deleted.
+    pub async fn task_entry_counts(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT task_id, count(*) FROM time_entry
+             WHERE workspace_id = ? AND task_id IS NOT NULL AND deleted_at IS NULL GROUP BY task_id",
+        )
+        .bind(&self.ctx().workspace_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn create_task(&self, input: TaskInput) -> Result<Task> {
         self.create_task_with(input, None).await
     }
@@ -262,11 +296,37 @@ impl Core {
         input: TaskInput,
         on_conflict: Option<ConflictChoice>,
     ) -> Result<Task> {
+        self.update_task_expecting(id, input, on_conflict, None).await
+    }
+
+    /// Like [`Core::update_task_with`], but fails with `Error::Conflict` (writing nothing) when the stored task's
+    /// `updated_at` is not `expect_updated_at`. The check runs in the transaction of the write.
+    pub async fn update_task_expecting(
+        &self,
+        id: &str,
+        input: TaskInput,
+        on_conflict: Option<ConflictChoice>,
+        expect_updated_at: Option<i64>,
+    ) -> Result<Task> {
         let input = input.normalized()?;
         let archive = input.archived_override;
+        // Completing or reopening stops a timer running on this task, and that stop may be refused (an
+        // organization policy asks for a project or tags). Find out before anything is written, so a refusal
+        // leaves the whole task as it was instead of saving the fields only.
+        if matches!(input.status, TaskStatus::Todo | TaskStatus::Done) {
+            if let crate::model::TimerState::Running { entry } = self.timer_state().await? {
+                if entry.task_id.as_deref() == Some(id) {
+                    self.check_entry_policy(entry.project_id.as_deref(), entry.tag_ids.len())
+                        .await?;
+                }
+            }
+        }
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
         let existing = fetch_task(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The task changed in the meantime.".into()));
+        }
         check_refs(&mut tx, &input).await?;
         let s = tx.stamp();
         // The status goes through `set_task_status`, which moves the timer with it.
@@ -483,9 +543,18 @@ impl Core {
 
     /// Soft-deletes a task. A task with time entries cannot be deleted; mark it done instead.
     pub async fn delete_task(&self, id: &str) -> Result<()> {
+        self.delete_task_expecting(id, None).await
+    }
+
+    /// Like [`Core::delete_task`], but fails with `Error::Conflict` (deleting nothing) when the stored task's
+    /// `updated_at` is not `expect_updated_at`. The check runs in the transaction of the delete.
+    pub async fn delete_task_expecting(&self, id: &str, expect_updated_at: Option<i64>) -> Result<()> {
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
-        fetch_task(tx.conn(), &ws, id).await?;
+        let existing = fetch_task(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The task changed in the meantime.".into()));
+        }
         let has_entries: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM time_entry WHERE task_id = ? AND deleted_at IS NULL)",
         )

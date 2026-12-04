@@ -53,19 +53,33 @@ fn services_with_timeout(f: &Fixture, timeout: Duration) -> TestServices {
     }
 }
 
+/// An integration whose resources all get the same three decisions (read, write, delete).
 async fn integration(f: &Fixture, policy: (&str, &str, &str)) -> (String, String) {
+    use zeima_mcp::{Decision, PolicyMatrix, Resource, ResourcePolicy};
+    let d = |s: &str| match s {
+        "allow" => Decision::Allow,
+        "ask" => Decision::Ask,
+        _ => Decision::Deny,
+    };
+    let matrix = PolicyMatrix::from_cells(Resource::ALL.into_iter().map(|resource| ResourcePolicy {
+        resource,
+        read: d(policy.0),
+        write: d(policy.1),
+        delete: d(policy.2),
+        always_allow_write: false,
+    }));
     let token = new_token();
     let i = f
         .host
         .state
         .core
-        .ai_integration_create("claude_code", "Claude Code", &token_hash(&token))
-        .await
-        .unwrap();
-    f.host
-        .state
-        .core
-        .ai_integration_set_policy(&i.id, policy.0, policy.1, policy.2)
+        .ai_integration_create(
+            "claude_code",
+            "Claude Code",
+            &token_hash(&token),
+            &super::approvals::cells_of(&matrix),
+            super::approvals::legacy_of(&matrix),
+        )
         .await
         .unwrap();
     (i.id, token)
@@ -135,6 +149,106 @@ async fn a_bad_token_is_rejected_and_the_connection_closed() {
         .await
         .unwrap();
     assert_eq!(first_line(&mut c).await, "ERR revoked");
+}
+
+#[tokio::test]
+async fn deleting_an_integration_closes_its_connection_and_its_token_is_unknown() {
+    let f = fixture().await;
+    let svc = services(&f);
+    let (id, token) = integration(&f, ("allow", "ask", "ask")).await;
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(first_line(&mut c).await.starts_with("OK"));
+
+    // What `mcp_integration_delete` does, in its order.
+    let core = &f.host.state.core;
+    core.ai_integration_delete(&id).await.unwrap();
+    svc.conns.close_integration(&id);
+    svc.gate.withdraw_integration(&id);
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest))
+        .await
+        .expect("the live connection is closed")
+        .unwrap();
+    // The old token matches nothing any more (not even as "revoked").
+    let hashes = core.ai_token_hashes().await.unwrap();
+    assert!(hashes.iter().all(|(i, _, _)| i != &id));
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(first_line(&mut c).await, "ERR unknown");
+}
+
+#[tokio::test]
+async fn regenerating_rejects_the_old_token_closes_live_connections_and_accepts_the_new_one() {
+    let f = fixture().await;
+    let svc = services(&f);
+    let (id, old) = integration(&f, ("allow", "ask", "ask")).await;
+    let mut live = connect(&svc);
+    live.write_all(format!("ZEIMA-MCP 1 {old}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(first_line(&mut live).await.starts_with("OK"));
+
+    // What `mcp_integration_regenerate` does, in its order.
+    let core = &f.host.state.core;
+    let new = new_token();
+    core.ai_integration_set_token(&id, &token_hash(&new))
+        .await
+        .unwrap();
+    svc.conns.close_integration(&id);
+    svc.gate.withdraw_integration(&id);
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), live.read_to_end(&mut rest))
+        .await
+        .expect("the live connection is closed")
+        .unwrap();
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {old}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(first_line(&mut c).await, "ERR unknown");
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {new}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(first_line(&mut c).await.starts_with("OK"));
+}
+
+#[tokio::test]
+async fn a_legacy_revoked_integration_stays_rejected_until_it_is_regenerated() {
+    let f = fixture().await;
+    let svc = services(&f);
+    let (id, token) = integration(&f, ("allow", "ask", "ask")).await;
+    let core = &f.host.state.core;
+    // A database from before revoking was removed: `revoked_at` is set.
+    core.ai_integration_revoke(&id).await.unwrap();
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(first_line(&mut c).await, "ERR revoked");
+    // Regenerate re-activates it with a new token; the old token stays dead.
+    let new = new_token();
+    core.ai_integration_set_token(&id, &token_hash(&new))
+        .await
+        .unwrap();
+    assert!(core.ai_integration(&id).await.unwrap().revoked_at.is_none());
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {new}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(first_line(&mut c).await.starts_with("OK"));
+    let mut c = connect(&svc);
+    c.write_all(format!("ZEIMA-MCP 1 {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(first_line(&mut c).await, "ERR unknown");
 }
 
 #[tokio::test]
@@ -548,4 +662,115 @@ async fn a_token_rotated_while_the_connection_was_being_set_up_is_closed() {
         .await
         .expect("the connection is closed")
         .unwrap();
+}
+
+/// Counts the "activity" notifications the settings page listens to (`McpActivity`).
+#[derive(Default)]
+struct CountingUi(std::sync::atomic::AtomicUsize);
+
+impl ApprovalUi for CountingUi {
+    fn requested(&self, _: &ApprovalRequest, _: usize) {}
+    fn resolved(&self, _: &str, _: usize) {}
+    fn activity(&self, _: &str) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn real_tool_calls_appear_in_the_activity_log_in_order_and_notify_the_ui() {
+    use zeima_mcp::{ConnCtx, ZeimaServer};
+
+    let f = fixture().await;
+    let core = f.host.state.core.clone();
+    let (id, _) = integration(&f, ("allow", "allow", "ask")).await;
+    let (other_id, _) = integration(&f, ("allow", "allow", "ask")).await;
+    let ui = Arc::new(CountingUi::default());
+    let gate = Arc::new(DesktopGate::with_timing(
+        core.clone(),
+        ui.clone(),
+        Duration::from_millis(300),
+        Duration::ZERO,
+    ));
+    let backend = Arc::new(CoreBackend::new(SharedHost(f.host.clone())));
+    let server = ZeimaServer::new(
+        backend.clone(),
+        gate.clone(),
+        ConnCtx {
+            integration_id: id.clone(),
+            integration_name: "Test".into(),
+            client_kind: "custom".into(),
+        },
+    );
+    let other = ZeimaServer::new(
+        backend,
+        gate,
+        ConnCtx {
+            integration_id: other_id.clone(),
+            integration_name: "Test".into(),
+            client_kind: "custom".into(),
+        },
+    );
+    let call = |s: &'static str, a: serde_json::Value| (s, a.as_object().cloned());
+
+    // The activities catalogue (the `list_activities` tool) returns real data.
+    let (name, a) = call("list_activities", json!({}));
+    let r = server.handle_call(name, a).await.unwrap();
+    assert_ne!(r.is_error, Some(true));
+    let listed = r.structured_content.unwrap();
+    assert_eq!(listed["activities"][0]["name"], "Work");
+    assert_eq!(listed["activities"][0]["id"], f.activity.as_str());
+
+    // A write and then more reads.
+    let (name, a) = call("create_task", json!({"title": "From the AI"}));
+    let r = server.handle_call(name, a).await.unwrap();
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    for _ in 0..3 {
+        server.handle_call("list_projects", None).await.unwrap();
+    }
+    other.handle_call("get_context", None).await.unwrap();
+    assert_eq!(
+        ui.0.load(std::sync::atomic::Ordering::SeqCst),
+        6,
+        "one event per call"
+    );
+
+    // What `mcpAuditList` returns for this integration only: newest first, reads coalesced.
+    let rows = core.ai_audit_list(Some(&id), None, 20).await.unwrap();
+    let got: Vec<(&str, &str, &str, u32)> = rows
+        .iter()
+        .map(|r| (r.tool.as_str(), r.category.as_str(), r.outcome.as_str(), r.count))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("list_projects", "read", "allowed", 3),
+            ("create_task", "write", "allowed", 1),
+            ("list_activities", "read", "allowed", 1),
+        ]
+    );
+    assert!(rows.iter().all(|r| r.integration_id == id));
+    assert!(
+        rows.iter().all(|r| r.ts > 1_600_000_000_000),
+        "ms, not seconds: {}",
+        rows[0].ts
+    );
+    assert_eq!(rows[1].affected_ids.len(), 1);
+    assert_eq!(rows[1].ws_id.as_deref(), Some(f.ws.id.as_str()));
+    assert!(rows[1].summary.starts_with("Create the task \"From the AI\""));
+    let theirs = core.ai_audit_list(Some(&other_id), None, 20).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+
+    // Paging with the command's cursor (ts, id) walks the same rows once, also when they share a millisecond.
+    let mut seen = Vec::new();
+    let mut before: Option<(i64, String)> = None;
+    loop {
+        let page = core
+            .ai_audit_page(Some(&id), before.as_ref().map(|(t, i)| (*t, i.as_str())), 1)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        before = Some((last.ts, last.id.clone()));
+        seen.push(page[0].tool.clone());
+    }
+    assert_eq!(seen, ["list_projects", "create_task", "list_activities"]);
 }
