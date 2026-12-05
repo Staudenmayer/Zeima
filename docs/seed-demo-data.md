@@ -15,6 +15,19 @@ same rows.
 
 ## 1. Local database
 
+The app encrypts its database (SQLCipher, see below), and the seed tool and the `sqlite3` command cannot open an
+encrypted file. For development, a **debug build** of the app (`bun run tauri dev`) keeps the database in plain SQLite
+when it is started with
+
+```bash
+ZEIMA_INSECURE_PLAINTEXT_DB=1 bun run tauri dev
+```
+
+`deploy/dev/seed.sh` sets this variable itself. Release builds ignore it (the code is not compiled in), so there is no
+way to switch encryption off in a shipped app. The flag does not decrypt a database that is already encrypted: for a
+data folder that has been used without it, start the app once with a fresh `ZEIMA_DATA_DIR`, or see "Looking inside an
+encrypted database" below.
+
 Close the app, then from the repository root:
 
 ```bash
@@ -44,6 +57,22 @@ cargo run -p zeima-core --features db --example seed -- "$DB" absences
 Meetings are not part of this script: they exist only in an organization's
 workspace (see below).
 
+### Looking inside an encrypted database
+
+The key is a random 256-bit value in the OS keychain (service `com.zeima.zeima`, account `db-key`; a test instance with
+`ZEIMA_DATA_DIR` has its own service name). Read it and open the file with the SQLCipher command line tool
+(`sqlcipher`, not `sqlite3`):
+
+```bash
+# The stored value is "1<newline><64 hex characters>" (the keychain wrapper's chunk header): take the second line.
+KEY=$(secret-tool lookup service com.zeima.zeima username db-key | sed -n 2p)     # Linux; macOS: Keychain Access, Windows: Credential Manager
+sqlcipher ~/.local/share/com.zeima.zeima/zeima.db
+sqlite> PRAGMA key = "x'<KEY>'";
+sqlite> SELECT count(*) FROM sqlite_master;
+```
+
+Treat the key like a password and do not paste it into tickets. The daily backups in `backups/` use the same key.
+
 ## 2. Organization
 
 Prerequisites:
@@ -54,7 +83,7 @@ Prerequisites:
   `KEYCLOAK_ADMIN_CLIENT_SECRET`;
 - you own an organization, and the app has synced it at least once.
 
-Find the two ids the script needs in the app's database:
+Find the two ids the script needs in the app's database (a plain one, started with `ZEIMA_INSECURE_PLAINTEXT_DB=1`; otherwise use `sqlcipher` as shown above):
 
 ```bash
 sqlite3 ~/.local/share/com.zeima.zeima/zeima.db \

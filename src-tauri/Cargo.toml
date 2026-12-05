@@ -50,6 +50,11 @@ ureq = "3"
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3.34"
 tauri-plugin-updater = "2"
+# The same folder lookup tauri uses for `app_data_dir` (needed before the app handle exists).
+dirs = "7"
+# Native dialog for start-up failures that happen before any window exists (same version and features as the dialog
+# plugin pulls in).
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "6"
@@ -58,3 +63,6 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 user-idle = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }

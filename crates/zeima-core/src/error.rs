@@ -13,6 +13,22 @@ pub enum Error {
     InvalidHlc(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// The database is encrypted and the key does not open it (or the file is not a database at all).
+    #[cfg(feature = "db")]
+    #[error("the database key does not open this database")]
+    WrongKey,
+    /// The linked SQLite library has no SQLCipher, so nothing would be encrypted.
+    #[cfg(feature = "db")]
+    #[error("SQLCipher is not available in this build")]
+    NotSqlcipher,
+    /// The plaintext database to be encrypted is itself damaged (integrity check failed, or not readable).
+    #[cfg(feature = "db")]
+    #[error("the database is damaged: {0}")]
+    SourceCorrupt(String),
+    /// Encrypting an existing plaintext database failed; the original is untouched.
+    #[cfg(feature = "db")]
+    #[error("encrypting the database failed: {0}")]
+    Encrypt(String),
     #[cfg(feature = "db")]
     #[error(transparent)]
     Db(#[from] sqlx::Error),
@@ -40,6 +56,14 @@ impl Error {
             Error::Json(_) => "json",
             #[cfg(feature = "db")]
             Error::Db(_) | Error::Migrate(_) => "database",
+            #[cfg(feature = "db")]
+            Error::WrongKey => "wrong_key",
+            #[cfg(feature = "db")]
+            Error::NotSqlcipher => "not_sqlcipher",
+            #[cfg(feature = "db")]
+            Error::Encrypt(_) => "encrypt",
+            #[cfg(feature = "db")]
+            Error::SourceCorrupt(_) => "corrupt",
         }
     }
 }

@@ -32,6 +32,10 @@ mod away;
 #[cfg(feature = "db")]
 pub mod db;
 #[cfg(feature = "db")]
+pub mod db_key;
+#[cfg(feature = "db")]
+pub mod encrypt;
+#[cfg(feature = "db")]
 mod repo;
 #[cfg(feature = "db")]
 mod timer;

@@ -12,6 +12,10 @@
 # Development only. Never run it against a real installation.
 set -euo pipefail
 
+# The app encrypts its database (SQLCipher); the seed tool and sqlite3 cannot open that. Debug builds of the app honour
+# this variable and then keep the database in plain SQLite (release builds ignore it). See docs/seed-demo-data.md.
+export ZEIMA_INSECURE_PLAINTEXT_DB=1
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ID_URL="${ID_URL:-http://localhost:8080}"
 REALM="${REALM:-zeima}"

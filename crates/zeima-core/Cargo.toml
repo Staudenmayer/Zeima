@@ -9,7 +9,7 @@ license.workspace = true
 default = []
 # SQLite repositories and services. Pure logic must compile without this
 # feature so the crate can later be built for WASM (see docs/SPEC.md §3.1).
-db = ["dep:sqlx", "dep:tokio"]
+db = ["dep:sqlx", "dep:tokio", "dep:libsqlite3-sys", "dep:log"]
 # Derive specta::Type for IPC bindings generation.
 specta = ["dep:specta", "dep:specta-typescript"]
 
@@ -24,6 +24,7 @@ toml.workspace = true
 schemars.workspace = true
 sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+log = { version = "0.4", optional = true }
 specta = { workspace = true, optional = true }
 specta-typescript = { workspace = true, optional = true }
 base64 = "0.23"
@@ -33,3 +34,11 @@ url = "2"
 
 [dev-dependencies]
 tokio = { workspace = true }
+
+# SQLCipher (encryption at rest, docs/SPEC.md). Apple targets use CommonCrypto; elsewhere OpenSSL is built from source
+# so no system library is needed. The version range is the one sqlx-sqlite accepts.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libsqlite3-sys = { version = "0.40", optional = true, default-features = false, features = ["bundled-sqlcipher"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+libsqlite3-sys = { version = "0.40", optional = true, default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }

@@ -115,6 +115,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
+      # SQLCipher builds OpenSSL from source (openssl-src) on Windows and Linux: it needs Strawberry Perl (Git's perl
+      # lacks modules it uses) and, on Windows, NASM. Both are preinstalled on the runner image, just not first on PATH.
+      - name: Windows build tools for OpenSSL (Perl, NASM)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "C:\\Strawberry\\perl\\bin" >> "$GITHUB_PATH"
+          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+          echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: bun install --frozen-lockfile
       # A final release for macOS must be signed; set ZEIMA_ALLOW_UNSIGNED_MACOS=true (repository variable) to ship one anyway.

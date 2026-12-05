@@ -38,10 +38,21 @@ pub fn is_secondary() -> bool {
 }
 
 /// The folder for the database, backups and addons.
-pub fn data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
+pub fn data_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<PathBuf> {
     match data_dir_override() {
         Some(dir) => Ok(dir.clone()),
         None => app.path().app_data_dir(),
+    }
+}
+
+/// The same folder as [`data_dir`], without an app handle: the database is opened (and may need a dialog) before
+/// the event loop starts. `identifier` is the bundle identifier from `tauri.conf.json`. A test checks that both agree.
+pub fn early_data_dir(identifier: &str) -> std::io::Result<PathBuf> {
+    match data_dir_override() {
+        Some(dir) => Ok(dir.clone()),
+        None => dirs::data_dir()
+            .map(|dir| dir.join(identifier))
+            .ok_or_else(|| std::io::Error::other("no data folder for this user")),
     }
 }
 
@@ -97,5 +108,18 @@ mod tests {
         assert_eq!(keychain_service("com.zeima.zeima"), "com.zeima.zeima");
         assert_eq!(window_state_file(), ".window-state.json");
         assert_eq!(label(), None);
+    }
+
+    /// `early_data_dir` (before the event loop) must name the folder `data_dir` (in setup) names, or the database
+    /// would be opened in one place and looked for in another.
+    #[test]
+    fn early_and_late_data_dir_agree() {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier = "com.zeima.zeima".into();
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        assert_eq!(
+            early_data_dir("com.zeima.zeima").unwrap(),
+            data_dir(app.handle()).unwrap()
+        );
     }
 }

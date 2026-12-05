@@ -12,6 +12,7 @@ mod commands_addons;
 mod commands_import;
 mod commands_report;
 mod commands_work;
+mod db_key;
 mod events;
 mod extras;
 mod instance;
@@ -39,8 +40,6 @@ use std::sync::{Arc, RwLock};
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_window_state::StateFlags;
-use zeima_core::clock::SystemClock;
-use zeima_core::Core;
 
 use crate::state::AppState;
 
@@ -247,11 +246,51 @@ fn export_bindings(builder: &tauri_specta::Builder<tauri::Wry>) {
         .expect("failed to export typescript bindings");
 }
 
+/// Opens the personal database (encrypted, see `db_key`); may show a dialog and end the process.
+///
+/// Takes the data folder's lock first, before anything else touches the folder. `None`: another copy of the app owns
+/// the folder, so this one must not open, convert, back up or ask anything; Tauri still starts so that the
+/// single-instance plugin hands over to the running copy and ends this one.
+fn open_database_early(identifier: &str) -> Result<Option<zeima_core::Core>, Box<dyn std::error::Error>> {
+    let data_dir = instance::early_data_dir(identifier)?;
+    zeima_core::fsperm::private_dir(&data_dir)?;
+    match db_key::lock_data_dir(&data_dir) {
+        // Held until the process ends (leaked on purpose: the OS releases it at exit).
+        db_key::DataDirLock::Held(file) => std::mem::forget(file),
+        db_key::DataDirLock::Unavailable => {}
+        db_key::DataDirLock::Busy if instance::is_secondary() => db_key::already_running(),
+        db_key::DataDirLock::Busy => return Ok(None),
+    }
+    Ok(Some(db_key::open_database(
+        &data_dir.join("zeima.db"),
+        &secrets::Keychain,
+    )?))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = specta_builder();
     #[cfg(debug_assertions)]
     export_bindings(&builder);
+
+    let context = tauri::generate_context!();
+    // `early_data_dir` mirrors tauri's `app_data_dir`; a config override would make them differ.
+    if context.config().app.app_directories_override.is_some() {
+        eprintln!(
+            "appDirectoriesOverride is not supported: the database folder is resolved before Tauri starts"
+        );
+        std::process::exit(1);
+    }
+    // The database is opened here, before the event loop: a native dialog (key lost, keychain locked) would deadlock
+    // inside the setup hook on Linux, where the main thread owns the default GLib context.
+    let core = match open_database_early(&context.config().identifier) {
+        Ok(core) => core,
+        Err(err) => {
+            eprintln!("cannot open the database: {err}");
+            db_key::report_failure(&err.to_string());
+            std::process::exit(1);
+        }
+    };
 
     let mut app_builder = tauri::Builder::default();
     // A test instance (ZEIMA_DATA_DIR) neither stops others nor is stopped.
@@ -282,13 +321,11 @@ pub fn run() {
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app);
+            // No database: another copy owns the data folder and the single-instance plugin did not end us.
+            let Some(core) = core else {
+                std::process::exit(0);
+            };
 
-            let data_dir = instance::data_dir(app.handle())?;
-            zeima_core::fsperm::private_dir(&data_dir)?;
-            let core = tauri::async_runtime::block_on(Core::open(
-                &data_dir.join("zeima.db"),
-                Arc::new(SystemClock),
-            ))?;
             let settings = tauri::async_runtime::block_on(settings::load(&core));
             // Before anything computes days: zone and week start from the settings.
             tauri::async_runtime::block_on(settings::apply_regional(&core, &settings));
@@ -330,7 +367,7 @@ pub fn run() {
             activity::spawn(app.handle().clone());
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
             // Quitting (the tray's Quit) first sends what is still unsent.
