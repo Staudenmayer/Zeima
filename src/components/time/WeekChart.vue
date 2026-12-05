@@ -26,7 +26,7 @@ const colors = computed(() => [config.value.hours.color, config.value.target.col
 </script>
 
 <template>
-  <ChartContainer :config="config" class="aspect-auto h-[220px] w-full" cursor>
+  <ChartContainer :config="config" class="aspect-auto h-[clamp(11rem,26cqi,18rem)] w-full" cursor>
     <VisXYContainer :data="data" :margin="{ left: -24 }" :y-domain="[0, undefined]">
       <VisGroupedBar
         :x="(d: Datum) => d.index"
