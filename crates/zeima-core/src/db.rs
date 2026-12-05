@@ -12,13 +12,14 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
     SqliteSynchronous,
 };
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{ConnectOptions, Row, Sqlite, Transaction};
 
 use crate::clock::Clock;
+use crate::db_key::DbKey;
 use crate::events::DomainEvent;
 use crate::hlc::HlcClock;
 use crate::ids::new_id;
-use crate::Result;
+use crate::{Error, Result};
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -66,31 +67,77 @@ pub struct Core {
 }
 
 impl Core {
-    /// Opens (or creates) the database file, runs migrations and bootstraps
-    /// the local workspace and user on first start.
+    /// Opens (or creates) the database file without encryption, runs migrations and bootstraps the local workspace
+    /// and user on first start. The app uses [`Core::open_encrypted`]; this is for tests and tools.
     pub async fn open(path: &Path, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open_inner(path, clock, None).await
+    }
+
+    /// Like [`Core::open`], with SQLCipher encryption under `key`. A plaintext database at `path` is encrypted in
+    /// place first (see [`crate::encrypt::encrypt_in_place`]). A key that does not open the file gives
+    /// [`Error::WrongKey`].
+    pub async fn open_encrypted(path: &Path, clock: Arc<dyn Clock>, key: &DbKey) -> Result<Self> {
+        // Before any file is touched: without SQLCipher nothing would be encrypted.
+        crate::encrypt::require_sqlcipher().await?;
+        if crate::encrypt::is_plaintext(path) {
+            crate::encrypt::encrypt_in_place(path, key).await?;
+        }
+        Self::open_inner(path, clock, Some(key)).await
+    }
+
+    async fn open_inner(path: &Path, clock: Arc<dyn Clock>, key: Option<&DbKey>) -> Result<Self> {
         // The folder is the owner's alone (Unix), and so is the file with everything in it.
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::fsperm::private_dir(parent).map_err(sqlx::Error::Io)?;
         }
-        let options = SqliteConnectOptions::new()
+        let mut options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
+        if let Some(key) = key {
+            // The key is the first statement of every connection. The statement contains the key: never log it.
+            options = options
+                .pragma("key", key.pragma_value())
+                .log_statements(log::LevelFilter::Off)
+                .log_slow_statements(log::LevelFilter::Off, Duration::MAX);
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
-            .await?;
+            .await
+            .map_err(|e| {
+                if key.is_some() && crate::encrypt::is_notadb(&e) {
+                    Error::WrongKey
+                } else {
+                    e.into()
+                }
+            })?;
+        if key.is_some() {
+            // A SQLite without SQLCipher ignores `PRAGMA key` and would write a plaintext file.
+            let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
+                .fetch_optional(&pool)
+                .await?;
+            if version.is_none_or(|v| v.is_empty()) {
+                return Err(Error::NotSqlcipher);
+            }
+        }
         // The write-ahead files exist now, too.
         for suffix in ["", "-wal", "-shm"] {
             let mut file = path.as_os_str().to_owned();
             file.push(suffix);
             let _ = crate::fsperm::private_file(Path::new(&file));
         }
-        Self::init(pool, clock).await
+        Self::init(pool, clock).await.map_err(|e| match e {
+            Error::Migrate(sqlx::migrate::MigrateError::Execute(ref inner)) | Error::Db(ref inner)
+                if key.is_some() && crate::encrypt::is_notadb(inner) =>
+            {
+                Error::WrongKey
+            }
+            other => other,
+        })
     }
 
     /// In-memory database for tests. A single connection, because every

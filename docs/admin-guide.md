@@ -103,9 +103,18 @@ role `zeima_app` yourself with `LOGIN`).
 ## Managed machines
 
 The desktop app keeps everything in a local SQLite database and daily backups in its data folder (`~/.local/share/com.zeima.zeima`, `%APPDATA%\com.zeima.zeima`,
-`~/Library/Application Support/com.zeima.zeima`). On Unix they are readable by the person only (`0700`/`0600`); the files are **not encrypted**. Require
-full-disk encryption (BitLocker, FileVault, LUKS) on machines that hold working-time records, as for any other personal data; that is the control for a
-lost or stolen laptop. Secrets (sign-in tokens, addon accounts) are in the operating system's keychain, not in the database.
+`~/Library/Application Support/com.zeima.zeima`). On Unix they are readable by the person only (`0700`/`0600`), and the database and its backups are **encrypted at rest** (SQLCipher, AES-256) with a random key
+that the app keeps in the operating system's keychain (account `db-key`). A copied data folder is useless without that key. Keep full-disk encryption
+(BitLocker, FileVault, LUKS) on as well: it also covers the exports and everything the app does not encrypt. Secrets (sign-in tokens, addon accounts) are in the
+keychain, not in the database.
+
+- **Losing the key loses the data.** The database and every backup are encrypted with the same key. If the keychain entry is deleted (a reset keychain, a new
+  operating-system account, a restored disk image without the keychain), the app cannot read them. It then offers to quit or to start fresh; "Start fresh"
+  moves the unreadable database aside as `zeima.db.unreadable-<time>` (never deleted) and starts empty.
+- **A locked or missing keychain.** If the keychain cannot be reached, an encrypted database is not opened (unlock the keychain and restart). A new or old
+  unencrypted database starts unencrypted, with a warning in the log, and is encrypted at a later start once the keychain works.
+- **Exports stay plaintext.** CSV, Excel and JSON exports are ordinary files; encryption at rest covers only the database and its backups.
+- Databases and backups from versions before encryption are converted automatically on the first start.
 
 ## Running more than one API replica
 
