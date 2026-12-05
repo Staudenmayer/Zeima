@@ -7,6 +7,7 @@ const tabs = [
   { to: '/settings/work-hours', label: 'settings.tabs.workHours' },
   { to: '/settings/auto-pause', label: 'settings.tabs.autoPause' },
   { to: '/settings/data', label: 'settings.tabs.data' },
+  { to: '/settings/ai', label: 'settings.tabs.ai' },
 ]
 </script>
 

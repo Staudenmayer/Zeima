@@ -60,6 +60,12 @@ impl CmdError {
 
 pub type CmdResult<T> = Result<T, CmdError>;
 
+/// The timer the windows show: the one running in any workspace (an AI client or another window may have started it
+/// outside the active one), else the active workspace's.
+pub async fn displayed_timer(state: &AppState) -> zeima_core::Result<TimerState> {
+    crate::workspaces::running_core(state).await.timer_state().await
+}
+
 /// Tells windows what changed and refreshes the tray.
 pub async fn changed(app: &AppHandle, kinds: &[DataKind]) {
     // Entries carry tasks (and tracked time shows on them).
@@ -70,7 +76,7 @@ pub async fn changed(app: &AppHandle, kinds: &[DataKind]) {
     let _ = DataChanged { kinds: all }.emit(app);
     if kinds.contains(&DataKind::Entry) {
         let state = app.state::<AppState>();
-        if let Ok(timer) = state.data().timer_state().await {
+        if let Ok(timer) = displayed_timer(&state).await {
             // Tracking started: the morning check-in is no longer needed.
             if !matches!(timer, TimerState::Idle) {
                 if let Some(activity) = app.try_state::<Activity>() {

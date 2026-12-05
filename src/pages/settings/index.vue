@@ -126,7 +126,7 @@ async function save() {
   </PageHeader>
   <SettingsNav />
 
-  <div v-if="form" class="grid max-w-3xl gap-6">
+  <div v-if="form" class="grid gap-6">
     <Card>
       <CardHeader>
         <CardTitle>{{ $t('settings.general') }}</CardTitle>

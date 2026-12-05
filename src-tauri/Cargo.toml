@@ -17,6 +17,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 zeima-core = { workspace = true, features = ["db", "specta"] }
+zeima-mcp = { workspace = true, features = ["specta"] }
+# Pinned like in zeima-mcp (rmcp 3.x is young).
+rmcp = { version = "=3.12.1", default-features = false, features = ["server"] }
+async-trait = "0.1"
+tokio-util = "0.7"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
@@ -25,7 +30,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+toml_edit = "0.25"
+tokio = { workspace = true, features = ["net", "io-util", "io-std", "rt"] }
 specta.workspace = true
 specta-typescript.workspace = true
 tauri-specta = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
@@ -56,5 +62,19 @@ zbus = "6"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
+[target.'cfg(unix)'.dependencies]
+# getuid / umask for the MCP socket (owner checks, permissions at creation).
+libc = "0.2"
+
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 user-idle = { version = "0.6", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Owner-only security descriptor of the MCP named pipe, and who owns the pipe the bridge connects to.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+sqlx.workspace = true
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "client"] }
+tokio = { workspace = true, features = ["test-util"] }

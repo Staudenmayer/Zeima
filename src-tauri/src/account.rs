@@ -518,6 +518,8 @@ async fn sign_out_inner(app: &AppHandle, addons: &Addons) -> CmdResult<()> {
     )
     .await;
     crate::addons::apply_identity(app);
+    // The rights of the organizations the account was in (the MCP catalogue tools use them) go with it.
+    crate::mcp::orgrights::forget(app);
     result
 }
 

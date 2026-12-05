@@ -195,7 +195,7 @@ pub fn forget_server_trust(app: &AppHandle) {
 // --------------------------------------------------------------------------
 
 /// The API address and an access token; `None` when signed out.
-async fn session(app: &AppHandle) -> Result<Option<(String, String)>, CmdError> {
+pub(crate) async fn session(app: &AppHandle) -> Result<Option<(String, String)>, CmdError> {
     let Some((server, token)) = account::current_token(app).await.map_err(|e| err("server", e))? else {
         return Ok(None);
     };
@@ -206,7 +206,7 @@ async fn session(app: &AppHandle) -> Result<Option<(String, String)>, CmdError> 
     Ok(Some((discovery.api_url.trim_end_matches('/').to_string(), token)))
 }
 
-async fn get_json<T: serde::de::DeserializeOwned + Send + 'static>(
+pub(crate) async fn get_json<T: serde::de::DeserializeOwned + Send + 'static>(
     api: &str,
     path: &str,
     token: &str,

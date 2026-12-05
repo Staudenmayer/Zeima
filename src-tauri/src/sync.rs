@@ -495,6 +495,8 @@ async fn drop_gone_workspaces(
         }
     }
     if removed {
+        // A workspace is gone: so are the rights that were cached for its organization.
+        crate::mcp::orgrights::forget(app);
         crate::workspaces::workspace_changed(app).await;
     }
     Ok(())
@@ -564,6 +566,10 @@ async fn adopt_shared_workspaces(
         .get_meta(crate::workspaces::ACCOUNT_USER_KEY)
         .await
         .map_err(|e| e.to_string())?;
+    // Another account than before: the rights cached for the old one must not outlive it.
+    if previous_user.as_deref() != Some(user.id.as_str()) {
+        crate::mcp::orgrights::forget(app);
+    }
     // Which account the shared workspaces belong to, for switching offline.
     core.set_meta(crate::workspaces::ACCOUNT_USER_KEY, &user.id)
         .await

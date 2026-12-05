@@ -2,6 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // `zeima --mcp-stdio`: the byte bridge an AI client starts. Before anything Tauri/WebKit is touched, and it
+    // never prints to stdout (that is the MCP stream).
+    if std::env::args().nth(1).as_deref() == Some("--mcp-stdio") {
+        std::process::exit(zeima_lib::mcp_bridge_main());
+    }
     // WebKitGTK's accelerated compositing makes hover effects, dropdowns
     // and animations flicker on some Wayland setups (seen on KDE, AMD,
     // mixed 60/165 Hz monitors). Without it the UI is drawn directly,

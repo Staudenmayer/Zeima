@@ -3,13 +3,16 @@
   "title": "AddonManifest",
   "type": "object",
   "properties": {
-    "allowed_hosts": {
-      "description": "Hosts reachable with the `network` permission, e.g. `api.github.com`\nor `*.example.com`.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
+    "id": {
+      "description": "Reverse-DNS id, e.g. `com.example.csv-export`.",
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "version": {
+      "description": "`MAJOR.MINOR.PATCH`.",
+      "type": "string"
     },
     "author": {
       "type": "string"
@@ -18,47 +21,12 @@
       "type": "string",
       "default": ""
     },
-    "entry_fields": {
-      "description": "Fields on time entries, searched through `entry_field.search` (at most 2).",
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/EntryFieldDef"
-      }
-    },
-    "export_formats": {
-      "description": "Formats offered in the report export menu (`report.export`).",
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/ExportFormatDef"
-      }
-    },
     "homepage": {
       "type": [
         "string",
         "null"
       ],
       "default": null
-    },
-    "hooks": {
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/Hook"
-      }
-    },
-    "host_settings": {
-      "description": "Keys of text settings that hold an address the addon may request\n(an ICS feed, a self-hosted server). The host of each value is added\nto the allowed hosts, so the user decides where the addon connects.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
-    },
-    "id": {
-      "description": "Reverse-DNS id, e.g. `com.example.csv-export`.",
-      "type": "string"
     },
     "min_app_version": {
       "description": "Oldest app version the addon works with.",
@@ -68,16 +36,92 @@
       ],
       "default": null
     },
-    "name": {
-      "type": "string"
+    "wasm": {
+      "description": "WASM module, relative to `addon.toml`.",
+      "type": "string",
+      "default": "plugin.wasm"
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Permission"
+      },
+      "default": []
+    },
+    "allowed_hosts": {
+      "description": "Hosts reachable with the `network` permission, e.g. `api.github.com`\nor `*.example.com`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "host_settings": {
+      "description": "Keys of text settings that hold an address the addon may request\n(an ICS feed, a self-hosted server). The host of each value is added\nto the allowed hosts, so the user decides where the addon connects.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "hooks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Hook"
+      },
+      "default": []
+    },
+    "schedule_minutes": {
+      "description": "Interval for `schedule.tick`, at least 1.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "default": null
+    },
+    "sync_on_focus": {
+      "description": "Also run `schedule.tick` when the app's window gets the focus (at most\nonce a minute).",
+      "type": "boolean",
+      "default": false
+    },
+    "tick_after_events": {
+      "description": "Also run `schedule.tick` soon after an entry event was delivered (a few seconds later, not more often than\nevery few seconds) and after events were lost.",
+      "type": "boolean",
+      "default": false
+    },
+    "export_formats": {
+      "description": "Formats offered in the report export menu (`report.export`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExportFormatDef"
+      },
+      "default": []
+    },
+    "settings": {
+      "description": "Settings form, in display order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SettingField"
+      },
+      "default": []
     },
     "oauth": {
       "description": "Accounts the user can connect (needs `network`).",
       "type": "array",
-      "default": [],
       "items": {
         "$ref": "#/$defs/OAuthProvider"
-      }
+      },
+      "default": []
+    },
+    "entry_fields": {
+      "description": "Fields on time entries, searched through `entry_field.search` (at most 2).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EntryFieldDef"
+      },
+      "default": []
     },
     "org_entries": {
       "description": "The add-on can ask for time entries of organizations: those carrying one of its fields, per organization,\nafter the person agrees.",
@@ -90,50 +134,6 @@
         }
       ],
       "default": null
-    },
-    "permissions": {
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/Permission"
-      }
-    },
-    "schedule_minutes": {
-      "description": "Interval for `schedule.tick`, at least 1.",
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "uint32",
-      "default": null,
-      "minimum": 0
-    },
-    "settings": {
-      "description": "Settings form, in display order.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/SettingField"
-      }
-    },
-    "sync_on_focus": {
-      "description": "Also run `schedule.tick` when the app's window gets the focus (at most\nonce a minute).",
-      "type": "boolean",
-      "default": false
-    },
-    "tick_after_events": {
-      "description": "Also run `schedule.tick` soon after an entry event was delivered (a few seconds later, not more often than\nevery few seconds) and after events were lost.",
-      "type": "boolean",
-      "default": false
-    },
-    "version": {
-      "description": "`MAJOR.MINOR.PATCH`.",
-      "type": "string"
-    },
-    "wasm": {
-      "description": "WASM module, relative to `addon.toml`.",
-      "type": "string",
-      "default": "plugin.wasm"
     }
   },
   "additionalProperties": false,
@@ -144,251 +144,6 @@
     "author"
   ],
   "$defs": {
-    "ClientIdFormat": {
-      "oneOf": [
-        {
-          "description": "A GUID, as Microsoft uses.",
-          "type": "string",
-          "const": "uuid"
-        },
-        {
-          "description": "1 to 128 letters, digits, `.`, `_` and `-`.",
-          "type": "string",
-          "const": "token"
-        }
-      ]
-    },
-    "EntryFieldDef": {
-      "description": "A field the add-on adds to time entries; its values come from the `entry_field.search` hook.",
-      "type": "object",
-      "properties": {
-        "key": {
-          "description": "Letters, digits and `_`; unique within the add-on.",
-          "type": "string"
-        },
-        "label": {
-          "type": "string"
-        },
-        "placeholder": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "key",
-        "label"
-      ]
-    },
-    "ExportFormatDef": {
-      "type": "object",
-      "properties": {
-        "extension": {
-          "description": "File extension without dot, e.g. `csv`.",
-          "type": "string"
-        },
-        "id": {
-          "description": "Unique within the addon.",
-          "type": "string"
-        },
-        "name": {
-          "description": "Shown in the report export menu.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "extension"
-      ]
-    },
-    "Hook": {
-      "description": "Events and calls an addon reacts to. Each hook maps to an exported\nWASM function (docs/addons.md).",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "entry.started",
-            "entry.stopped",
-            "entry.created",
-            "entry.updated",
-            "entry.deleted",
-            "day.closed"
-          ]
-        },
-        {
-          "description": "A meeting of the person was created, changed, cancelled or answered.",
-          "type": "string",
-          "const": "meeting.changed"
-        },
-        {
-          "description": "An absence of the person was requested, changed, decided or deleted.",
-          "type": "string",
-          "const": "absence.changed"
-        },
-        {
-          "description": "Custom report export formats (`export_formats`).",
-          "type": "string",
-          "const": "report.export"
-        },
-        {
-          "description": "Extra options in the quick switch.",
-          "type": "string",
-          "const": "quickswitch.suggest"
-        },
-        {
-          "description": "Called every `schedule_minutes`.",
-          "type": "string",
-          "const": "schedule.tick"
-        },
-        {
-          "description": "Items shown in the timesheet calendar, e.g. calendar events.",
-          "type": "string",
-          "const": "timeline.events"
-        },
-        {
-          "description": "Answers participants gave elsewhere, shown beside a meeting.",
-          "type": "string",
-          "const": "meeting.responses"
-        },
-        {
-          "description": "Search behind the add-on's `entry_fields` in the entry dialog.",
-          "type": "string",
-          "const": "entry_field.search"
-        }
-      ]
-    },
-    "OAuthConfigurable": {
-      "description": "`[oauth.configurable]`: the parts of a provider entered in the app after installing.",
-      "type": "object",
-      "properties": {
-        "client_id": {
-          "description": "The person may enter the client id.",
-          "type": "boolean",
-          "default": false
-        },
-        "client_id_format": {
-          "description": "What a client id has to look like.",
-          "$ref": "#/$defs/ClientIdFormat",
-          "default": "uuid"
-        },
-        "tenant": {
-          "description": "Declares `{tenant}`, a path segment of `auth_url` and `token_url` the person may set.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TenantParam"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        }
-      },
-      "additionalProperties": false
-    },
-    "OAuthProvider": {
-      "description": "An account the user can connect on the Addons page (OAuth 2\nauthorization code flow with PKCE in the system browser). The app keeps\nthe refresh token in the OS keychain; the addon only gets access tokens\n(`host::oauth_token`).",
-      "type": "object",
-      "properties": {
-        "auth_params": {
-          "description": "Extra query parameters for the authorization URL, e.g.\n`{ access_type = \"offline\", prompt = \"consent\" }` for Google.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        },
-        "auth_url": {
-          "description": "`https://` authorization endpoint.",
-          "type": "string"
-        },
-        "client_id": {
-          "description": "May be empty only if `configurable.client_id` is set: the person then enters it in the app.",
-          "type": "string",
-          "default": ""
-        },
-        "client_secret": {
-          "description": "Only for providers that require one for desktop apps (Google);\nit is not secret in an app that users install.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "configurable": {
-          "description": "What the person may set about this account in the app (their own app registration).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/OAuthConfigurable"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "id": {
-          "description": "Unique within the addon; letters, digits and `_`.",
-          "type": "string"
-        },
-        "name": {
-          "description": "Shown to users, e.g. `Microsoft 365`.",
-          "type": "string"
-        },
-        "redirect_host": {
-          "description": "Host of the loopback redirect, `127.0.0.1` (default) or `localhost`,\nas registered with the provider. The redirect URI is\n`http://<host>:<port>` with a free port.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "scopes": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "token_url": {
-          "description": "`https://` token endpoint.",
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "name",
-        "auth_url",
-        "token_url"
-      ]
-    },
-    "OrgEntries": {
-      "description": "`[org_entries]`: what an organization consent is bound to.",
-      "type": "object",
-      "properties": {
-        "bound_to": {
-          "description": "The `host_settings` key of the server the entries are sent to; changing its address revokes consents.",
-          "type": "string"
-        },
-        "note_setting": {
-          "description": "A boolean setting; while it is `true` the entries carry their notes, otherwise they never do.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "bound_to"
-      ]
-    },
     "Permission": {
       "description": "What an addon may do. The user grants all requested permissions when\ninstalling; host functions check them on every call.",
       "oneOf": [
@@ -457,12 +212,99 @@
         }
       ]
     },
+    "Hook": {
+      "description": "Events and calls an addon reacts to. Each hook maps to an exported\nWASM function (docs/addons.md).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "entry.started",
+            "entry.stopped",
+            "entry.created",
+            "entry.updated",
+            "entry.deleted",
+            "day.closed"
+          ]
+        },
+        {
+          "description": "A meeting of the person was created, changed, cancelled or answered.",
+          "type": "string",
+          "const": "meeting.changed"
+        },
+        {
+          "description": "An absence of the person was requested, changed, decided or deleted.",
+          "type": "string",
+          "const": "absence.changed"
+        },
+        {
+          "description": "Custom report export formats (`export_formats`).",
+          "type": "string",
+          "const": "report.export"
+        },
+        {
+          "description": "Extra options in the quick switch.",
+          "type": "string",
+          "const": "quickswitch.suggest"
+        },
+        {
+          "description": "Called every `schedule_minutes`.",
+          "type": "string",
+          "const": "schedule.tick"
+        },
+        {
+          "description": "Items shown in the timesheet calendar, e.g. calendar events.",
+          "type": "string",
+          "const": "timeline.events"
+        },
+        {
+          "description": "Answers participants gave elsewhere, shown beside a meeting.",
+          "type": "string",
+          "const": "meeting.responses"
+        },
+        {
+          "description": "Search behind the add-on's `entry_fields` in the entry dialog.",
+          "type": "string",
+          "const": "entry_field.search"
+        }
+      ]
+    },
+    "ExportFormatDef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Unique within the addon.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Shown in the report export menu.",
+          "type": "string"
+        },
+        "extension": {
+          "description": "File extension without dot, e.g. `csv`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "extension"
+      ]
+    },
     "SettingField": {
       "description": "One field of the addon's settings form. Values reach the addon as\nExtism config strings under `key` (booleans as `true`/`false`).",
       "type": "object",
       "properties": {
-        "bound_to": {
-          "description": "For `secret` fields (required there): the `host_settings` key whose address the secret is saved for.",
+        "key": {
+          "description": "Letters, digits and `_`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/SettingType"
+        },
+        "description": {
           "type": [
             "string",
             "null"
@@ -477,54 +319,30 @@
           ],
           "default": null
         },
-        "description": {
+        "required": {
+          "type": "boolean",
+          "default": false
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingOption"
+          },
+          "default": []
+        },
+        "bound_to": {
+          "description": "For `secret` fields (required there): the `host_settings` key whose address the secret is saved for.",
           "type": [
             "string",
             "null"
           ],
           "default": null
-        },
-        "key": {
-          "description": "Letters, digits and `_`.",
-          "type": "string"
-        },
-        "label": {
-          "type": "string"
-        },
-        "options": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/SettingOption"
-          }
-        },
-        "required": {
-          "type": "boolean",
-          "default": false
-        },
-        "type": {
-          "$ref": "#/$defs/SettingType"
         }
       },
       "required": [
         "key",
         "label",
         "type"
-      ]
-    },
-    "SettingOption": {
-      "type": "object",
-      "properties": {
-        "label": {
-          "type": "string"
-        },
-        "value": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "value",
-        "label"
       ]
     },
     "SettingType": {
@@ -554,6 +372,141 @@
         }
       ]
     },
+    "SettingOption": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "label"
+      ]
+    },
+    "OAuthProvider": {
+      "description": "An account the user can connect on the Addons page (OAuth 2\nauthorization code flow with PKCE in the system browser). The app keeps\nthe refresh token in the OS keychain; the addon only gets access tokens\n(`host::oauth_token`).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Unique within the addon; letters, digits and `_`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Shown to users, e.g. `Microsoft 365`.",
+          "type": "string"
+        },
+        "auth_url": {
+          "description": "`https://` authorization endpoint.",
+          "type": "string"
+        },
+        "token_url": {
+          "description": "`https://` token endpoint.",
+          "type": "string"
+        },
+        "client_id": {
+          "description": "May be empty only if `configurable.client_id` is set: the person then enters it in the app.",
+          "type": "string",
+          "default": ""
+        },
+        "client_secret": {
+          "description": "Only for providers that require one for desktop apps (Google);\nit is not secret in an app that users install.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "auth_params": {
+          "description": "Extra query parameters for the authorization URL, e.g.\n`{ access_type = \"offline\", prompt = \"consent\" }` for Google.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "redirect_host": {
+          "description": "Host of the loopback redirect, `127.0.0.1` (default) or `localhost`,\nas registered with the provider. The redirect URI is\n`http://<host>:<port>` with a free port.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "configurable": {
+          "description": "What the person may set about this account in the app (their own app registration).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OAuthConfigurable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "auth_url",
+        "token_url"
+      ]
+    },
+    "OAuthConfigurable": {
+      "description": "`[oauth.configurable]`: the parts of a provider entered in the app after installing.",
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "description": "The person may enter the client id.",
+          "type": "boolean",
+          "default": false
+        },
+        "client_id_format": {
+          "description": "What a client id has to look like.",
+          "$ref": "#/$defs/ClientIdFormat",
+          "default": "uuid"
+        },
+        "tenant": {
+          "description": "Declares `{tenant}`, a path segment of `auth_url` and `token_url` the person may set.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TenantParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClientIdFormat": {
+      "oneOf": [
+        {
+          "description": "A GUID, as Microsoft uses.",
+          "type": "string",
+          "const": "uuid"
+        },
+        {
+          "description": "1 to 128 letters, digits, `.`, `_` and `-`.",
+          "type": "string",
+          "const": "token"
+        }
+      ]
+    },
     "TenantParam": {
       "type": "object",
       "properties": {
@@ -567,6 +520,53 @@
         }
       },
       "additionalProperties": false
+    },
+    "EntryFieldDef": {
+      "description": "A field the add-on adds to time entries; its values come from the `entry_field.search` hook.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Letters, digits and `_`; unique within the add-on.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "label"
+      ]
+    },
+    "OrgEntries": {
+      "description": "`[org_entries]`: what an organization consent is bound to.",
+      "type": "object",
+      "properties": {
+        "bound_to": {
+          "description": "The `host_settings` key of the server the entries are sent to; changing its address revokes consents.",
+          "type": "string"
+        },
+        "note_setting": {
+          "description": "A boolean setting; while it is `true` the entries carry their notes, otherwise they never do.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bound_to"
+      ]
     }
   }
 }

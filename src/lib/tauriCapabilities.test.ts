@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 // @ts-expect-error plain JS tool, shared with the command line
-import { appCommands, BARE_DENIED, capabilities } from '../../scripts/tauri-capabilities.mjs'
+import { appCommands, APPROVAL_ONLY, BARE_DENIED, capabilities } from '../../scripts/tauri-capabilities.mjs'
 
 const dir = join(import.meta.dirname, '../../src-tauri/capabilities')
 const committed = (name: string) => JSON.parse(readFileSync(join(dir, name), 'utf8')) as { windows: string[]; permissions: string[] }
@@ -14,12 +14,28 @@ describe('what each window may call', () => {
   it('is what scripts/tauri-capabilities.mjs makes: run it again when a command or an import changes', () => {
     expect(committed('main.json')).toEqual(made['main.json'])
     expect(committed('bare.json')).toEqual(made['bare.json'])
+    expect(committed('ai-approval.json')).toEqual(made['ai-approval.json'])
   })
 
-  it('lets the main window call every command', () => {
+  it('lets the main window call every command but the ones that answer an AI approval prompt', () => {
     const main = committed('main.json')
     expect(main.windows).toEqual(['main'])
-    for (const c of appCommands() as string[]) expect(main.permissions, c).toContain(allow(c))
+    for (const c of appCommands() as string[]) {
+      if ((APPROVAL_ONLY as string[]).includes(c)) expect(main.permissions, c).not.toContain(allow(c))
+      else expect(main.permissions, c).toContain(allow(c))
+    }
+  })
+
+  it('gives only the AI approval window the commands that read and answer approval prompts, and nothing else of the app', () => {
+    expect(APPROVAL_ONLY).toEqual(['mcp_approval_pending', 'mcp_approval_answer'])
+    const approval = committed('ai-approval.json')
+    expect(approval.windows).toEqual(['ai-approval'])
+    for (const c of APPROVAL_ONLY as string[]) expect(approval.permissions, c).toContain(allow(c))
+    // Its own commands plus the language setting; no data, no timer, no plugins.
+    expect(approval.permissions.filter((p) => p !== 'core:default').sort()).toEqual(['allow-mcp-approval-answer', 'allow-mcp-approval-pending', 'allow-settings-get'])
+    for (const name of ['main.json', 'bare.json']) {
+      for (const c of APPROVAL_ONLY as string[]) expect(committed(name).permissions, `${name} ${c}`).not.toContain(allow(c))
+    }
   })
 
   it('keeps the small windows to what they need: no addon install, no organization API, no data export, no purchases', () => {
@@ -44,7 +60,15 @@ describe('what each window may call', () => {
     for (const c of BARE_DENIED as string[]) expect(committed('main.json').permissions, c).toContain(allow(c))
   })
 
+  it('lets only the main window delete, create, regenerate or change the permissions of an AI integration, and read the global activity log', () => {
+    for (const c of ['mcp_integration_delete', 'mcp_integration_regenerate', 'mcp_integration_create', 'mcp_integration_set_policy', 'mcp_integration_apply_preset', 'mcp_integration_reset_always_allow', 'mcp_audit_list', 'mcp_audit_count', 'mcp_audit_clients']) {
+      expect(committed('main.json').permissions, c).toContain(allow(c))
+      expect(committed('bare.json').permissions, c).not.toContain(allow(c))
+      expect(committed('ai-approval.json').permissions, c).not.toContain(allow(c))
+    }
+  })
+
   it('has no window that is not described here', () => {
-    expect(committed('main.json').windows.concat(committed('bare.json').windows).sort()).toEqual(['main', 'prompt', 'quickswitch'])
+    expect(committed('main.json').windows.concat(committed('bare.json').windows, committed('ai-approval.json').windows).sort()).toEqual(['ai-approval', 'main', 'prompt', 'quickswitch'])
   })
 })

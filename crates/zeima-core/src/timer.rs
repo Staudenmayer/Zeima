@@ -209,7 +209,20 @@ impl Core {
     /// Starts tracking. A running entry is stopped and an open pause is
     /// closed at the same instant. An activity is required.
     pub async fn start_timer(&self, start: StartTimer) -> Result<TimerState> {
+        self.start_timer_expecting(start, None).await
+    }
+
+    /// [`Core::start_timer`] that first checks, in the same transaction, that
+    /// the timer is still as it was shown: `expect` is the id of the running
+    /// entry (`Some(None)`: none is running). A mismatch is a conflict and
+    /// nothing changes.
+    pub async fn start_timer_expecting(
+        &self,
+        start: StartTimer,
+        expect: Option<Option<&str>>,
+    ) -> Result<TimerState> {
         let mut tx = self.begin().await?;
+        check_expected(&mut tx, expect).await?;
         check_entry_activity(&mut tx, start.activity_id.as_deref(), None).await?;
         stop_running(&mut tx, false).await?;
         close_pause(&mut tx).await?;
@@ -218,19 +231,45 @@ impl Core {
         self.timer_state().await
     }
 
+    /// Runs what [`Core::start_timer`] would do, validation included (activity, project, tags, policy), and rolls it
+    /// back: nothing is written. For a caller that must not stop another timer before it knows the start works.
+    pub async fn check_timer_start(&self, start: StartTimer) -> Result<()> {
+        let mut tx = self.begin().await?;
+        check_entry_activity(&mut tx, start.activity_id.as_deref(), None).await?;
+        stop_running(&mut tx, false).await?;
+        close_pause(&mut tx).await?;
+        start_entry(&mut tx, start).await?;
+        // Dropped without commit: rolled back, and the queued events are never published.
+        Ok(())
+    }
+
     /// Stops tracking as an implicit side effect (idle stop, switching to another timer): the entry's task is
     /// paused, not finished.
     pub async fn stop_timer(&self) -> Result<TimerState> {
-        self.stop_timer_inner(false).await
+        Ok(self.stop_timer_inner(None, false).await?.0)
     }
 
     /// Stops tracking because the user asked to: the entry's task (running, or the one of a paused timer) is
     /// done, unless it already is or no longer exists.
     pub async fn stop_timer_explicit(&self) -> Result<TimerState> {
-        self.stop_timer_inner(true).await
+        Ok(self.stop_timer_inner(None, true).await?.0)
     }
 
-    async fn stop_timer_inner(&self, complete: bool) -> Result<TimerState> {
+    /// [`Core::stop_timer`] (`complete = false`, implicit) or [`Core::stop_timer_explicit`] (`complete = true`)
+    /// with the check of [`Core::start_timer_expecting`]. Also returns the id of the entry that was stopped, if any.
+    pub async fn stop_timer_expecting(
+        &self,
+        expect: Option<Option<&str>>,
+        complete: bool,
+    ) -> Result<(TimerState, Option<String>)> {
+        self.stop_timer_inner(expect, complete).await
+    }
+
+    async fn stop_timer_inner(
+        &self,
+        expect: Option<Option<&str>>,
+        complete: bool,
+    ) -> Result<(TimerState, Option<String>)> {
         let paused_task = match self.timer_state().await? {
             TimerState::Paused {
                 resume_entry: Some(e),
@@ -244,18 +283,25 @@ impl Core {
                 .await?;
         }
         let mut tx = self.begin().await?;
-        stop_running(&mut tx, complete).await?;
+        check_expected(&mut tx, expect).await?;
+        let stopped = stop_running(&mut tx, complete).await?;
         close_pause(&mut tx).await?;
         if let (true, Some(task_id)) = (complete, &paused_task) {
             complete_task(&mut tx, task_id).await?;
         }
         tx.commit().await?;
-        self.timer_state().await
+        Ok((self.timer_state().await?, stopped))
     }
 
     /// Stops the running entry and opens a pause that remembers it.
     pub async fn pause_timer(&self) -> Result<TimerState> {
+        self.pause_timer_expecting(None).await
+    }
+
+    /// [`Core::pause_timer`] with the check of [`Core::start_timer_expecting`].
+    pub async fn pause_timer_expecting(&self, expect: Option<Option<&str>>) -> Result<TimerState> {
         let mut tx = self.begin().await?;
+        check_expected(&mut tx, expect).await?;
         let Some(stopped) = stop_running(&mut tx, false).await? else {
             return Err(Error::Conflict("Nothing is being tracked.".into()));
         };
@@ -282,7 +328,13 @@ impl Core {
     /// Closes the open pause and continues the entry it interrupted with a
     /// new entry (same project, tags and note).
     pub async fn resume_timer(&self) -> Result<TimerState> {
+        self.resume_timer_expecting(None).await
+    }
+
+    /// [`Core::resume_timer`] with the check of [`Core::start_timer_expecting`].
+    pub async fn resume_timer_expecting(&self, expect: Option<Option<&str>>) -> Result<TimerState> {
         let mut tx = self.begin().await?;
+        check_expected(&mut tx, expect).await?;
         let Some(pause) = close_pause(&mut tx).await? else {
             return Err(Error::Conflict("The timer is not paused.".into()));
         };
@@ -353,6 +405,30 @@ impl Core {
         }
         Ok(projects)
     }
+}
+
+/// The entry the timer is on: the running one, or the one a pause will resume.
+async fn timer_subject(tx: &mut WriteTx<'_>) -> Result<Option<String>> {
+    let user = tx.ctx().user_id.clone();
+    let ws = tx.ctx().workspace_id.clone();
+    if let Some(entry) = fetch_running(tx.conn(), &ws, &user).await? {
+        return Ok(Some(entry.id));
+    }
+    Ok(fetch_open_pause(tx.conn(), &ws, &user)
+        .await?
+        .and_then(|p| p.resume_entry_id))
+}
+
+/// `expect` `None`: no check. `Some(id)`: the timer must be on that entry
+/// (`Some(None)`: on none, i.e. idle or paused without one).
+async fn check_expected(tx: &mut WriteTx<'_>, expect: Option<Option<&str>>) -> Result<()> {
+    let Some(expected) = expect else {
+        return Ok(());
+    };
+    if timer_subject(tx).await?.as_deref() != expected {
+        return Err(Error::Conflict("The timer changed in the meantime.".into()));
+    }
+    Ok(())
 }
 
 /// Ends the running entry at `now`. Returns its id.
@@ -570,6 +646,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(summary[0].total_ms, 20 * MIN, "pause time is not tracked");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_start_validates_and_writes_nothing() {
+        let (core, clock) = setup().await;
+        let a = core.create_project(project("A", "A")).await.unwrap();
+        core.start_timer(start(Some(&a.id))).await.unwrap();
+        let before = core.timer_state().await.unwrap();
+        clock.advance(MIN);
+        core.check_timer_start(start(None)).await.unwrap();
+        assert_eq!(
+            core.timer_state().await.unwrap(),
+            before,
+            "the running entry was not stopped"
+        );
+        let bad = StartTimer {
+            activity_id: Some("missing".into()),
+            ..start(None)
+        };
+        assert!(matches!(
+            core.check_timer_start(bad).await,
+            Err(Error::Validation { .. })
+        ));
+        assert_eq!(core.timer_state().await.unwrap(), before);
     }
 
     #[tokio::test]

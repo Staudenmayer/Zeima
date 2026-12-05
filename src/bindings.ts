@@ -339,11 +339,54 @@ export const commands = {
 	syncRetryConflict: (table: string, rowId: string) => typedError<boolean, CmdError>(__TAURI_INVOKE("sync_retry_conflict", { table, rowId })),
 	/**  Gives up on a conflict; the local row stays as it is. */
 	syncDismissConflict: (table: string, rowId: string) => typedError<null, CmdError>(__TAURI_INVOKE("sync_dismiss_conflict", { table, rowId })),
+	mcpStatus: () => typedError<McpStatus, CmdError>(__TAURI_INVOKE("mcp_status")),
+	mcpIntegrationList: () => typedError<AiIntegrationView[], CmdError>(__TAURI_INVOKE("mcp_integration_list")),
+	/**  Creates an integration with the default policy ("Full access with approval") and a new token. */
+	mcpIntegrationCreate: (client: string, name: string | null) => typedError<CreatedIntegration, CmdError>(__TAURI_INVOKE("mcp_integration_create", { client, name })),
+	mcpIntegrationRename: (id: string, name: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_rename", { id, name })),
+	/**
+	 *  Replaces the matrix (normalized: a missing resource is all deny, an action a resource lacks is deny). An
+	 *  "always allowed" flag stays only where it was set and the write decision did not change.
+	 */
+	mcpIntegrationSetPolicy: (id: string, policy: PolicyMatrix) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_set_policy", { id, policy })),
+	/**  Applies one of the presets and clears every "always allowed". */
+	mcpIntegrationApplyPreset: (id: string, preset: PolicyPreset) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_apply_preset", { id, preset })),
+	/**  Takes "always allow" back for one resource: its writes are asked again. */
+	mcpIntegrationResetAlwaysAllow: (id: string, resource: Resource) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_reset_always_allow", { id, resource })),
+	/**
+	 *  Regenerates the token: the old one stops working at once (open connections close, pending prompts are dropped,
+	 *  the generation is bumped) and the new one is returned, once. Also re-activates a legacy revoked integration. The
+	 *  app then shows the command that updates the AI client.
+	 */
+	mcpIntegrationRegenerate: (id: string) => typedError<string, CmdError>(__TAURI_INVOKE("mcp_integration_regenerate", { id })),
+	/**
+	 *  Removes the integration: the client loses access at once (the row goes, so its token matches nothing; open
+	 *  connections close, pending prompts are dropped). Its activity log stays (rows keep the name and kind). The
+	 *  client's own configuration is not touched.
+	 */
+	mcpIntegrationDelete: (id: string) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_integration_delete", { id })),
+	/**
+	 *  The global activity log, newest first, optionally of one client and/or one outcome. Rows of deleted clients
+	 *  are included (`integrationExists` is false).
+	 */
+	mcpAuditList: (integrationId: string | null, outcome: string | null, before: number | null, beforeId: string | null, limit: number) => typedError<AiAuditRow[], CmdError>(__TAURI_INVOKE("mcp_audit_list", { integrationId, outcome, before, beforeId, limit })),
+	/**  Rows of the activity log matching the filter (merged reads and denials count once). */
+	mcpAuditCount: (integrationId: string | null, outcome: string | null) => typedError<number | null, CmdError>(__TAURI_INVOKE("mcp_audit_count", { integrationId, outcome })),
+	/**  The clients that appear in the log, deleted ones included (for the filter). */
+	mcpAuditClients: () => typedError<AiAuditClient[], CmdError>(__TAURI_INVOKE("mcp_audit_clients")),
+	/**  The requests waiting for an answer, oldest first (the one on screen is the first). */
+	mcpApprovalPending: () => typedError<ApprovalRequest[], CmdError>(__TAURI_INVOKE("mcp_approval_pending")),
+	mcpApprovalAnswer: (id: string, answer: ApprovalAnswer) => typedError<null, CmdError>(__TAURI_INVOKE("mcp_approval_answer", { id, answer })),
+	mcpClientConfigPreview: (client: string, integrationId: string, token: string) => typedError<ClientConfigPreview, CmdError>(__TAURI_INVOKE("mcp_client_config_preview", { client, integrationId, token })),
+	mcpClientConfigWrite: (client: string, integrationId: string, token: string, beforeHash: string) => typedError<ClientConfigWritten, CmdError>(__TAURI_INVOKE("mcp_client_config_write", { client, integrationId, token, beforeHash })),
 };
 
 /** Events */
 export const events = {
 	dataChanged: makeEvent<DataChanged>("data-changed"),
+	mcpActivity: makeEvent<McpActivity>("mcp-activity"),
+	mcpApprovalRequested: makeEvent<McpApprovalRequested>("mcp-approval-requested"),
+	mcpApprovalResolved: makeEvent<McpApprovalResolved>("mcp-approval-resolved"),
 	navigate: makeEvent<Navigate>("navigate"),
 	presenceChanged: makeEvent<PresenceChanged>("presence-changed"),
 	promptsChanged: makeEvent<PromptsChanged>("prompts-changed"),
@@ -627,6 +670,54 @@ export type AddonTimelineItem = {
 	note: string,
 };
 
+/**  A client that appears in the activity log. */
+export type AiAuditClient = {
+	integrationId: string,
+	integrationName: string,
+	clientKind: string,
+	integrationExists: boolean,
+};
+
+export type AiAuditRow = {
+	id: string,
+	ts: number,
+	integrationId: string,
+	/**
+	 *  The client's name when the call was recorded (empty only for rows whose integration was already gone at the
+	 *  time of migration 0040).
+	 */
+	integrationName: string,
+	clientKind: string,
+	/**  The integration still exists (filled by the query, not stored). */
+	integrationExists: boolean,
+	tool: string,
+	category: string,
+	resource: string | null,
+	action: string | null,
+	outcome: string,
+	summary: string,
+	wsId: string | null,
+	wsName: string | null,
+	affectedIds: string[],
+	count: number,
+};
+
+export type AiIntegrationView = {
+	id: string,
+	name: string,
+	/**  `claude_desktop`, `claude_code`, `codex`, `gemini_cli`, `vscode`, `cursor` or `custom`. */
+	client: string,
+	/**  One cell per resource (what the client may read, change and delete; "always allowed" per cell). */
+	policy: PolicyMatrix,
+	/**  The preset the matrix equals (the "always allowed" flags do not count), `None` when it is custom. */
+	preset: PolicyPreset | null,
+	createdAt: number,
+	lastUsedAt: number | null,
+	revokedAt: number | null,
+	/**  An AI client is connected right now. */
+	connected: boolean,
+};
+
 export type AppInfo = {
 	version: string,
 	deviceId: string,
@@ -672,6 +763,39 @@ export type AppSettings = {
 	 *  meeting's activity, project and tags, and go back when it is over.
 	 */
 	followMeetings?: boolean,
+};
+
+export type ApprovalAnswer = "allow" | "deny" | 
+/**  Allow, and stop asking for writes from this integration. Offered for writes only. */
+"alwaysAllow";
+
+export type ApprovalDetail = {
+	label: string,
+	value: string,
+};
+
+/**
+ *  What the approval window shows. All text is plain, control and bidi
+ *  characters stripped, and the integration name is ours (not the client's).
+ */
+export type ApprovalRequest = {
+	id: string,
+	integrationId: string,
+	integrationName: string,
+	client: string,
+	tool: string,
+	/**  The action of the tool's primary permission. */
+	category: Category,
+	/**  The resource of the tool's primary permission. */
+	resource: Resource,
+	/**  Everything else the call needs (reads of what it names, writes of its side effects). */
+	also: Perm[],
+	workspaceName: string,
+	summary: string,
+	details: ApprovalDetail[],
+	alwaysAllowOffered: boolean,
+	/**  Epoch ms when the request times out. */
+	expiresAt: number,
 };
 
 export type AutoPauseConfig = {
@@ -773,6 +897,31 @@ export type BulkResult = {
 	skippedLocked: number,
 };
 
+/**  What kind of effect a tool has. The gate decides per category. */
+export type Category = "read" | "write" | "delete";
+
+/**  What writing Zeima's entry into a client's configuration file would do (`mcp/clientconfig.rs`). */
+export type ClientConfigPreview = {
+	/**  The file, symlinks resolved. Empty if the client has no file we write. */
+	path: string,
+	/**  Zeima's entry as it is now (empty if there is none; a stored token hidden). The rest of the file stays here. */
+	before: string,
+	/**  Zeima's entry as it would be, with the token in it. */
+	after: string,
+	/**  What the write must be given back: the file is written only if it still has this hash. */
+	beforeHash: string,
+	canWrite: boolean,
+	/**  Why it cannot be written: `unsupported_client`, `unreadable`, `unparseable`, `unexpected_shape`, `outside_home`; on a write also `changed`. */
+	reason: string | null,
+	/**  The name of the entry (`zeima`, or `zeima-<id>` if another integration owns `zeima`). */
+	entryName: string,
+};
+
+export type ClientConfigWritten = {
+	path: string,
+	backup: string | null,
+};
+
 export type ClientIdFormat = 
 /**  A GUID, as Microsoft uses. */
 "uuid" | 
@@ -860,6 +1009,12 @@ export type CostCenterInput = {
 	validTo: string | null,
 };
 
+export type CreatedIntegration = {
+	integration: AiIntegrationView,
+	/**  The token in plain text. Shown once; Zeima keeps only its hash. */
+	token: string,
+};
+
 export type CustomHoliday = {
 	id: string,
 	date: string,
@@ -911,6 +1066,12 @@ export type DayWarning =
 { kind: "restTooShort"; restMinutes: number; minMinutes: number } | 
 /**  Required break not taken (only when breaks are not deducted). */
 { kind: "breakTooShort"; requiredMinutes: number; takenMinutes: number };
+
+/**
+ *  What to do with a call of some category. Ordered by strictness:
+ *  `Allow < Ask < Deny`.
+ */
+export type Decision = "allow" | "ask" | "deny";
 
 export type DurationFormat = 
 /**  `7:42 h` */
@@ -1072,6 +1233,32 @@ export type LocationPattern = {
 
 /**  What managers see of the entries of the people they manage. */
 export type ManagerVisibility = "full" | "hide_notes" | "totals_only";
+
+/**  An AI integration connected, disconnected or did something; the activity list and "connected" state refresh. */
+export type McpActivity = {
+	integrationId: string,
+};
+
+/**  An AI app asks for approval of an action (see `mcp/approvals.rs`). */
+export type McpApprovalRequested = ApprovalRequest;
+
+/**  An approval request ended (answered, timed out, or its call went away). */
+export type McpApprovalResolved = {
+	id: string,
+	/**  Requests still waiting. */
+	waiting: number,
+};
+
+export type McpStatus = {
+	/**  The socket (or pipe) accepts connections: at least one integration exists. */
+	listening: boolean,
+	/**  What `--endpoint` gets in a client's configuration. */
+	endpoint: string,
+	/**  What a client starts: this app's executable (the AppImage itself on Linux). */
+	executable: string,
+	/**  Ids of the integrations with a client connected. */
+	connected: string[],
+};
 
 export type Meeting = {
 	id: string,
@@ -1281,6 +1468,12 @@ export type Pause = {
 
 export type PauseKind = "manual" | "auto_lunch" | "auto_idle" | "auto_night" | "auto_lock";
 
+/**  One thing a call needs: an action on a resource. */
+export type Perm = {
+	resource: Resource,
+	action: Category,
+};
+
 /**
  *  What an addon may do. The user grants all requested permissions when
  *  installing; host functions check them on every call.
@@ -1333,6 +1526,13 @@ export type PlanStatus = "valid" | "grace" |
 
 /**  Whether colleagues can look up when they are busy (meetings, approved absences) while planning a meeting. */
 export type PlanningVisibility = "org" | "off";
+
+/**  One [`ResourcePolicy`] per [`Resource::ALL`], in that order. */
+export type PolicyMatrix = {
+	cells: ResourcePolicy[],
+};
+
+export type PolicyPreset = "readOnly" | "timeTracking" | "fullWithApproval";
 
 export type PolicySettings = {
 	/**  Finished entries must name a project. */
@@ -1547,6 +1747,21 @@ export type ReportRow = {
 	billableMs: number,
 	entryCount: number,
 	children: ReportRow[],
+};
+
+/**  What an integration may touch. Each has its own [`Policy`] cell in the [`PolicyMatrix`]. */
+export type Resource = "context" | "timeEntries" | "timer" | "tasks" | "reports" | "projects" | "activities" | "tags" | "costCenters";
+
+/**
+ *  The decisions for one resource, as stored. `always_allow_write` turns a write `ask` into `allow` (only where
+ *  [`Resource::always_allow_offered`]).
+ */
+export type ResourcePolicy = {
+	resource: Resource,
+	read: Decision,
+	write: Decision,
+	delete: Decision,
+	alwaysAllowWrite: boolean,
 };
 
 /**  A place for meetings, with room for `capacity` people. */

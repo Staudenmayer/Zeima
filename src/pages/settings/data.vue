@@ -104,7 +104,7 @@ const { sort, apply: sortBackups } = useSort<string>(null, { date: (f) => f, fil
   <PageHeader :title="$t('nav.settings')" />
   <SettingsNav />
 
-  <div class="grid max-w-3xl gap-6">
+  <div class="grid gap-6">
     <Card>
       <CardHeader>
         <CardTitle>{{ $t('settings.data.exportTitle') }}</CardTitle>

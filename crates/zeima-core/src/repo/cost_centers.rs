@@ -128,7 +128,22 @@ impl Core {
         rows.iter().map(from_row).collect()
     }
 
+    pub async fn get_cost_center(&self, id: &str) -> Result<CostCenter> {
+        fetch_cost_center(self.pool(), &self.ctx().workspace_id, id).await
+    }
+
     pub async fn save_cost_center(&self, id: Option<&str>, input: CostCenterInput) -> Result<CostCenter> {
+        self.save_cost_center_expecting(id, input, None).await
+    }
+
+    /// Like [`Core::save_cost_center`], but an update fails with `Error::Conflict` (writing nothing) when the
+    /// stored cost center's `updated_at` is not `expect_updated_at`. The check runs in the transaction of the write.
+    pub async fn save_cost_center_expecting(
+        &self,
+        id: Option<&str>,
+        input: CostCenterInput,
+        expect_updated_at: Option<i64>,
+    ) -> Result<CostCenter> {
         let input = input.normalized()?;
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
@@ -136,6 +151,11 @@ impl Core {
             Some(id) => Some(fetch_cost_center(tx.conn(), &ws, id).await?),
             None => None,
         };
+        if let (Some(e), Some(c)) = (expect_updated_at, &existing) {
+            if e != c.updated_at {
+                return Err(Error::Conflict("The cost center changed in the meantime.".into()));
+            }
+        }
         let id = existing
             .as_ref()
             .map(|c| c.id.clone())
@@ -161,9 +181,17 @@ impl Core {
 
     /// Cost centers that were used cannot be deleted; deactivate them instead.
     pub async fn delete_cost_center(&self, id: &str) -> Result<()> {
+        self.delete_cost_center_expecting(id, None).await
+    }
+
+    /// Like [`Core::delete_cost_center`], with the `updated_at` check of [`Core::save_cost_center_expecting`].
+    pub async fn delete_cost_center_expecting(&self, id: &str, expect_updated_at: Option<i64>) -> Result<()> {
         let mut tx = self.begin().await?;
         let ws = tx.ctx().workspace_id.clone();
-        fetch_cost_center(tx.conn(), &ws, id).await?;
+        let existing = fetch_cost_center(tx.conn(), &ws, id).await?;
+        if expect_updated_at.is_some_and(|e| e != existing.updated_at) {
+            return Err(Error::Conflict("The cost center changed in the meantime.".into()));
+        }
         let used: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM time_entry WHERE cost_center_id = ?1 AND deleted_at IS NULL)
                  OR EXISTS (SELECT 1 FROM project WHERE cost_center_id = ?1 AND deleted_at IS NULL)
