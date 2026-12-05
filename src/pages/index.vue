@@ -2,7 +2,7 @@
 import { computed, onScopeDispose, ref } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
-import { Clock, Landmark, Target } from '@lucide/vue'
+import { Clock, Landmark, ListChecks, Target } from '@lucide/vue'
 import { commands, events, type BudgetStatus, type Report } from '@/bindings'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import DonutChart, { type DonutSlice } from '@/components/time/DonutChart.vue'
@@ -14,12 +14,15 @@ import { useToday } from '@/composables/useToday'
 import { useWorkDays } from '@/composables/useWorkDays'
 import { useFormat } from '@/composables/useFormat'
 import { call } from '@/lib/ipc'
-import { HOUR, dayRange, parseDate, presetRange, toDateInput, weekDays } from '@/lib/time'
+import { taskStats } from '@/lib/taskStats'
+import { hm, statusColor, STATUSES } from '@/lib/tasks'
+import { HOUR, dayRange, parseDate, presetRange, startOfWeek, toDateInput, weekDays } from '@/lib/time'
 import { costCenterLabel, useCostCentersStore } from '@/stores/costCenters'
 import { useActivitiesStore } from '@/stores/activities'
 import { useProjectsStore } from '@/stores/projects'
 import { useSettingsStore } from '@/stores/settings'
 import { useTagsStore } from '@/stores/tags'
+import { useTasksStore } from '@/stores/tasks'
 import { useTimerStore } from '@/stores/timer'
 import { useWorkStore } from '@/stores/work'
 
@@ -30,13 +33,14 @@ const activities = useActivitiesStore()
 const projects = useProjectsStore()
 const settings = useSettingsStore()
 const tags = useTagsStore()
+const tasks = useTasksStore()
 const timer = useTimerStore()
 const work = useWorkStore()
 const costCenters = useCostCentersStore()
 const format = useFormat()
 
-type Widget = 'stats' | 'breakdown' | 'perDay' | 'projects' | 'budgets' | 'costCenters'
-const widgets: Widget[] = ['stats', 'breakdown', 'perDay', 'projects', 'budgets', 'costCenters']
+type Widget = 'stats' | 'tasks' | 'breakdown' | 'perDay' | 'projects' | 'budgets' | 'costCenters'
+const widgets: Widget[] = ['stats', 'tasks', 'breakdown', 'perDay', 'projects', 'budgets', 'costCenters']
 
 const today = useToday()
 const days = computed(() => weekDays(today.value))
@@ -141,6 +145,25 @@ const breakdown = computed(() => {
   ]
 })
 
+// Task figures. The tasks store reloads itself on task and entry changes (see the backend plugin).
+const taskNow = computed(() => Math.max(timer.now, tasks.loadedAt))
+const tStats = computed(() => taskStats(tasks.all, taskNow.value, startOfWeek(today.value)))
+const hasTasks = computed(() => tasks.all.some((x) => !x.archived))
+const statusSegments = computed(() => {
+  const total = STATUSES.reduce((sum, s) => sum + tStats.value.byStatus[s.value], 0) || 1
+  return STATUSES.map((s) => ({
+    ...s,
+    n: tStats.value.byStatus[s.value],
+    pct: (tStats.value.byStatus[s.value] / total) * 100,
+  })).filter((s) => s.n > 0)
+})
+const taskTiles = computed(() => [
+  { key: 'open', label: t('dashboard.tasksOpen'), value: tStats.value.open, bad: false },
+  { key: 'progress', label: t('dashboard.tasksInProgress'), value: tStats.value.byStatus.progress, bad: false },
+  { key: 'overdue', label: t('dashboard.tasksOverdue'), value: tStats.value.overdue, bad: tStats.value.overdue > 0 },
+  { key: 'done', label: t('dashboard.tasksDoneWeek'), value: tStats.value.doneThisWeek, bad: false },
+])
+
 const byProject = computed(() => {
   const list = weekSummary.value?.byProject ?? []
   const max = Math.max(1, ...list.map((p) => p.ms))
@@ -153,19 +176,20 @@ const byProject = computed(() => {
 </script>
 
 <template>
-  <div class="grid gap-4 lg:grid-cols-2">
+  <div class="@container">
+  <div class="grid gap-4 @3xl:grid-cols-2 @6xl:grid-cols-3">
     <section
       v-for="w in widgets"
       :key="w"
       class="min-w-0"
-      :class="w === 'stats' || w === 'breakdown' ? 'lg:col-span-2' : ''"
+      :class="w === 'stats' || w === 'tasks' || w === 'breakdown' ? 'col-span-full' : ''"
     >
       <template v-if="w === 'stats'">
-        <div class="grid gap-4 xl:grid-cols-3">
+        <div class="grid gap-4 @xl:grid-cols-3">
           <Card>
             <CardHeader>
               <CardDescription>{{ $t('dashboard.today') }} · {{ format.shortDate(today) }}</CardDescription>
-              <CardTitle class="text-3xl tabular-nums">{{ settings.formatDuration(todayWork?.netMs ?? todaySummary?.totalMs ?? 0) }} h</CardTitle>
+              <CardTitle class="text-2xl tabular-nums @md:text-3xl @4xl:text-4xl">{{ settings.formatDuration(todayWork?.netMs ?? todaySummary?.totalMs ?? 0) }} h</CardTitle>
             </CardHeader>
             <CardContent class="text-sm text-muted-foreground">
               <template v-if="todayWork && todayWork.targetMs > 0">
@@ -178,7 +202,7 @@ const byProject = computed(() => {
             <CardHeader>
               <CardDescription>{{ $t('work.balance') }}</CardDescription>
               <CardTitle
-                class="text-3xl tabular-nums"
+                class="text-2xl tabular-nums @md:text-3xl @4xl:text-4xl"
                 :class="balanceMs < 0 ? 'text-amber-600 dark:text-amber-400' : ''"
               >{{ settings.formatSigned(balanceMs) }} h</CardTitle>
             </CardHeader>
@@ -190,7 +214,7 @@ const byProject = computed(() => {
           <Card>
             <CardHeader>
               <CardDescription>{{ $t('dashboard.thisWeek') }}</CardDescription>
-              <CardTitle class="text-3xl tabular-nums">{{ settings.formatDuration(weekSummary?.totalMs ?? 0) }} h</CardTitle>
+              <CardTitle class="text-2xl tabular-nums @md:text-3xl @4xl:text-4xl">{{ settings.formatDuration(weekSummary?.totalMs ?? 0) }} h</CardTitle>
             </CardHeader>
             <CardContent class="text-sm text-muted-foreground">
               {{ format.shortDate(week.from) }} – {{ format.shortDate(days[6].from) }}
@@ -199,8 +223,48 @@ const byProject = computed(() => {
         </div>
       </template>
 
+      <Card v-else-if="w === 'tasks'">
+        <CardHeader>
+          <div class="flex items-baseline justify-between gap-2">
+            <CardTitle>{{ $t('dashboard.tasks') }}</CardTitle>
+            <RouterLink to="/tasks" class="text-xs text-muted-foreground hover:underline">{{ $t('dashboard.allTasks') }}</RouterLink>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <EmptyState v-if="!hasTasks" :icon="ListChecks" :text="$t('dashboard.noTasks')" />
+          <div v-else class="grid gap-5">
+            <div class="grid grid-cols-2 gap-3 @2xl:grid-cols-4">
+              <div v-for="tile in taskTiles" :key="tile.key" class="min-w-0 rounded-lg border p-3">
+                <div class="truncate text-xs text-muted-foreground">{{ tile.label }}</div>
+                <div
+                  class="text-2xl font-semibold tabular-nums @md:text-3xl"
+                  :class="tile.bad ? 'text-destructive' : ''"
+                >{{ tile.value }}</div>
+              </div>
+            </div>
+            <div class="grid gap-2">
+              <div class="flex h-2.5 overflow-hidden rounded-full bg-muted" role="img" :aria-label="$t('dashboard.tasks')">
+                <div
+                  v-for="seg in statusSegments"
+                  :key="seg.value"
+                  :style="{ width: `${seg.pct}%`, backgroundColor: statusColor(seg.value) }"
+                />
+              </div>
+              <ul class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <li v-for="seg in statusSegments" :key="seg.value" class="flex items-center gap-1.5">
+                  <span class="size-2 rounded-full" :style="{ backgroundColor: seg.color }" />
+                  {{ $t(`tasks.statuses.${seg.value}`) }}
+                  <span class="tabular-nums">{{ seg.n }}</span>
+                </li>
+              </ul>
+              <div class="text-xs text-muted-foreground">{{ $t('dashboard.tasksTracked', { time: hm(tStats.trackedOpenSecs) }) }}</div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
       <template v-else-if="w === 'breakdown'">
-        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div class="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
           <Card v-for="chart in breakdown" :key="chart.key">
             <CardHeader>
               <div class="flex items-baseline justify-between gap-2">
@@ -304,5 +368,6 @@ const byProject = computed(() => {
         </CardContent>
       </Card>
     </section>
+  </div>
   </div>
 </template>

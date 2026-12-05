@@ -35,7 +35,7 @@ const gradient = computed(() => {
     <div
       role="img"
       :aria-label="label"
-      class="mx-auto size-33 rounded-full [mask:radial-gradient(circle,transparent_38px,#000_39px)]"
+      class="mx-auto aspect-square w-full min-w-28 max-w-52 rounded-full [mask:radial-gradient(circle_closest-side,transparent_57%,#000_58%)]"
       :style="{ background: gradient }"
     />
     <ul class="grid gap-2 text-sm">
