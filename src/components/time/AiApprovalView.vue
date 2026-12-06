@@ -74,7 +74,7 @@ onScopeDispose(() => window.removeEventListener('keydown', onKey))
       <span v-if="waiting > 0" data-testid="queue"> · {{ $t('aiApproval.waiting', { count: waiting }) }}</span>
     </p>
     <div class="flex flex-wrap justify-end gap-2">
-      <Button v-if="request.alwaysAllowOffered && request.category === 'write'" variant="ghost" size="sm" :disabled="!armed" data-testid="always" @click="emit('answer', 'alwaysAllow')">
+      <Button v-if="request.alwaysAllowOffered && request.category === 'write'" class="h-auto basis-full whitespace-normal" variant="ghost" size="sm" :disabled="!armed" data-testid="always" @click="emit('answer', 'alwaysAllow')">
         {{ $t('aiApproval.alwaysAllow', { name: request.integrationName }) }}
       </Button>
       <Button ref="deny" variant="outline" data-testid="deny" @click="emit('answer', 'deny')">{{ $t('aiApproval.deny') }}</Button>
