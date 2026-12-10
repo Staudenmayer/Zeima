@@ -16,9 +16,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@fontsource/roboto": "^5.3.0",
+    "@fontsource/roboto": "^5.3.1",
     "@internationalized/date": "3.12.4",
-    "@lucide/vue": "^1.84.0",
+    "@lucide/vue": "^1.88.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "~2.13",
     "@tauri-apps/plugin-opener": "~2.7",
@@ -30,23 +30,23 @@
     "clsx": "^2.1.1",
     "pinia": "^4.1.0",
     "reka-ui": "^2.12.0",
-    "tailwind-merge": "^3.7.1",
+    "tailwind-merge": "^3.7.3",
     "tailwindcss": "^4.3.5",
     "unplugin-fonts": "^2.1.0",
-    "vue": "^3.5.46",
-    "vue-i18n": "^11.4.24",
-    "vue-router": "^5.5.3",
+    "vue": "^3.5.47",
+    "vue-i18n": "^11.4.26",
+    "vue-router": "^5.6.1",
     "vue-sonner": "^2.0.9"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.13",
     "@types/node": "^26.6.11",
-    "@vitejs/plugin-vue": "^6.0.11",
+    "@vitejs/plugin-vue": "^6.1.1",
     "tw-animate-css": "^1.4.0",
     "typescript": "~6.0.3",
-    "vite": "^8.4.0",
+    "vite": "^8.4.1",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.3.14"
+    "vue-tsc": "^3.4.1"
   },
   "overrides": {
     "maplibre-gl": "^6.19.0",
