@@ -37,7 +37,11 @@ describe('absenceItem', () => {
 })
 
 describe('half-day bands', () => {
-  const day = dayRange(parseDate('2026-06-01'))
+  // Read after `beforeEach` has set the time zone, not when the file is collected.
+  let day: ReturnType<typeof dayRange>
+  beforeEach(() => {
+    day = dayRange(parseDate('2026-06-01'))
+  })
 
   it('splits the working window in two', () => {
     const window = workingWindow(day)
