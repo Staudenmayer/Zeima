@@ -7,8 +7,10 @@ import { toast } from 'vue-sonner'
 import { ArrowLeft, Printer } from '@lucide/vue'
 import { commands, type Report, type WorkDay } from '@/bindings'
 import { Button } from '@/components/ui/button'
+import { useAbsenceLabels, useAbsences } from '@/composables/useAbsences'
 import { useFormat } from '@/composables/useFormat'
 import { useWorkDays } from '@/composables/useWorkDays'
+import { absenceLabel } from '@/lib/absenceItems'
 import { call, errorMessage } from '@/lib/ipc'
 import { addMonths, parseDate, toDateInput, weekday } from '@/lib/time'
 import { useProjectsStore } from '@/stores/projects'
@@ -36,6 +38,8 @@ const range = computed(() => {
   return { from, to: addMonths(from, 1) }
 })
 const { days, holidayName } = useWorkDays(range)
+const absences = useAbsences(range)
+const absenceLabels = useAbsenceLabels()
 
 const title = computed(() =>
   format.monthYear(range.value.from),
@@ -48,8 +52,9 @@ const totals = computed(() =>
       target: sum.target + d.targetMs,
       delta: sum.delta + d.deltaMs,
       breaks: sum.breaks + d.breakTakenMs + d.breakDeductedMs,
+      absence: sum.absence + (d.absenceMs ?? 0),
     }),
-    { net: 0, target: 0, delta: 0, breaks: 0 },
+    { net: 0, target: 0, delta: 0, breaks: 0, absence: 0 },
   ),
 )
 
@@ -71,11 +76,13 @@ const isWeekend = (d: WorkDay) => [0, 6].includes(weekday(parseDate(d.date)))
 
 function remark(d: WorkDay) {
   const parts: string[] = []
-  const holiday = d.holiday ?? holidayName(d.date)
+  // `d.holiday` is an id for public holidays: the localized name first.
+  const holiday = holidayName(d.date) ?? d.holiday
   if (holiday) parts.push(holiday)
-  for (const id of d.absenceTypeIds) {
-    const type = work.absenceTypesById.get(id)
-    if (type) parts.push(work.absenceTypeName(type))
+  for (const a of absences.value) {
+    if (a.status === 'rejected' || a.startDate > d.date || a.endDate < d.date) continue
+    const type = work.absenceTypesById.get(a.typeId)
+    parts.push(absenceLabel(a, type ? work.absenceTypeName(type) : t('nav.absences'), absenceLabels.value))
   }
   if (d.warnings.length) parts.push(t('reports.sheet.warning'))
   return parts.join(', ')
@@ -123,6 +130,7 @@ async function print() {
           <th class="py-1 pr-2 text-right font-medium">{{ $t('reports.sheet.break') }}</th>
           <th class="py-1 pr-2 text-right font-medium">{{ $t('reports.sheet.worked') }}</th>
           <th class="py-1 pr-2 text-right font-medium">{{ $t('dashboard.target') }}</th>
+          <th class="py-1 pr-2 text-right font-medium">{{ $t('reports.sheet.absence') }}</th>
           <th class="py-1 pr-2 text-right font-medium">{{ $t('reports.sheet.difference') }}</th>
           <th class="py-1 font-medium">{{ $t('reports.sheet.remark') }}</th>
         </tr>
@@ -142,6 +150,7 @@ async function print() {
           <td class="py-[3px] pr-2 text-right">{{ h(d.breakTakenMs + d.breakDeductedMs) }}</td>
           <td class="py-[3px] pr-2 text-right font-medium">{{ h(d.netMs) }}</td>
           <td class="py-[3px] pr-2 text-right">{{ h(d.targetMs) }}</td>
+          <td class="py-[3px] pr-2 text-right">{{ h(d.absenceMs ?? 0) }}</td>
           <td class="py-[3px] pr-2 text-right">{{ d.deltaMs ? settings.formatSigned(d.deltaMs) : '' }}</td>
           <td class="py-[3px]">{{ remark(d) }}</td>
         </tr>
@@ -152,6 +161,7 @@ async function print() {
           <td class="py-1.5 pr-2 text-right">{{ h(totals.breaks) }}</td>
           <td class="py-1.5 pr-2 text-right">{{ settings.formatDuration(totals.net) }}</td>
           <td class="py-1.5 pr-2 text-right">{{ settings.formatDuration(totals.target) }}</td>
+          <td class="py-1.5 pr-2 text-right">{{ h(totals.absence) }}</td>
           <td class="py-1.5 pr-2 text-right">{{ settings.formatSigned(totals.delta) }}</td>
           <td />
         </tr>

@@ -106,13 +106,19 @@ async fn load_state(
     text.as_deref().map(parse_state).transpose()
 }
 
-/// An entry that never had add-on fields does not say so: it is not a change the server needs.
+/// An entry that never had add-on fields, or an absence that never had times, does not say so: it is not a change the
+/// server needs (and an approver must send nothing but the decision).
 pub(crate) fn is_unset_field(
     name: &str,
     value: &Value,
     known: Option<&BTreeMap<String, crate::sync::Versioned>>,
 ) -> bool {
-    name == "addonFields" && value.is_null() && known.is_none_or(|k| !k.contains_key(name))
+    let unset = match name {
+        "addonFields" => value.is_null(),
+        "clock" => value.as_object().is_some_and(|o| o.values().all(Value::is_null)),
+        _ => false,
+    };
+    unset && known.is_none_or(|k| !k.contains_key(name))
 }
 
 /// The held changes of one local row, oldest first, as `(op, hlc, payload as it would be sent)`.

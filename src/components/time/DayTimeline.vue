@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { AddonTimelineItem, TimeEntry } from '@/bindings'
+import type { AddonTimelineItem, TimeEntry, WorkDay } from '@/bindings'
 import { useFormat } from '@/composables/useFormat'
+import { ABSENCES, HOLIDAYS, absenceBands, isAbsenceItem, workingWindow } from '@/lib/absenceItems'
 import { type Anchor, pointAnchor } from '@/lib/anchor'
 import type { PersonDay } from '@/lib/busy'
 import { textOn } from '@/lib/colors'
 import { layoutLanes } from '@/lib/lanes'
 import { type MeetingState, meetingLook } from '@/lib/meetingStatus'
 import { HOUR, fromInputs, toDateInput, type DayRange } from '@/lib/time'
+import DayTotal from '@/components/time/DayTotal.vue'
 import UserAvatar from '@/components/time/UserAvatar.vue'
 import { useOrgStore } from '@/stores/org'
 import { useActivitiesStore } from '@/stores/activities'
@@ -27,6 +29,8 @@ const props = defineProps<{
   entries: TimeEntry[]
   /** Tracked time of the day in ms. */
   total: number
+  /** Computed work day (target, absence time). */
+  work?: WorkDay
   now: number
   /** Addon timeline items, e.g. calendar events. */
   events?: AddonTimelineItem[]
@@ -88,6 +92,8 @@ const isToday = computed(() => props.now >= props.day.from && props.now < props.
 /** First and last (exclusive) hour shown. */
 const shown = computed(() => {
   const spans = [...segments.value, ...otherSegments.value.flatMap((o) => [...o.segments, ...o.busySegments.filter((b) => b.kind === 'meeting')]), ...eventSegments.value].map((s) => [s.start, s.end] as const)
+  // Timed absences widen the shown hours like entries.
+  for (const b of absenceBands(props.events ?? [], props.day, workingWindow(props.day))) if (b.item.times) spans.push([b.from, b.to])
   if (isToday.value) spans.push([props.now, props.now])
   let first = DEFAULT_FIRST
   let last = DEFAULT_LAST
@@ -180,6 +186,14 @@ const eventBlocks = computed(() =>
   }),
 )
 
+/** Half-day and timed absences: the part of the shown hours each covers. */
+const bands = computed(() =>
+  absenceBands(props.events ?? [], props.day, {
+    from: props.day.from + shown.value.first * HOUR,
+    to: props.day.from + shown.value.last * HOUR,
+  }),
+)
+
 const nowLeft = computed(() => Math.min(100, Math.max(0, x(props.now))))
 
 function timeRange(e: TimeEntry) {
@@ -190,9 +204,19 @@ function tooltip(e: TimeEntry, activityName?: string, projectName?: string) {
   return [timeRange(e), activityName, projectName, e.billable ? `€ ${t('entry.billable')}` : null, e.note].filter(Boolean).join('\n')
 }
 
+/** An all-day item: an absence (dashed while only requested), a holiday or an event. */
+function allDayClass(item: AddonTimelineItem) {
+  if (isAbsenceItem(item)) return ['absent-hatch cursor-pointer', item.requested ? 'absent-hatch-pending' : '']
+  return item.addonId === HOLIDAYS ? 'bg-purple-500/15 text-purple-700 dark:text-purple-300' : 'border border-dashed'
+}
+const allDayStyle = (item: AddonTimelineItem) =>
+  item.addonId === ABSENCES || item.addonId === HOLIDAYS ? undefined : { borderColor: item.color ?? 'var(--border)' }
+
 function eventTooltip(item: AddonTimelineItem) {
+  // A timed absence says its times in the detail.
+  const time = item.allDay ? (isAbsenceItem(item) && item.times ? null : t('timesheet.allDay')) : `${format.time(item.startAt)}–${format.time(item.endAt)}`
   const state = props.meetingState?.(item)
-  return [`${format.time(item.startAt)}–${format.time(item.endAt)}`, item.title, item.detail, state ? t(`meetings.answers.${state === 'none' ? 'waiting' : state}`) : null, t('timesheet.trackEvent')]
+  return [time, item.title, item.detail, state ? t(`meetings.answers.${state === 'none' ? 'waiting' : state}`) : null, item.allDay ? null : t('timesheet.trackEvent')]
     .filter(Boolean)
     .join('\n')
 }
@@ -272,18 +296,18 @@ onScopeDispose(stopCreating)
     <div class="flex min-w-[720px] flex-1 flex-col">
       <div class="flex items-baseline justify-between gap-3 border-b px-3 py-1.5 text-xs">
         <span class="font-medium">{{ format.day(day.from) }}</span>
-        <span class="tabular-nums text-muted-foreground">{{ settings.formatDuration(total) }}</span>
+        <DayTotal :total="total" :target="work?.targetMs" :absence="work?.absenceMs" />
       </div>
       <ul v-if="allDay.length" class="grid gap-1 border-b px-3 py-1.5">
         <li
           v-for="item in allDay"
           :key="`${item.addonId}/${item.id}`"
           class="truncate rounded-sm px-2 py-0.5 text-xs leading-4"
-          :class="item.addonId === 'zeima.absences' ? 'absent-hatch cursor-pointer' : 'border border-dashed'"
-          :style="item.addonId === 'zeima.absences' ? undefined : { borderColor: item.color ?? 'var(--border)' }"
+          :class="allDayClass(item)"
+          :style="allDayStyle(item)"
           :title="eventTooltip(item)"
-          @click="item.addonId === 'zeima.absences' && emit('absence', item)"
-        >{{ item.title }}</li>
+          @click="isAbsenceItem(item) && emit('absence', item)"
+        >{{ isAbsenceItem(item) ? item.chip : item.title }}</li>
       </ul>
 
       <!-- Hours -->
@@ -320,6 +344,13 @@ onScopeDispose(stopCreating)
               :style="{ left: `${label.left}%` }"
             />
             <template v-if="row.mine">
+              <div
+                v-for="band in bands"
+                :key="band.item.id"
+                class="absent-hatch pointer-events-none absolute inset-y-0.5 overflow-hidden rounded-md px-1.5 py-1 text-[11px] leading-tight"
+                :class="band.item.requested ? 'absent-hatch-pending' : ''"
+                :style="{ left: `${x(band.from)}%`, width: `calc(${x(band.to) - x(band.from)}% - 2px)` }"
+              >{{ band.item.chip }}</div>
               <button
                 v-for="ev in eventBlocks"
                 :key="`${ev.item.addonId}/${ev.item.id}`"

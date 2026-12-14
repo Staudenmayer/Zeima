@@ -108,6 +108,8 @@ async fn absences_in_a_shared_workspace_are_requests_someone_else_decides() {
         start_date: date(from),
         end_date: date(to),
         half_day: None,
+        start_time: None,
+        end_time: None,
         note: String::new(),
     };
 
@@ -205,6 +207,8 @@ async fn absences_in_a_shared_workspace_are_requests_someone_else_decides() {
                 start_date: date("2026-10-19"),
                 end_date: date("2026-10-19"),
                 half_day: None,
+                start_time: None,
+                end_time: None,
                 note: String::new(),
             },
         )

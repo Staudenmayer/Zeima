@@ -8,10 +8,11 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::jurisdiction::Profile;
+use crate::model::Absence;
 use crate::summary::union_ms;
 use crate::{Error, Result};
 
-const MINUTE_MS: i64 = 60_000;
+pub(crate) const MINUTE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -85,11 +86,84 @@ pub fn parse_hhmm(value: &str) -> Result<NaiveTime> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AbsenceOnDay {
     pub type_id: String,
-    /// 1.0 for a full day, 0.5 for a half day.
+    /// 1.0 for a full day, 0.5 for a half day. Not used with a time.
     pub fraction: f64,
+    /// Local time a timed absence starts on this day. Alone: its first of
+    /// several days.
+    pub from: Option<NaiveTime>,
+    /// Local time it ends on this day. Alone: its last of several days.
+    pub to: Option<NaiveTime>,
     /// Vacation, sickness etc. reduce the target; comp time does not (it
     /// is taken from the balance).
     pub reduces_target: bool,
+}
+
+impl AbsenceOnDay {
+    /// What `absence` takes of `date`, one of its days.
+    pub fn of(absence: &Absence, date: NaiveDate, reduces_target: bool) -> Self {
+        let (fraction, from, to) = match absence.times() {
+            Some((start, end)) => {
+                let from = (date == absence.start_date).then_some(start);
+                let to = (date == absence.end_date).then_some(end);
+                // The days in between are whole ones.
+                (if from.or(to).is_some() { 0.0 } else { 1.0 }, from, to)
+            }
+            None => (if absence.half_day.is_some() { 0.5 } else { 1.0 }, None, None),
+        };
+        Self {
+            type_id: absence.type_id.clone(),
+            fraction,
+            reduces_target,
+            from,
+            to,
+        }
+    }
+}
+
+/// When a working day is taken to start, to tell how much of the first and
+/// last day a timed absence over several days covers.
+pub const WORKDAY_START: (u32, u32) = (8, 0);
+
+/// Instant of a local wall-clock time: in a DST gap an hour later, the earlier
+/// one of an ambiguous time.
+fn local_ms(date: NaiveDate, time: NaiveTime, tz: Tz) -> i64 {
+    let local = date.and_time(time);
+    tz.from_local_datetime(&local)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&(local + Duration::hours(1))).earliest())
+        .map(|t| t.timestamp_millis())
+        .expect("valid local time after DST gap")
+}
+
+/// The part of the `planned_ms` of `date` that `absences` take off: full and
+/// half days add up, timed ones count once where they overlap.
+pub fn absence_ms<'a>(
+    date: NaiveDate,
+    planned_ms: i64,
+    absences: impl IntoIterator<Item = &'a AbsenceOnDay>,
+    tz: Tz,
+) -> i64 {
+    let (day_from, day_to) = day_bounds(date, tz);
+    let (hour, minute) = WORKDAY_START;
+    let start = local_ms(
+        date,
+        NaiveTime::from_hms_opt(hour, minute, 0).expect("valid time"),
+        tz,
+    );
+    let window = (start, start + planned_ms);
+    let mut fraction = 0.0;
+    let mut timed = Vec::new();
+    for a in absences {
+        let at = |time| local_ms(date, time, tz);
+        match (a.from, a.to) {
+            (Some(from), Some(to)) => timed.push((at(from), at(to))),
+            (Some(from), None) => timed.push((at(from).max(window.0), window.1.min(day_to))),
+            (None, Some(to)) => timed.push((window.0, at(to).min(window.1))),
+            (None, None) => fraction += a.fraction,
+        }
+    }
+    let part = (planned_ms as f64 * f64::min(fraction, 1.0)).round() as i64;
+    (part + union_ms(clipped(&timed, day_from, day_to))).min(planned_ms)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +213,15 @@ pub struct WorkDay {
     pub net_ms: i64,
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
     pub target_ms: i64,
+    /// The schedule's target, before holidays and absences.
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
+    pub scheduled_ms: i64,
+    /// Part of the target taken off by absences (0 on holidays and for
+    /// types that do not reduce the target).
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
+    pub absence_ms: i64,
     /// `net - target` (0 for trust-based schedules).
     #[cfg_attr(feature = "specta", specta(type = specta_typescript::Number))]
     pub delta_ms: i64,
@@ -244,19 +327,17 @@ pub fn compute_day(date: NaiveDate, inputs: &Inputs<'_>, prev_last_end: Option<i
     let holiday = inputs.holidays.get(&date).cloned();
     let absences = inputs.absences.get(&date).cloned().unwrap_or_default();
     let schedule = schedule_on(inputs.schedules, date);
-    let mut target_ms = schedule
+    let scheduled_ms = schedule
         .and_then(|s| s.plan(date))
         .map_or(0, |p| p.target_minutes as i64 * MINUTE_MS);
-    if holiday.is_some() {
-        target_ms = 0;
-    }
-    let reduced: f64 = absences
-        .iter()
-        .filter(|a| a.reduces_target)
-        .map(|a| a.fraction)
-        .sum::<f64>()
-        .min(1.0);
-    target_ms = (target_ms as f64 * (1.0 - reduced)).round() as i64;
+    let planned_ms = if holiday.is_some() { 0 } else { scheduled_ms };
+    let absence_ms = absence_ms(
+        date,
+        planned_ms,
+        absences.iter().filter(|a| a.reduces_target),
+        inputs.tz,
+    );
+    let target_ms = planned_ms - absence_ms;
     let delta_ms = match schedule.map(|s| s.model) {
         Some(ScheduleModel::Trust) | None => 0,
         Some(_) => net_ms - target_ms,
@@ -297,6 +378,8 @@ pub fn compute_day(date: NaiveDate, inputs: &Inputs<'_>, prev_last_end: Option<i
         break_deducted_ms,
         net_ms,
         target_ms,
+        scheduled_ms,
+        absence_ms,
         delta_ms,
         adjustment_ms,
         first_start,

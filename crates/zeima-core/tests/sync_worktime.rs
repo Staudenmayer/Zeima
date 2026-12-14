@@ -133,6 +133,8 @@ async fn an_absence_points_at_the_other_devices_own_type() {
             start_date: date("2026-12-24"),
             end_date: date("2026-12-24"),
             half_day: None,
+            start_time: None,
+            end_time: None,
             note: "Christmas".into(),
         },
     )
@@ -158,6 +160,8 @@ async fn an_absence_points_at_the_other_devices_own_type() {
         start_date: date("2026-12-24"),
         end_date: date("2026-12-24"),
         half_day: None,
+        start_time: None,
+        end_time: None,
         note: "Actually ill".into(),
     };
     b.save_absence(Some(&seen[0].id), changed.clone()).await.unwrap();
@@ -357,6 +361,8 @@ async fn an_absence_from_the_other_device_changes_the_days_already_computed() {
             start_date: day,
             end_date: day,
             half_day: None,
+            start_time: None,
+            end_time: None,
             note: String::new(),
         },
     )
@@ -368,6 +374,11 @@ async fn an_absence_from_the_other_device_changes_the_days_already_computed() {
     let after = b.work_days(day, day).await.unwrap();
     assert_eq!(after[0].absence_type_ids, vec![type_id(&b, "vacation").await]);
     assert_eq!(after[0].target_ms, 0, "a vacation day has no target");
+    assert_eq!(after[0].absence_ms, before[0].target_ms);
+    // Read again, now from the cache.
+    let cached = b.work_days(day, day).await.unwrap();
+    assert_eq!(cached[0].absence_ms, before[0].target_ms);
+    assert_eq!(cached[0].scheduled_ms, before[0].target_ms);
 }
 
 #[tokio::test]
@@ -499,4 +510,143 @@ async fn display_settings_follow_the_user_and_merge_field_by_field() {
         .unwrap();
     assert_eq!(b.sync_pending().await.unwrap(), pending);
     assert!(b.set_display_settings(&json!("nope")).await.is_err());
+}
+
+#[tokio::test]
+async fn absence_times_sync_apart_from_the_dates() {
+    let (a, clock_a) = device(T0).await;
+    let (b, clock_b) = device(T0).await;
+    a.set_jurisdiction("AT", Some("AT-9")).await.unwrap();
+    b.set_jurisdiction("AT", Some("AT-9")).await.unwrap();
+    let mut server = Server::default();
+    server.sync(&a, &b).await;
+
+    let day = date("2026-12-23");
+    let mut input = AbsenceInput {
+        type_id: type_id(&a, "vacation").await,
+        start_date: day,
+        end_date: day,
+        half_day: None,
+        start_time: None,
+        end_time: None,
+        note: String::new(),
+    };
+    // A whole day says nothing about times.
+    let saved = a.save_absence(None, input.clone()).await.unwrap();
+    let outbox = a.sync_outbox(SYNC_BATCH).await.unwrap();
+    assert!(outbox.changes.iter().all(|c| !c.fields.contains_key("clock")));
+    server.sync(&a, &b).await;
+
+    clock_a.advance(10_000);
+    (input.start_time, input.end_time) = (Some("09:00".into()), Some("10:00".into()));
+    a.save_absence(Some(&saved.id), input.clone()).await.unwrap();
+    server.sync(&a, &b).await;
+    let seen = b.list_absences(day, day).await.unwrap().remove(0);
+    assert_eq!(
+        (seen.start_time.as_deref(), seen.end_time.as_deref()),
+        (Some("09:00"), Some("10:00"))
+    );
+
+    // A change logged by an app that does not know the times leaves them alone.
+    clock_b.advance(20_000);
+    let mut changed = input.clone();
+    changed.type_id = type_id(&b, "vacation").await;
+    changed.note = "old".into();
+    b.save_absence(Some(&seen.id), changed).await.unwrap();
+    sqlx::query(
+        "UPDATE change_log SET payload = json_remove(payload, '$.startTime', '$.endTime') \
+         WHERE pushed_at IS NULL AND table_name = 'absence'",
+    )
+    .execute(b.pool())
+    .await
+    .unwrap();
+    let outbox = b.sync_outbox(SYNC_BATCH).await.unwrap();
+    assert!(!outbox.is_empty() && outbox.changes.iter().all(|c| !c.fields.contains_key("clock")));
+    server.sync(&a, &b).await;
+    assert_eq!(a.list_absences(day, day).await.unwrap()[0].note, "old");
+    assert_eq!(
+        a.list_absences(day, day).await.unwrap()[0].start_time.as_deref(),
+        Some("09:00")
+    );
+
+    // Such an app making it a half day: the row keeps both and counts as a half day.
+    let mut rows: Vec<_> = server
+        .rows
+        .iter()
+        .filter(|((table, _), _)| table == "absence")
+        .map(|((_, id), state)| (id.clone(), state.clone()))
+        .collect();
+    let (id, mut state) = rows.remove(0);
+    let span = state.fields.get_mut("span").unwrap();
+    span.v["halfDay"] = "am".into();
+    span.h = "9999999999999-0000-old".into();
+    server.rows.insert(("absence".into(), id), state);
+    assert_eq!(server.pull(&a).await, 0);
+    let merged = a.list_absences(day, day).await.unwrap().remove(0);
+    assert!(merged.half_day.is_some() && merged.start_time.is_some() && merged.times().is_none());
+    let days = a.work_days(day, day).await.unwrap();
+    assert_eq!(days[0].absence_ms, days[0].scheduled_ms / 2);
+
+    // Making it a whole day again clears the times everywhere.
+    (input.start_time, input.end_time) = (None, None);
+    clock_a.advance(30_000);
+    a.save_absence(Some(&saved.id), input).await.unwrap();
+    let outbox = a.sync_outbox(SYNC_BATCH).await.unwrap();
+    assert!(outbox.changes.iter().any(|c| c.fields.contains_key("clock")));
+}
+
+#[tokio::test]
+async fn upgrading_takes_absence_times_from_what_the_server_holds() {
+    let dir = std::env::temp_dir().join(format!("zeima-times-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let old = dir.join("migrations");
+    std::fs::create_dir_all(&old).unwrap();
+    let all = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    for file in std::fs::read_dir(all).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name().into_string().unwrap();
+        if name.as_str() < "0043" {
+            std::fs::copy(file.path(), old.join(name)).unwrap();
+        }
+    }
+    let path = dir.join("zeima.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(false);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::migrate::Migrator::new(old.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        r#"INSERT INTO absence (id, workspace_id, user_id, type_id, start_date, end_date, half_day, status, note, created_at, updated_at, deleted_at, hlc, origin_device) VALUES
+             ('timed', 'w', 'u', 't', '2026-05-04', '2026-05-04', NULL, 'approved', '', 0, 0, NULL, 'h', 'd'),
+             ('broken', 'w', 'u', 't', '2026-05-05', '2026-05-05', NULL, 'approved', '', 0, 0, NULL, 'h', 'd');
+           INSERT INTO sync_state (table_name, row_id, state) VALUES
+             ('absence', 'timed', '{"fields":{"clock":{"v":{"startTime":"09:00","endTime":"10:30"},"h":"h"}},"deleted":null}'),
+             ('absence', 'broken', 'not json');"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let core = Core::open(&path, Arc::new(ManualClock::new(T0))).await.unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, start_time, end_time FROM absence ORDER BY id")
+            .fetch_all(core.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("broken".into(), None, None),
+            ("timed".into(), Some("09:00".into()), Some("10:30".into())),
+        ]
+    );
+    core.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

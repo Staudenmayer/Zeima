@@ -120,6 +120,8 @@ fn absence_from_row(r: &SqliteRow) -> Result<Absence> {
             .try_get::<Option<String>, _>("half_day")?
             .map(|h| h.parse())
             .transpose()?,
+        start_time: r.try_get("start_time")?,
+        end_time: r.try_get("end_time")?,
         status: r.try_get::<String, _>("status")?.parse()?,
         note: r.try_get("note")?,
         decided_by: r.try_get("decided_by")?,
@@ -534,7 +536,7 @@ impl Core {
     /// Absences overlapping `[from, to]`.
     pub async fn list_absences(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<Absence>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+            "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
              WHERE workspace_id = ? AND user_id = ? AND deleted_at IS NULL AND start_date <= ? AND end_date >= ?
              ORDER BY start_date",
         )
@@ -552,7 +554,7 @@ impl Core {
     /// the person see (colleagues' absences go to managers and admins).
     pub async fn list_others_absences(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<Absence>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+            "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
              WHERE workspace_id = ? AND user_id <> ? AND status = 'approved' AND deleted_at IS NULL
                AND start_date <= ? AND end_date >= ?
              ORDER BY start_date",
@@ -570,7 +572,7 @@ impl Core {
     /// `[from, to]` (the ones this device holds: those of the people the person decides for).
     pub async fn list_others_rejected(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<Absence>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+            "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
              WHERE workspace_id = ? AND user_id <> ? AND status = 'rejected' AND deleted_at IS NULL
                AND start_date <= ? AND end_date >= ?
              ORDER BY start_date",
@@ -602,7 +604,7 @@ impl Core {
         let previous = match id {
             Some(id) => {
                 let row = sqlx::query(
-                    "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+                    "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
                      WHERE id = ? AND user_id = ? AND workspace_id = ? AND deleted_at IS NULL",
                 )
                 .bind(id)
@@ -624,6 +626,8 @@ impl Core {
             start_date: input.start_date,
             end_date: input.end_date,
             half_day: input.half_day,
+            start_time: input.start_time,
+            end_time: input.end_time,
             // In a shared workspace every new or changed absence is a request.
             status: if tx.ctx().shared {
                 crate::model::AbsenceStatus::Requested
@@ -637,10 +641,11 @@ impl Core {
         let s = tx.stamp();
         sqlx::query(
             "INSERT INTO absence (id, workspace_id, user_id, type_id, start_date, end_date, half_day, status,
-                note, created_at, updated_at, hlc, origin_device)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                note, created_at, updated_at, hlc, origin_device, start_time, end_time)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET type_id = excluded.type_id, start_date = excluded.start_date,
-                end_date = excluded.end_date, half_day = excluded.half_day, note = excluded.note,
+                end_date = excluded.end_date, half_day = excluded.half_day, start_time = excluded.start_time,
+                end_time = excluded.end_time, note = excluded.note,
                 status = excluded.status, decided_by = NULL, decision_note = '',
                 updated_at = excluded.updated_at, hlc = excluded.hlc, origin_device = excluded.origin_device",
         )
@@ -657,6 +662,8 @@ impl Core {
         .bind(s.now)
         .bind(&s.hlc)
         .bind(&s.device)
+        .bind(&absence.start_time)
+        .bind(&absence.end_time)
         .execute(tx.conn())
         .await?;
         tx.log_upsert("absence", &absence.id, &s, &absence).await?;
@@ -675,7 +682,7 @@ impl Core {
     /// workspaces: those this device has received).
     pub async fn list_absence_requests(&self) -> Result<Vec<Absence>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+            "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
              WHERE workspace_id = ? AND user_id != ? AND status = 'requested' AND deleted_at IS NULL
              ORDER BY start_date",
         )
@@ -697,7 +704,7 @@ impl Core {
         }
         let mut tx = self.begin().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, type_id, start_date, end_date, half_day, status, note, decided_by, decision_note FROM absence
+            "SELECT id, user_id, type_id, start_date, end_date, half_day, start_time, end_time, status, note, decided_by, decision_note FROM absence
              WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
         )
         .bind(id)
@@ -1055,14 +1062,12 @@ impl Core {
                 continue;
             }
             let Some(t) = types.get(&a.type_id) else { continue };
-            let fraction = if a.half_day.is_some() { 0.5 } else { 1.0 };
             let mut d = a.start_date.max(first);
             while d <= a.end_date.min(to) {
-                absences.entry(d).or_default().push(AbsenceOnDay {
-                    type_id: a.type_id.clone(),
-                    fraction,
-                    reduces_target: t.reduces_target,
-                });
+                absences
+                    .entry(d)
+                    .or_default()
+                    .push(AbsenceOnDay::of(&a, d, t.reduces_target));
                 d += Duration::days(1);
             }
         }
@@ -1132,6 +1137,7 @@ impl Core {
             .map(|h| h.date)
             .collect();
         let today = self.today()?;
+        let tz = self.tz()?;
         let (mut used, mut planned) = (0.0, 0.0);
         for a in self.list_absences(start, end).await? {
             if a.status == crate::model::AbsenceStatus::Rejected
@@ -1139,13 +1145,16 @@ impl Core {
             {
                 continue;
             }
-            let fraction = if a.half_day.is_some() { 0.5 } else { 1.0 };
             let mut d = a.start_date.max(start);
             while d <= a.end_date.min(end) {
-                let workday = worktime::schedule_on(&schedules, d)
+                let scheduled_ms = worktime::schedule_on(&schedules, d)
                     .and_then(|s| s.plan(d))
-                    .is_some_and(|p| p.target_minutes > 0);
-                if workday && !holidays.contains(&d) {
+                    .map_or(0, |p| i64::from(p.target_minutes) * worktime::MINUTE_MS);
+                if scheduled_ms > 0 && !holidays.contains(&d) {
+                    // Timed absences count the part of the planned day they cover.
+                    let on_day = AbsenceOnDay::of(&a, d, true);
+                    let credited = worktime::absence_ms(d, scheduled_ms, [&on_day], tz);
+                    let fraction = (credited as f64 / scheduled_ms as f64).min(1.0);
                     if d <= today {
                         used += fraction;
                     } else {
@@ -1155,12 +1164,14 @@ impl Core {
                 d += Duration::days(1);
             }
         }
+        let round = |days: f64| (days * 100.0).round() / 100.0;
+        let (used, planned) = (round(used), round(planned));
         Ok(VacationSummary {
             year,
             entitlement_days: entitlement,
             used_days: used,
             planned_days: planned,
-            remaining_days: entitlement - used - planned,
+            remaining_days: round(entitlement - used - planned),
         })
     }
 }

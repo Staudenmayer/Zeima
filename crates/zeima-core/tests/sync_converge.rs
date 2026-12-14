@@ -306,6 +306,8 @@ async fn run_work(seed: u64, devices: usize, steps: usize) {
                             start_date: start,
                             end_date: start,
                             half_day: None,
+                            start_time: None,
+                            end_time: None,
                             note: format!("n{step}"),
                         },
                     )
@@ -329,6 +331,8 @@ async fn run_work(seed: u64, devices: usize, steps: usize) {
                                 start_date: a.start_date,
                                 end_date: a.end_date,
                                 half_day: None,
+                                start_time: None,
+                                end_time: None,
                                 note: format!("e{step}"),
                             },
                         )

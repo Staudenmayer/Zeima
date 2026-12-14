@@ -3535,6 +3535,8 @@ mod tests {
                     start_date: "2026-10-05".parse().unwrap(),
                     end_date: "2026-10-05".parse().unwrap(),
                     half_day: Some(zeima_core::model::HalfDay::Am),
+                    start_time: None,
+                    end_time: None,
                     note: String::new(),
                 },
             )

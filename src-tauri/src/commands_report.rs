@@ -1,5 +1,6 @@
 //! Cost centers, reports, exports and backups.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::Datelike;
@@ -8,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use zeima_core::export::{entries_table, summary_table, to_csv, Cell, Lookup, Table};
+use zeima_core::export::{days_table, entries_table, summary_table, to_csv, Cell, Lookup, Table};
 use zeima_core::model::{CostCenter, CostCenterAssignment, CostCenterAssignmentInput, CostCenterInput};
 use zeima_core::report::{Report, ReportQuery};
+use zeima_core::worktime::local_date;
 use zeima_core::BudgetStatus;
 
 use crate::backup;
@@ -106,12 +108,14 @@ pub async fn budget_list(state: State<'_, AppState>) -> CmdResult<Vec<BudgetStat
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ExportFormat {
-    /// Summary and entries on two sheets.
+    /// Summary, entries and days on three sheets.
     Xlsx,
     /// Entries only.
     CsvEntries,
     /// Grouped totals only.
     CsvSummary,
+    /// One row per day with target, worked time and absences.
+    CsvDays,
 }
 
 /// Asks where to save; `None` when the user cancels.
@@ -157,15 +161,46 @@ pub async fn report_export(
     let tz = core.tz()?;
     let summary = || summary_table(&report, &query.group_by, &lookup, &formats);
     let entries = || entries_table(&report, &lookup, tz, core.now_ms(), &formats);
+    // The days of the range, of the person alone (as the report); the entry filters do not apply to them.
+    let days = if matches!(format, ExportFormat::Xlsx | ExportFormat::CsvDays) {
+        let from = local_date(query.range.from, tz);
+        let to = local_date(query.range.to - 1, tz);
+        let lang = if formats.german { "de" } else { "en" };
+        let mut holidays = HashMap::new();
+        for year in from.year()..=to.year() {
+            for h in core.holidays(year, lang).await?.into_iter().filter(|h| h.day_off) {
+                holidays.insert(h.date, h.name);
+            }
+        }
+        Some(days_table(
+            &core.work_days(from, to).await?,
+            &core.list_absences(from, to).await?,
+            &core.list_absence_types().await?,
+            &holidays,
+            &formats,
+        ))
+    } else {
+        None
+    };
 
     let (ext, filter, bytes) = match format {
         ExportFormat::Xlsx => (
             "xlsx",
             "Excel",
-            to_xlsx(&[summary(), entries()], formats.excel_date())?,
+            to_xlsx(
+                &[summary(), entries()].into_iter().chain(days).collect::<Vec<_>>(),
+                formats.excel_date(),
+            )?,
         ),
         ExportFormat::CsvEntries => ("csv", "CSV", to_csv(&entries(), &formats).into_bytes()),
         ExportFormat::CsvSummary => ("csv", "CSV", to_csv(&summary(), &formats).into_bytes()),
+        ExportFormat::CsvDays => (
+            "csv",
+            "CSV",
+            days.map(|t| to_csv(&t, &formats))
+                .unwrap_or_default()
+                .into_bytes(),
+        ),
     };
     let Some(path) = ask_save_path(&app, &format!("{file_stem}.{ext}"), (filter, ext)).await else {
         return Ok(None);

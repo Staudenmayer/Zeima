@@ -226,7 +226,7 @@ Pauses are first-class records, not holes in entries, so auto-pause decisions ca
 
 **WorkSchedule** — `user_id | group_id, valid_from, valid_to, model (fixed|flextime|trust), days[7]: { target_minutes, core_start, core_end, earliest_start, latest_end }`
 **AutoPauseRule** — see §5.3
-**Absence** — `user_id, type_id, start_date, end_date, half_day (am|pm|null), status (requested|approved|rejected), note`
+**Absence** — `user_id, type_id, start_date, end_date, half_day (am|pm|null), start_time/end_time (HH:MM|null: timed), status (requested|approved|rejected), note`
 **AbsenceType** — `name, counts_as_work (bool), affects_vacation (bool), color` (vacation, sick, comp-time/Zeitausgleich, training, business trip)
 **Holiday** — `date, name, region, source (profile|custom)`. Generated from the active country profile's holiday rules (§5.13), plus user/org custom entries.
 In organization workspaces, rows every device names itself (work settings, schedules, the country selection, built-in absence types) have ids derived from the workspace, the person (`org` for the organization's own) and the start date or key; the server refuses others (`server/src/sync/ids.ts`).

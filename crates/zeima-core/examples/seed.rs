@@ -286,6 +286,8 @@ async fn main() {
                     start_date: s,
                     end_date: e,
                     half_day: h,
+                    start_time: None,
+                    end_time: None,
                     note: note.into(),
                 },
             )

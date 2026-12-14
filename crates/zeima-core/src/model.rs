@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::entry_fields::EntryFields;
+use crate::worktime::parse_hhmm;
 use crate::{Error, Result};
 
 /// Declares a string-backed enum with stable storage values.
@@ -577,6 +578,13 @@ pub struct Absence {
     /// Inclusive.
     pub end_date: chrono::NaiveDate,
     pub half_day: Option<HalfDay>,
+    /// Local wall-clock `HH:MM` the absence starts on the first day; `None`
+    /// for full and half days.
+    #[serde(default)]
+    pub start_time: Option<String>,
+    /// Local `HH:MM` it ends on the last day.
+    #[serde(default)]
+    pub end_time: Option<String>,
     /// `requested` until someone with the right decides, in a shared workspace.
     pub status: AbsenceStatus,
     pub note: String,
@@ -593,7 +601,26 @@ pub struct AbsenceInput {
     pub start_date: chrono::NaiveDate,
     pub end_date: chrono::NaiveDate,
     pub half_day: Option<HalfDay>,
+    /// With `end_time`: a timed absence (local `HH:MM`).
+    #[serde(default)]
+    pub start_time: Option<String>,
+    #[serde(default)]
+    pub end_time: Option<String>,
     pub note: String,
+}
+
+impl Absence {
+    /// Start and end time of a timed absence. Anything else (also a mix that
+    /// sync merged from two devices, such as times with a half day) counts as
+    /// full or half days. TypeScript twin: `absenceTimes` in `absenceItems.ts`.
+    pub fn times(&self) -> Option<(chrono::NaiveTime, chrono::NaiveTime)> {
+        if self.half_day.is_some() {
+            return None;
+        }
+        let start = parse_hhmm(self.start_time.as_deref()?).ok()?;
+        let end = parse_hhmm(self.end_time.as_deref()?).ok()?;
+        (self.start_date < self.end_date || start < end).then_some((start, end))
+    }
 }
 
 impl AbsenceInput {
@@ -603,6 +630,27 @@ impl AbsenceInput {
         }
         if self.half_day.is_some() && self.start_date != self.end_date {
             return Err(Error::validation("halfDay", "only possible for a single day"));
+        }
+        match (&self.start_time, &self.end_time) {
+            (None, None) => {}
+            (Some(start), Some(end)) => {
+                if self.half_day.is_some() {
+                    return Err(Error::validation("halfDay", "not possible together with times"));
+                }
+                let (start, end) = (parse_hhmm(start)?, parse_hhmm(end)?);
+                if self.start_date == self.end_date && end <= start {
+                    return Err(Error::validation("endTime", "must be after the start"));
+                }
+                if self.start_date != self.end_date && end == chrono::NaiveTime::MIN {
+                    return Err(Error::validation(
+                        "endTime",
+                        "must not be midnight; end on the day before",
+                    ));
+                }
+                self.start_time = Some(start.format("%H:%M").to_string());
+                self.end_time = Some(end.format("%H:%M").to_string());
+            }
+            _ => return Err(Error::validation("endTime", "start and end time go together")),
         }
         self.note = self.note.trim().to_string();
         validate_note(&self.note)?;
@@ -881,6 +929,43 @@ mod tests {
             visibility: Default::default(),
             manager_id: None,
             member_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn absence_times_are_validated() {
+        let input = |from: &str, to: &str, start: Option<&str>, end: Option<&str>| AbsenceInput {
+            type_id: "t".into(),
+            start_date: from.parse().unwrap(),
+            end_date: to.parse().unwrap(),
+            half_day: None,
+            start_time: start.map(Into::into),
+            end_time: end.map(Into::into),
+            note: String::new(),
+        };
+        let day = "2026-06-01";
+        let ok = input(day, day, Some("9:00"), Some("10:30")).normalized().unwrap();
+        assert_eq!(
+            (ok.start_time.as_deref(), ok.end_time.as_deref()),
+            (Some("09:00"), Some("10:30"))
+        );
+        // Over several days the clock times need no order.
+        assert!(input(day, "2026-06-02", Some("17:00"), Some("08:00"))
+            .normalized()
+            .is_ok());
+        for bad in [
+            input(day, day, Some("09:00"), None),
+            input(day, day, None, Some("09:00")),
+            input(day, day, Some("10:00"), Some("10:00")),
+            input(day, day, Some("10:00"), Some("09:00")),
+            input(day, day, Some("25:00"), Some("26:00")),
+            input(day, "2026-06-02", Some("09:00"), Some("00:00")),
+            AbsenceInput {
+                half_day: Some(HalfDay::Am),
+                ..input(day, day, Some("09:00"), Some("10:00"))
+            },
+        ] {
+            assert!(bad.clone().normalized().is_err(), "{bad:?}");
         }
     }
 

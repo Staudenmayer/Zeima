@@ -404,6 +404,13 @@ export type Absence = {
 	/**  Inclusive. */
 	endDate: string,
 	halfDay: HalfDay | null,
+	/**
+	 *  Local wall-clock `HH:MM` the absence starts on the first day; `None`
+	 *  for full and half days.
+	 */
+	startTime?: string | null,
+	/**  Local `HH:MM` it ends on the last day. */
+	endTime?: string | null,
 	/**  `requested` until someone with the right decides, in a shared workspace. */
 	status: AbsenceStatus,
 	note: string,
@@ -417,6 +424,9 @@ export type AbsenceInput = {
 	startDate: string,
 	endDate: string,
 	halfDay: HalfDay | null,
+	/**  With `end_time`: a timed absence (local `HH:MM`). */
+	startTime?: string | null,
+	endTime?: string | null,
 	note: string,
 };
 
@@ -1134,12 +1144,14 @@ export type EntryPatch = {
 export type EntrySource = "timer" | "manual" | "calendar" | "meeting" | "import" | "addon";
 
 export type ExportFormat = 
-/**  Summary and entries on two sheets. */
+/**  Summary, entries and days on three sheets. */
 "xlsx" | 
 /**  Entries only. */
 "csvEntries" | 
 /**  Grouped totals only. */
-"csvSummary";
+"csvSummary" | 
+/**  One row per day with target, worked time and absences. */
+"csvDays";
 
 export type ExportFormatDef = {
 	/**  Unique within the addon. */
@@ -2095,6 +2107,13 @@ export type WorkDay = {
 	/**  Worked time after deductions; what counts. */
 	netMs: number,
 	targetMs: number,
+	/**  The schedule's target, before holidays and absences. */
+	scheduledMs?: number,
+	/**
+	 *  Part of the target taken off by absences (0 on holidays and for
+	 *  types that do not reduce the target).
+	 */
+	absenceMs?: number,
 	/**  `net - target` (0 for trust-based schedules). */
 	deltaMs: number,
 	/**  Manual balance corrections on this day. */

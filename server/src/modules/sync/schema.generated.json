@@ -418,6 +418,14 @@
       "type": "string",
       "nullable": true
     },
+    "startTime": {
+      "type": "string",
+      "nullable": true
+    },
+    "endTime": {
+      "type": "string",
+      "nullable": true
+    },
     "status": {
       "type": "string",
       "nullable": false

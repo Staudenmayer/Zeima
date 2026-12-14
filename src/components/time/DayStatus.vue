@@ -39,8 +39,11 @@ function warning(w: DayWarning): string {
     <span v-if="day.breakDeductedMs > 0" class="text-muted-foreground">
       {{ $t('work.breakDeducted', { min: Math.round(day.breakDeductedMs / 60000) }) }}
     </span>
-    <span v-if="day.targetMs > 0 || day.netMs > 0" class="text-muted-foreground">
+    <span v-if="day.targetMs > 0 || day.netMs > 0 || (day.absenceMs ?? 0) > 0" class="text-muted-foreground">
       {{ settings.formatDuration(day.netMs) }} / {{ settings.formatDuration(day.targetMs) }} h
+    </span>
+    <span v-if="day.absenceMs" class="text-muted-foreground">
+      {{ $t('timesheet.absentTime', { time: settings.formatDuration(day.absenceMs) }) }}
     </span>
     <span
       v-if="day.deltaMs !== 0"
