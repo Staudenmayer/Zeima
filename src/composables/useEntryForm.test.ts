@@ -9,6 +9,7 @@ vi.mock('vue-sonner', () => ({ toast: { error: vi.fn() } }))
 vi.mock('@/plugins/i18n', () => ({ default: { global: { t: (k: string) => k } } }))
 
 import { useEntryForm } from './useEntryForm'
+import { MINUTE, addDays, setTimeZone, toTimeInput } from '@/lib/time'
 import { useTasksStore } from '@/stores/tasks'
 
 const task = (over: Partial<TaskItem>): TaskItem => ({
@@ -77,5 +78,54 @@ describe('useEntryForm tasks', () => {
     }))
     form.reset()
     expect(form.taskId.value).toBe('t1')
+  })
+})
+
+describe('useEntryForm seconds of stored times', () => {
+  // Both mid-minute.
+  const startAt = 1_700_000_010_000
+  const endAt = 1_700_003_625_500
+
+  const minute = (ms: number) => ms - (ms % MINUTE)
+  const sent = () => commands.entryUpdate.mock.calls[0]![1]
+  // Start and end on the same day.
+  beforeEach(() => setTimeZone('UTC'))
+
+  it.each([
+    ['running', null],
+    ['finished', endAt],
+  ])('keeps them on an untouched %s entry', async (_, end) => {
+    const form = useEntryForm(() => entry({ startAt, endAt: end }))
+    form.reset()
+    expect(form.changed()).toBe(false)
+    form.note.value = 'x'
+    await form.save()
+    expect(sent()).toMatchObject({ startAt, endAt: end, note: 'x' })
+  })
+
+  it('sends the minute value of a changed start only', async () => {
+    const form = useEntryForm(() => entry({ startAt, endAt }))
+    form.reset()
+    form.start.value = toTimeInput(startAt - MINUTE)
+    expect(form.changed()).toBe(true)
+    await form.save()
+    expect(sent()).toMatchObject({ startAt: minute(startAt) - MINUTE, endAt })
+  })
+
+  it('accepts an untouched entry shorter than a minute', async () => {
+    const form = useEntryForm(() => entry({ startAt, endAt: startAt + 20_000 }))
+    form.reset()
+    expect(form.timeInvalid.value).toBe(false)
+    expect(form.changed()).toBe(false)
+    expect(await form.save()).toBe(true)
+    expect(sent()).toMatchObject({ startAt, endAt: startAt + 20_000 })
+  })
+
+  it('still ends on the next day when the start is moved past an untouched end', async () => {
+    const form = useEntryForm(() => entry({ startAt, endAt }))
+    form.reset()
+    form.start.value = toTimeInput(endAt + MINUTE)
+    await form.save()
+    expect(sent().endAt).toBe(addDays(minute(endAt), 1))
   })
 })

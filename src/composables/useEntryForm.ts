@@ -227,11 +227,17 @@ export function useEntryForm(
     if (!activityId.value) return { error: 'activity' }
     let startAt: number
     let endAt: number | null
+    // The inputs only have minutes: a time the user did not change keeps the stored seconds and ms.
+    const keep = (ms: number | null | undefined, d: string, t: string) =>
+      ms != null && toDateInput(ms) === d && toTimeInput(ms) === t ? ms : null
     if (running.value) {
-      startAt = fromInputs(date.value, start.value)
+      startAt = keep(e?.startAt, date.value, start.value) ?? fromInputs(date.value, start.value)
       endAt = null
     } else {
       ;({ startAt, endAt } = rangeFromDates(date.value, start.value, endDate.value || date.value, end.value))
+      startAt = keep(e?.startAt, date.value, start.value) ?? startAt
+      // Compared with the computed end date, so an end rolled over past midnight stays rolled over.
+      if (!Number.isNaN(endAt)) endAt = keep(e?.endAt, toDateInput(endAt), end.value) ?? endAt
     }
     if (Number.isNaN(startAt) || (endAt !== null && (Number.isNaN(endAt) || endAt <= startAt))) {
       return { error: 'time' }
