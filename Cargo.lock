@@ -8085,7 +8085,7 @@ dependencies = [
 
 [[package]]
 name = "zeima"
-version = "1.0.0-alpha.8"
+version = "1.0.0-alpha.9"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8139,7 +8139,7 @@ dependencies = [
 
 [[package]]
 name = "zeima-addon-sdk"
-version = "1.0.0-alpha.8"
+version = "1.0.0-alpha.9"
 dependencies = [
  "extism-pdk",
  "serde",
@@ -8148,7 +8148,7 @@ dependencies = [
 
 [[package]]
 name = "zeima-core"
-version = "1.0.0-alpha.8"
+version = "1.0.0-alpha.9"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -8170,7 +8170,7 @@ dependencies = [
 
 [[package]]
 name = "zeima-core-wasm"
-version = "1.0.0-alpha.8"
+version = "1.0.0-alpha.9"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8183,7 +8183,7 @@ dependencies = [
 
 [[package]]
 name = "zeima-mcp"
-version = "1.0.0-alpha.8"
+version = "1.0.0-alpha.9"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
