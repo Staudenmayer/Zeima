@@ -19,7 +19,7 @@ tauri-build = { version = "2", features = [] }
 zeima-core = { workspace = true, features = ["db", "specta"] }
 zeima-mcp = { workspace = true, features = ["specta"] }
 # Pinned like in zeima-mcp (rmcp 3.x is young).
-rmcp = { version = "=3.12.1", default-features = false, features = ["server"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server"] }
 async-trait = "0.1"
 tokio-util = "0.7"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
@@ -76,5 +76,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [dev-dependencies]
 tempfile = "3"
 sqlx.workspace = true
-rmcp = { version = "=3.12.1", default-features = false, features = ["server", "client"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "client"] }
 tokio = { workspace = true, features = ["test-util"] }
