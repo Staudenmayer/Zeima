@@ -220,6 +220,7 @@ const { sort: entrySort, sorted: sortedEntries } = useSort(shownEntries, {
         <DropdownMenuItem @select="exportAs('xlsx')">{{ $t('reports.exportXlsx') }}</DropdownMenuItem>
         <DropdownMenuItem @select="exportAs('csvEntries')">{{ $t('reports.exportCsvEntries') }}</DropdownMenuItem>
         <DropdownMenuItem @select="exportAs('csvSummary')">{{ $t('reports.exportCsvSummary') }}</DropdownMenuItem>
+        <DropdownMenuItem @select="exportAs('csvDays')">{{ $t('reports.exportCsvDays') }}</DropdownMenuItem>
         <template v-if="addonFormats.length">
           <DropdownMenuSeparator />
           <DropdownMenuItem v-for="f in addonFormats" :key="`${f.addonId}/${f.formatId}`" @select="exportWithAddon(f)">

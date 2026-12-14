@@ -341,6 +341,10 @@ pub struct Absence {
     pub end_date: String,
     /// `am` or `pm` for half a day; `None` for whole days.
     pub half_day: Option<String>,
+    /// Local `HH:MM` a timed absence starts on the first day; `None` for whole and half days.
+    pub start_time: Option<String>,
+    /// Local `HH:MM` it ends on the last day.
+    pub end_time: Option<String>,
     /// `requested` until someone with the right decides (in an organization),
     /// then `approved` or `rejected`.
     pub status: String,
@@ -419,6 +423,10 @@ pub struct WorkDay {
     /// Worked time after deductions; what counts.
     pub net_ms: i64,
     pub target_ms: i64,
+    /// The schedule's target, before holidays and absences.
+    pub scheduled_ms: i64,
+    /// Part of the target taken off by absences.
+    pub absence_ms: i64,
     /// `net - target` (0 for trust-based schedules).
     pub delta_ms: i64,
     /// Manual balance corrections on this day.

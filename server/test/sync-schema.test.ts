@@ -9,6 +9,13 @@ describe('sync schema', () => {
 
   it('checks known fields by their type, groups member by member, and lets unknown names through within limits', () => {
     expect(typesAcceptable('time_entry', { note: 'x', billable: true, tagIds: ['a'], span: { startAt: 1, endAt: null, tz: 'UTC' } })).toBe(true)
+    expect(typesAcceptable('absence', { clock: { startTime: '09:00', endTime: null } })).toBe(true)
+    expect(typesAcceptable('absence', { clock: { startTime: 9 } })).toBe(false)
+    expect(typesAcceptable('absence', { clock: { startTime: '00:00', endTime: '23:59' } })).toBe(true)
+    for (const bad of ['25:00', '24:00', '9:00', '09:60', '09:00:00', '']) {
+      expect(typesAcceptable('absence', { clock: { startTime: bad, endTime: null } })).toBe(false)
+      expect(typesAcceptable('absence', { endTime: bad })).toBe(false)
+    }
     expect(typesAcceptable('time_entry', { note: 5 })).toBe(false)
     expect(typesAcceptable('time_entry', { billable: 'yes' })).toBe(false)
     expect(typesAcceptable('time_entry', { span: { startAt: 'x' } })).toBe(false)

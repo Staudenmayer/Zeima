@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use zeima_core::jurisdiction;
@@ -54,6 +54,11 @@ struct AbsenceIn {
     type_id: String,
     fraction: f64,
     reduces_target: bool,
+    /// Local `HH:MM` of a timed absence, see `AbsenceOnDay`.
+    #[serde(default)]
+    from: Option<NaiveTime>,
+    #[serde(default)]
+    to: Option<NaiveTime>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +109,8 @@ pub fn compute_days(request: &str) -> Result<String, JsError> {
                     type_id: a.type_id,
                     fraction: a.fraction,
                     reduces_target: a.reduces_target,
+                    from: a.from,
+                    to: a.to,
                 })
                 .collect();
             (date, list)

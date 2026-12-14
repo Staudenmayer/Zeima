@@ -23,12 +23,15 @@ import AbsenceTypeDialog from '@/components/time/AbsenceTypeDialog.vue'
 import ConfirmDialog from '@/components/time/ConfirmDialog.vue'
 import EmptyState from '@/components/time/EmptyState.vue'
 import PageHeader from '@/components/time/PageHeader.vue'
+import { useAbsenceLabels } from '@/composables/useAbsences'
 import { useFormat } from '@/composables/useFormat'
+import { absenceTimes, timedShare } from '@/lib/absenceItems'
 import { call, errorMessage } from '@/lib/ipc'
-import { parseDate, toDateInput } from '@/lib/time'
+import { formatTimeText, parseDate, toDateInput, weekday } from '@/lib/time'
 import { useAccountStore } from '@/stores/account'
 import { useApprovalsStore } from '@/stores/approvals'
 import { useOrgStore } from '@/stores/org'
+import { useSettingsStore } from '@/stores/settings'
 import { useWorkStore } from '@/stores/work'
 import { useWorkspaceStore } from '@/stores/workspace'
 import SortHead from '@/components/time/SortHead.vue'
@@ -43,6 +46,8 @@ const account = useAccountStore()
 const org = useOrgStore()
 const approvals = useApprovalsStore()
 const format = useFormat()
+const settings = useSettingsStore()
+const absenceLabels = useAbsenceLabels()
 
 const year = ref(Number(toDateInput(Date.now()).slice(0, 4)))
 const absences = ref<Absence[]>([])
@@ -84,7 +89,7 @@ async function loadRequests() {
 watch(() => [workspaces.active?.id, workspaces.can('absence.approve')], loadRequests, { immediate: true })
 watch([year, locale, () => workspaces.active?.id, () => work.schedules, () => work.absenceTypes, () => work.balance], load, { immediate: true })
 
-const days = (n: number | null | undefined) => format.number(n ?? 0, 1)
+const days = (n: number | null | undefined) => format.number(n ?? 0, 2)
 const usedPct = computed(() => {
   const v = vacation.value
   if (!v || !v.entitlementDays) return 0
@@ -93,18 +98,33 @@ const usedPct = computed(() => {
 
 function range(a: Absence) {
   const from = format.shortDate(parseDate(a.startDate))
-  return a.startDate === a.endDate ? from : `${from} – ${format.shortDate(parseDate(a.endDate))}`
+  const to = format.shortDate(parseDate(a.endDate))
+  const times = absenceTimes(a)
+  if (!times) return a.startDate === a.endDate ? from : `${from} – ${to}`
+  if (a.startDate === a.endDate) return `${from}, ${absenceLabels.value.timeRange(times)}`
+  const clock = (hhmm: string) => formatTimeText(hhmm, settings.hour12)
+  return `${from} ${clock(times.start)} – ${to} ${clock(times.end)}`
 }
 
-/** Working days (Monday to Friday) the absence covers; a half day counts 0.5. */
+/** The planned time of a date; 8 hours without a schedule. */
+function plannedMs(date: string) {
+  const schedule = work.schedules.filter((s) => s.validFrom <= date).sort((x, y) => y.validFrom.localeCompare(x.validFrom))[0]
+  const minutes = schedule ? (schedule.days[(weekday(parseDate(date)) + 6) % 7]?.targetMinutes ?? 0) : 480
+  return minutes * 60_000
+}
+
+/** Working days (Monday to Friday) the absence covers; a half day counts 0.5, a timed one the part of the day. */
 function dayCount(a: Absence) {
   const utc = (iso: string) => Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10)))
+  const times = absenceTimes(a)
   let n = 0
   for (let ms = utc(a.startDate); ms <= utc(a.endDate); ms += 86_400_000) {
     const wd = new Date(ms).getUTCDay()
-    if (wd !== 0 && wd !== 6) n++
+    if (wd === 0 || wd === 6) continue
+    const date = new Date(ms).toISOString().slice(0, 10)
+    n += times ? timedShare(a, times, date, plannedMs(date)) : 1
   }
-  return a.halfDay ? n * 0.5 : n
+  return Math.round((a.halfDay ? n * 0.5 : n) * 100) / 100
 }
 
 async function decide(a: Absence, approve: boolean, why = '') {

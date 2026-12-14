@@ -72,3 +72,34 @@ describe('oversized repeat interval', () => {
     expect(busy.u1).toEqual([{ from: start, to: start + 3_600_000, kind: 'meeting' }])
   })
 })
+
+describe('free/busy of absences', () => {
+  const busy = async (span: object, clock?: object) => {
+    const field = (v: unknown) => ({ v, h: '' })
+    const fields = { userId: field('u1'), status: field('approved'), span: field(span), ...(clock ? { clock: field(clock) } : {}) }
+    const rows = [{ table: 'absence', rowId: 'a1', deleted: null, fields }]
+    const db = { select: () => ({ from: () => ({ where: async () => rows }) }) } as unknown as Db
+    return (await freeBusy(db, 'w1', ['u1'], Date.UTC(2026, 0, 1), Date.UTC(2027, 0, 1), 'Europe/Vienna')).u1!.map((b) => [new Date(b.from).toISOString(), new Date(b.to).toISOString()])
+  }
+  const day = (startDate: string, endDate = startDate, halfDay: string | null = null) => ({ startDate, endDate, halfDay })
+
+  it('reads the dates from the group they travel in', async () => {
+    expect(await busy(day('2026-06-01', '2026-06-02'))).toEqual([['2026-05-31T22:00:00.000Z', '2026-06-02T22:00:00.000Z']])
+  })
+
+  it('uses the times on the first and last day', async () => {
+    expect(await busy(day('2026-06-01'), { startTime: '09:00', endTime: '10:30' })).toEqual([['2026-06-01T07:00:00.000Z', '2026-06-01T08:30:00.000Z']])
+    expect(await busy(day('2026-06-01', '2026-06-03'), { startTime: '12:00', endTime: '11:00' })).toEqual([['2026-06-01T10:00:00.000Z', '2026-06-03T09:00:00.000Z']])
+  })
+
+  it('follows the wall clock over a change of the clocks', async () => {
+    expect(await busy(day('2026-03-29'), { startTime: '01:00', endTime: '04:00' })).toEqual([['2026-03-29T00:00:00.000Z', '2026-03-29T02:00:00.000Z']])
+  })
+
+  it('takes whole days when the times do not fit', async () => {
+    const whole = [['2026-05-31T22:00:00.000Z', '2026-06-01T22:00:00.000Z']]
+    expect(await busy(day('2026-06-01'), { startTime: null, endTime: null })).toEqual(whole)
+    expect(await busy(day('2026-06-01'), { startTime: '10:00', endTime: '09:00' })).toEqual(whole)
+    expect(await busy(day('2026-06-01', '2026-06-01', 'am'), { startTime: '09:00', endTime: '10:00' })).toEqual(whole)
+  })
+})

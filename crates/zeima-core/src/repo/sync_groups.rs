@@ -19,6 +19,8 @@ use crate::entry_fields;
 pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("jurisdiction_selection", "selection", &["profileId", "region"]),
     ("absence", "span", &["startDate", "endDate", "halfDay"]),
+    // Apart from `span`: an app that does not know the times would otherwise clear them by changing the dates.
+    ("absence", "clock", &["startTime", "endTime"]),
     ("time_entry", "span", &["startAt", "endAt", "tz"]),
     ("pause", "span", &["startAt", "endAt"]),
 ];

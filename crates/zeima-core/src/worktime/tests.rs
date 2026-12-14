@@ -1,5 +1,6 @@
 use super::*;
 use crate::jurisdiction;
+use crate::model::{AbsenceStatus, HalfDay};
 
 const MIN: i64 = MINUTE_MS;
 const HOUR: i64 = 60 * MIN;
@@ -176,6 +177,8 @@ fn targets_respect_holidays_absences_and_models() {
         vec![AbsenceOnDay {
             type_id: "vacation".into(),
             fraction: 0.5,
+            from: None,
+            to: None,
             reduces_target: true,
         }],
     );
@@ -184,6 +187,8 @@ fn targets_respect_holidays_absences_and_models() {
         vec![AbsenceOnDay {
             type_id: "comp".into(),
             fraction: 1.0,
+            from: None,
+            to: None,
             reduces_target: false,
         }],
     );
@@ -267,6 +272,8 @@ fn reference_month_balance() {
         vec![AbsenceOnDay {
             type_id: "vacation".into(),
             fraction: 1.0,
+            from: None,
+            to: None,
             reduces_target: true,
         }],
     );
@@ -276,6 +283,8 @@ fn reference_month_balance() {
         vec![AbsenceOnDay {
             type_id: "vacation".into(),
             fraction: 0.5,
+            from: None,
+            to: None,
             reduces_target: true,
         }],
     );
@@ -294,4 +303,160 @@ fn reference_month_balance() {
     assert_eq!(balance_ms(&days), 240 * MIN, "+270 − 90 + 120 − 60");
     assert_eq!(days[25].holiday.as_deref(), Some("national_day"));
     assert!(days.iter().all(|d| d.warnings.is_empty()));
+}
+
+fn absence(fraction: f64, reduces_target: bool) -> AbsenceOnDay {
+    AbsenceOnDay {
+        type_id: "t".into(),
+        fraction,
+        reduces_target,
+        from: None,
+        to: None,
+    }
+}
+
+#[test]
+fn absence_time_is_the_part_of_the_plan_taken_off() {
+    let day = "2026-06-01"; // Monday
+    let with = |list: Vec<AbsenceOnDay>| {
+        let mut f = Fixture::new("AT");
+        f.absences.insert(date(day), list);
+        f.day(day)
+    };
+    let check = |d: WorkDay, target: i64, absent: i64| {
+        assert_eq!(
+            (d.scheduled_ms, d.target_ms, d.absence_ms),
+            (8 * HOUR, target, absent)
+        );
+    };
+    check(with(vec![]), 8 * HOUR, 0);
+    check(with(vec![absence(1.0, true)]), 0, 8 * HOUR);
+    check(with(vec![absence(0.5, true)]), 4 * HOUR, 4 * HOUR);
+    // Morning and afternoon; more than a day is capped at the plan.
+    check(with(vec![absence(0.5, true), absence(0.5, true)]), 0, 8 * HOUR);
+    check(with(vec![absence(1.0, true), absence(0.5, true)]), 0, 8 * HOUR);
+    // Comp time keeps the target.
+    check(with(vec![absence(1.0, false)]), 8 * HOUR, 0);
+}
+
+#[test]
+fn absence_time_on_holidays_trust_and_without_schedule() {
+    let day = "2026-06-01";
+    let mut f = Fixture::new("AT");
+    f.absences.insert(date(day), vec![absence(1.0, true)]);
+
+    f.holidays.insert(date(day), "h".into());
+    let d = f.day(day);
+    assert_eq!((d.scheduled_ms, d.target_ms, d.absence_ms), (8 * HOUR, 0, 0));
+    f.holidays.clear();
+
+    f.schedules = vec![schedule(8 * 60, ScheduleModel::Trust)];
+    let d = f.day(day);
+    assert_eq!((d.absence_ms, d.delta_ms), (8 * HOUR, 0));
+
+    f.schedules.clear();
+    let d = f.day(day);
+    assert_eq!((d.scheduled_ms, d.absence_ms), (0, 0));
+}
+
+fn booked(from: &str, to: &str, half: Option<HalfDay>, times: Option<(&str, &str)>) -> Absence {
+    Absence {
+        id: "a".into(),
+        user_id: "u".into(),
+        type_id: "t".into(),
+        start_date: date(from),
+        end_date: date(to),
+        half_day: half,
+        start_time: times.map(|t| t.0.into()),
+        end_time: times.map(|t| t.1.into()),
+        status: AbsenceStatus::Approved,
+        note: String::new(),
+        decided_by: None,
+        decision_note: String::new(),
+    }
+}
+
+fn timed(day: &str, from: &str, to: &str) -> AbsenceOnDay {
+    AbsenceOnDay::of(&booked(day, day, None, Some((from, to))), date(day), true)
+}
+
+#[test]
+fn timed_absences_take_their_hours_off_the_plan() {
+    let day = "2026-06-01";
+    let with = |list: Vec<AbsenceOnDay>, holiday: bool| {
+        let mut f = Fixture::new("AT");
+        f.absences.insert(date(day), list);
+        if holiday {
+            f.holidays.insert(date(day), "h".into());
+        }
+        let d = f.day(day);
+        (d.target_ms, d.absence_ms)
+    };
+    let half = || absence(0.5, true);
+    assert_eq!(
+        with(vec![timed(day, "09:00", "13:00")], false),
+        (4 * HOUR, 4 * HOUR)
+    );
+    // Never more than the plan.
+    assert_eq!(with(vec![timed(day, "06:00", "20:00")], false), (0, 8 * HOUR));
+    // Overlapping times count once.
+    assert_eq!(
+        with(
+            vec![timed(day, "09:00", "11:00"), timed(day, "10:00", "12:00")],
+            false
+        ),
+        (5 * HOUR, 3 * HOUR)
+    );
+    assert_eq!(
+        with(vec![half(), timed(day, "09:00", "11:00")], false),
+        (2 * HOUR, 6 * HOUR)
+    );
+    assert_eq!(
+        with(vec![half(), timed(day, "09:00", "15:00")], false),
+        (0, 8 * HOUR)
+    );
+    let comp_time = AbsenceOnDay {
+        reduces_target: false,
+        ..timed(day, "09:00", "13:00")
+    };
+    assert_eq!(with(vec![comp_time], false), (8 * HOUR, 0));
+    assert_eq!(with(vec![timed(day, "09:00", "13:00")], true), (0, 0));
+}
+
+#[test]
+fn timed_absences_follow_the_wall_clock_over_a_dst_change() {
+    // 2026-03-29: 02:00 to 03:00 is skipped in Vienna.
+    let list = [timed("2026-03-29", "01:00", "04:00")];
+    assert_eq!(absence_ms(date("2026-03-29"), 8 * HOUR, &list, VIENNA), 2 * HOUR);
+}
+
+#[test]
+fn timed_absences_over_several_days_start_the_working_day_at_eight() {
+    let a = booked("2026-06-02", "2026-06-04", None, Some(("12:00", "12:00")));
+    let taken = |day: &str, planned: i64| {
+        let on_day = AbsenceOnDay::of(&a, date(day), true);
+        absence_ms(date(day), planned, [&on_day], VIENNA)
+    };
+    assert_eq!(taken("2026-06-02", 8 * HOUR), 4 * HOUR);
+    assert_eq!(taken("2026-06-03", 8 * HOUR), 8 * HOUR);
+    assert_eq!(taken("2026-06-04", 8 * HOUR), 4 * HOUR);
+    assert_eq!(taken("2026-06-02", 0), 0);
+}
+
+#[test]
+fn unusable_times_count_as_full_or_half_days() {
+    let times = Some(("09:00", "10:00"));
+    let day = date("2026-06-01");
+    let half = booked("2026-06-01", "2026-06-01", Some(HalfDay::Am), times);
+    assert_eq!(half.times(), None);
+    assert_eq!(AbsenceOnDay::of(&half, day, true).fraction, 0.5);
+    let backwards = booked("2026-06-01", "2026-06-01", None, Some(("10:00", "09:00")));
+    assert_eq!(AbsenceOnDay::of(&backwards, day, true).fraction, 1.0);
+    let mut one = booked("2026-06-01", "2026-06-01", None, times);
+    one.end_time = None;
+    assert_eq!(one.times(), None);
+    // Over several days the clock times need no order.
+    assert!(booked("2026-06-01", "2026-06-02", None, Some(("10:00", "09:00")))
+        .times()
+        .is_some());
 }

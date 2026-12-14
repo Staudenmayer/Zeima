@@ -155,6 +155,8 @@ async fn cache_is_invalidated_by_every_kind_of_change() {
                 start_date: date("2026-10-20"),
                 end_date: date("2026-10-20"),
                 half_day: Some(HalfDay::Am),
+                start_time: None,
+                end_time: None,
                 note: String::new(),
             },
         )
@@ -259,6 +261,8 @@ async fn vacation_counts_workdays_only() {
         start_date: date(from),
         end_date: date(to),
         half_day: half,
+        start_time: None,
+        end_time: None,
         note: String::new(),
     };
     // Fri 23 – Wed 28 Oct: Mon 26 is a holiday, weekend free → Fri, Tue, Wed = 3
@@ -307,4 +311,52 @@ async fn holidays_list_profile_and_custom_days() {
         .any(|h| h.name == "Nationalfeiertag" && h.custom_id.is_none()));
     assert!(list.iter().any(|h| h.name == "Leopold" && h.custom_id.is_some()));
     assert!(list.windows(2).all(|w| w[0].date <= w[1].date));
+}
+
+#[tokio::test]
+async fn timed_absences_are_stored_and_count_in_part() {
+    let (core, _) = setup().await;
+    let vacation = core
+        .list_absence_types()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.as_deref() == Some("vacation"))
+        .unwrap();
+    let book = |from: &str, to: &str, start: &str, end: &str| AbsenceInput {
+        type_id: vacation.id.clone(),
+        start_date: date(from),
+        end_date: date(to),
+        half_day: None,
+        start_time: Some(start.into()),
+        end_time: Some(end.into()),
+        note: String::new(),
+    };
+    let day = date("2026-10-14");
+    let plan = core.work_days(day, day).await.unwrap()[0].target_ms;
+    let saved = core
+        .save_absence(None, book("2026-10-14", "2026-10-14", "09:00", "11:00"))
+        .await
+        .unwrap();
+    let read = core.list_absences(day, day).await.unwrap();
+    assert_eq!(read, vec![saved.clone()]);
+    assert_eq!(
+        (read[0].start_time.as_deref(), read[0].end_time.as_deref()),
+        (Some("09:00"), Some("11:00"))
+    );
+    let days = core.work_days(day, day).await.unwrap();
+    assert_eq!(
+        (days[0].absence_ms, days[0].target_ms),
+        (2 * HOUR, plan - 2 * HOUR)
+    );
+    let v = core.vacation_summary(2026).await.unwrap();
+    let part = (2.0 * HOUR as f64 / plan as f64 * 100.0).round() / 100.0;
+    assert_eq!((v.used_days, v.remaining_days), (part, 25.0 - part));
+
+    // Back to a whole day.
+    let mut whole = book("2026-10-14", "2026-10-14", "09:00", "11:00");
+    (whole.start_time, whole.end_time) = (None, None);
+    core.save_absence(Some(&saved.id), whole).await.unwrap();
+    assert_eq!(core.list_absences(day, day).await.unwrap()[0].start_time, None);
+    assert_eq!(core.work_days(day, day).await.unwrap()[0].target_ms, 0);
 }

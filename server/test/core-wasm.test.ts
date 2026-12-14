@@ -61,6 +61,12 @@ describe.skipIf(!built)('@zeima/core-wasm', () => {
     expect(days[0].targetMs).toBe(0)
   })
 
+  it('takes the hours of a timed absence off the target', () => {
+    const absences = { '2026-06-01': [{ typeId: 't', fraction: 0, reducesTarget: true, from: '09:00', to: '11:00' }] }
+    const { days } = JSON.parse(core.computeDays(request({ absences, intervals: [] })))
+    expect([days[0].targetMs / 60_000, days[0].absenceMs / 60_000]).toEqual([360, 120])
+  })
+
   it('reports bad input as an error, not a crash', () => {
     expect(() => core.computeDays('{}')).toThrow(/missing field/)
     expect(() => core.computeDays(request({ tz: 'Mars/Olympus' }))).toThrow(/time zone/)

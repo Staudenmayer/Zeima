@@ -6,7 +6,7 @@ import { useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 import { useStorage } from '@vueuse/core'
 import { Check, CircleAlert, CircleCheck, CircleHelp, CircleX, CalendarDays, ChevronDown, UserPlus, ChevronLeft, ChevronRight, Clock, Copy, List, Merge, Pencil, Play, Plus, Scissors, Trash2, X } from '@lucide/vue'
-import { commands, events, type Absence, type AddonTimelineItem, type EntryPatch, type Meeting, type MeetingOccurrence, type RsvpStatus, type TimeEntry } from '@/bindings'
+import { commands, events, type AddonTimelineItem, type EntryPatch, type Meeting, type MeetingOccurrence, type RsvpStatus, type TimeEntry } from '@/bindings'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import MultiFilter, { type FilterOption } from '@/components/time/MultiFilter.vue'
@@ -30,6 +30,7 @@ import ConfirmDialog from '@/components/time/ConfirmDialog.vue'
 import EmptyState from '@/components/time/EmptyState.vue'
 import ActivityLabel from '@/components/time/ActivityLabel.vue'
 import DayTimeline from '@/components/time/DayTimeline.vue'
+import DayTotal from '@/components/time/DayTotal.vue'
 import EntryCalendar from '@/components/time/EntryCalendar.vue'
 import AddDialog from '@/components/time/AddDialog.vue'
 import EntryFieldChips from '@/components/time/EntryFieldChips.vue'
@@ -37,6 +38,7 @@ import EntryPopover from '@/components/time/EntryPopover.vue'
 import PageHeader from '@/components/time/PageHeader.vue'
 import ProjectDot from '@/components/time/ProjectDot.vue'
 import TagList from '@/components/time/TagList.vue'
+import { useAbsenceLabels, useAbsences } from '@/composables/useAbsences'
 import { useEntries } from '@/composables/useEntries'
 import type { EntryDraft } from '@/composables/useEntryForm'
 import { useTimeline } from '@/composables/useTimeline'
@@ -44,6 +46,7 @@ import { useWorkDays } from '@/composables/useWorkDays'
 import { useWorkStore } from '@/stores/work'
 import DayStatus from '@/components/time/DayStatus.vue'
 import { useFormat } from '@/composables/useFormat'
+import { absenceItem, holidayItem, isAbsenceItem } from '@/lib/absenceItems'
 import type { Anchor } from '@/lib/anchor'
 import type { Busy, PersonDay } from '@/lib/busy'
 import { call, errorMessage } from '@/lib/ipc'
@@ -95,53 +98,29 @@ const { items: timeline } = useTimeline(range)
 // ---------------------------------------------------------------- absences
 // The person's absences (not the rejected ones) are shown as all-day items,
 // read only: vacation, sick leave and the like, requests marked as such.
-const ABSENCES = 'zeima.absences'
 const work = useWorkStore()
-const absences = ref<Absence[]>([])
-let absenceRequest = 0
-async function loadAbsences() {
-  const mine = ++absenceRequest
-  try {
-    const list = await call(commands.absenceList(toDateInput(range.value.from), toDateInput(range.value.to - 1)))
-    if (mine === absenceRequest) absences.value = list
-  } catch {
-    if (mine === absenceRequest) absences.value = []
-  }
-}
-watch(range, loadAbsences, { immediate: true, deep: true })
-const unlistenAbsences = events.dataChanged.listen((e) => {
-  if (e.payload.kinds.includes('work')) void loadAbsences()
-})
-onScopeDispose(() => void unlistenAbsences.then((fn) => fn()))
+const absences = useAbsences(range)
+const absenceLabels = useAbsenceLabels()
 const absenceItems = computed<AddonTimelineItem[]>(() =>
   absences.value
     .filter((a) => a.status !== 'rejected')
     .map((a) => {
       const type = work.absenceTypesById.get(a.typeId)
-      const detail = [
-        a.halfDay ? t(`absences.halfDays.${a.halfDay}`) : '',
-        a.status === 'requested' ? t('absences.status.requested') : '',
-        a.note,
-      ].filter(Boolean)
-      return {
-        addonId: ABSENCES,
-        id: a.id,
-        title: type ? work.absenceTypeName(type) : t('nav.absences'),
-        startAt: fromInputs(a.startDate, '00:00'),
-        endAt: addDays(fromInputs(a.endDate, '00:00'), 1),
-        allDay: true,
-        detail: detail.join(' · ') || null,
-        color: type?.color ?? null,
-        activityId: null,
-        projectId: null,
-        tagIds: [],
-        billable: false,
-        costCenterId: null,
-        note: '',
-      }
+      return absenceItem(a, type ? work.absenceTypeName(type) : t('nav.absences'), type?.color ?? null, absenceLabels.value)
     }),
 )
-const isAbsence = (i: AddonTimelineItem) => i.addonId === ABSENCES
+/** Public and company holidays of the shown days, as all-day items of the calendars. */
+const holidayItems = computed(() =>
+  days.value.flatMap((day) => {
+    const date = toDateInput(day.from)
+    const name = holidayName(date) ?? byDate(date)?.holiday
+    return name ? [holidayItem(day, name)] : []
+  }),
+)
+const isAbsence = isAbsenceItem
+/** The time column of an absence: its times, else all day. */
+const absencePeriod = (i: AddonTimelineItem) => (isAbsenceItem(i) && i.times ? absenceLabels.value.timeRange(i.times) : t('timesheet.allDay'))
+const isRequested = (i: AddonTimelineItem) => isAbsenceItem(i) && i.requested
 const router = useRouter()
 /** An absence opens the absence list, filtered to that person, year and month. */
 function openAbsence(item: AddonTimelineItem) {
@@ -186,7 +165,7 @@ const meetingState = (item: AddonTimelineItem): MeetingState | null => {
   return o ? (o.meeting.userId === myId.value ? 'accepted' : (o.myStatus ?? 'none')) : null
 }
 /** The calendar shows declined meetings too, dimmed, so each answer is told apart. */
-const calendarEvents = computed(() => [...shownTimeline.value, ...declinedItems.value])
+const calendarEvents = computed(() => [...holidayItems.value, ...shownTimeline.value, ...declinedItems.value])
 const STATUS_ICON = { accepted: CircleCheck, tentative: CircleHelp, declined: CircleX, none: CircleAlert } as const
 const STATUS_COLOR = { accepted: 'text-green-600', tentative: 'text-amber-500', declined: 'text-destructive', none: 'text-muted-foreground' } as const
 const statusKey = (o: MeetingOccurrence): keyof typeof STATUS_ICON => (o.meeting.userId === myId.value ? 'accepted' : (o.myStatus ?? 'none'))
@@ -387,6 +366,13 @@ function totalOf(i: number): number {
   const day = days.value[i]!
   return shownEntries.value.filter((e) => e.startAt >= day.from && e.startAt < day.to).reduce((n, e) => n + durationMs(e), 0)
 }
+
+const workDays = computed(() => days.value.map((day) => byDate(toDateInput(day.from))))
+const weekTotal = computed(() => ({
+  total: days.value.reduce((n, _, i) => n + totalOf(i), 0),
+  target: workDays.value.reduce((n, d) => n + (d?.targetMs ?? 0), 0),
+  absence: workDays.value.reduce((n, d) => n + (d?.absenceMs ?? 0), 0),
+}))
 
 /** Entries grouped by the day they start, newest day first. */
 const groups = computed(() =>
@@ -763,12 +749,18 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
     </Select>
   </TableToolbar>
 
+  <p v-if="mode === 'week'" class="mb-2 flex flex-wrap items-baseline justify-end gap-x-1.5 text-xs">
+    <span class="font-medium">{{ $t('timesheet.weekTotal') }}:</span>
+    <DayTotal v-bind="weekTotal" />
+  </p>
+
   <DayTimeline
     v-if="view === 'calendar' && mode === 'day'"
     class="flex-1"
     :day="days[0]"
     :entries="shownEntries"
     :total="totalOf(0)"
+    :work="workDays[0]"
     :now="timer.now"
     :events="calendarEvents"
     :meeting-state="meetingState"
@@ -786,6 +778,7 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
     :days="days"
     :entries="shownEntries"
     :totals="days.map((_, i) => totalOf(i))"
+    :work-days="workDays"
     :now="timer.now"
     :events="calendarEvents"
     :meeting-state="meetingState"
@@ -856,13 +849,13 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
         <tr
           v-if="row.kind === 'event'"
           class="group cursor-pointer border-b text-muted-foreground last:border-b-0 hover:bg-muted/30"
-          :class="[isAbsence(row.item) ? 'absent-stripes' : '', declined(row.item) ? 'opacity-55' : '']"
+          :class="[isAbsence(row.item) ? 'absent-stripes' : '', isRequested(row.item) ? 'absent-hatch-pending' : '', declined(row.item) ? 'opacity-55' : '']"
           :title="isAbsence(row.item) ? undefined : $t('timesheet.trackEvent')"
           @click="isAbsence(row.item) ? openAbsence(row.item) : isMine(occOf(row.item)) ? openMeetingForm(occOf(row.item)!.meeting, null, row.item) : openItemInDialog(row.item)"
         >
           <td class="w-8 py-1.5 pr-0 pl-3" />
           <td v-if="withPeople" class="px-3 py-1.5">{{ $t('timesheet.me') }}</td>
-          <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{{ isAbsence(row.item) ? $t('timesheet.allDay') : `${format.time(row.item.startAt)}–${format.time(row.item.endAt)}` }}</td>
+          <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{{ isAbsence(row.item) ? absencePeriod(row.item) : `${format.time(row.item.startAt)}–${format.time(row.item.endAt)}` }}</td>
           <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{{ isAbsence(row.item) ? '–' : settings.formatDuration(row.item.endAt - row.item.startAt) }}</td>
           <td class="max-w-44 px-3 py-1.5">
             <ActivityLabel v-if="row.item.activityId" :activity="activities.byId.get(row.item.activityId)" />
@@ -970,7 +963,7 @@ const orderedGroups = computed(() => (sort.key === 'time' && sort.dir === 'asc' 
         <tr v-for="b in group.busy" :key="`${b.name}/${b.kind}/${b.from}`" class="border-b text-muted-foreground last:border-b-0" :class="b.kind === 'absence' ? 'absent-stripes' : ''">
           <td class="w-8 py-1.5 pr-0 pl-3" />
           <td class="whitespace-nowrap px-3 py-1.5 font-medium text-foreground">{{ b.name }}</td>
-          <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{{ b.kind === 'absence' ? $t('timesheet.allDay') : `${format.time(Math.max(b.from, group.day.from))}–${format.time(Math.min(b.to, group.day.to))}` }}</td>
+          <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{{ b.kind === 'absence' && b.from <= group.day.from && b.to >= group.day.to ? $t('timesheet.allDay') : `${format.time(Math.max(b.from, group.day.from))}–${format.time(Math.min(b.to, group.day.to))}` }}</td>
           <td class="px-3 py-1.5 italic" colspan="7">{{ b.kind === 'absence' ? $t('timesheet.absent') : $t('timesheet.busy') }}</td>
           <td class="px-1 py-0.5" />
         </tr>

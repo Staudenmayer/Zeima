@@ -4,8 +4,9 @@
 
 import { and, eq, inArray } from 'drizzle-orm'
 import { type Db, schema } from '../db/index.ts'
+import { flatten, HHMM } from '../sync/schema.ts'
 import { occurrences } from './occurrences.ts'
-import { startOfDay } from './zones.ts'
+import { startOfDay, wallTime } from './zones.ts'
 
 export interface Busy {
   from: number
@@ -47,15 +48,20 @@ export async function freeBusy(db: Db, workspaceId: string, userIds: readonly st
       const times = occurrences(Number(value(f, 'startAt')), Number(value(f, 'endAt')), String(value(f, 'tz') ?? 'UTC'), (value(f, 'rrule') as string | null) ?? null, from, to)
       for (const u of people) for (const [s, e] of times) if (!declinedAt(r.rowId, u, s)) out[u]!.push({ from: s, to: e, kind: 'meeting' })
     } else if (r.table === 'absence' && value(f, 'status') === 'approved') {
-      const user = String(value(f, 'userId'))
+      // Dates and times travel as group fields (`span`, `clock`).
+      const a = flatten('absence', f)
+      const user = String(a.userId)
       if (!wanted.has(user)) continue
-      const start = String(value(f, 'startDate'))
-      const end = String(value(f, 'endDate'))
+      const start = String(a.startDate)
+      const end = String(a.endDate)
+      // Timed only with both times and no half day, in order on a single day (`Absence::times` in the app).
+      const [first, last] = [a.startTime, a.endTime].map((t) => (typeof t === 'string' && HHMM.test(t) ? t : null))
+      const timed = first && last && !a.halfDay && (start < end || first < last)
       let s: number
       let e: number
       try {
-        s = startOfDay(start, tz)
-        e = startOfDay(nextDay(end), tz)
+        s = timed ? wallTime(start, first, tz) : startOfDay(start, tz)
+        e = timed ? wallTime(end, last, tz) : startOfDay(nextDay(end), tz)
       } catch {
         continue
       }

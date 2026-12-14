@@ -7,8 +7,9 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use chrono_tz::Tz;
 
 use crate::locale::Formats;
-use crate::model::{Activity, CostCenter, Project, Tag};
+use crate::model::{Absence, AbsenceStatus, AbsenceType, Activity, CostCenter, HalfDay, Project, Tag};
 use crate::report::{Report, ReportGroup, ReportRow};
+use crate::worktime::WorkDay;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
@@ -82,6 +83,18 @@ impl Texts {
             (false, false) => "No",
         }
         .into()
+    }
+
+    /// Built-in types are translated; the others keep their name.
+    fn absence_type(&self, t: &AbsenceType) -> String {
+        match t.key.as_deref() {
+            Some("vacation") => self.t("Vacation", "Urlaub"),
+            Some("sick") => self.t("Sick leave", "Krankenstand"),
+            Some("comp_time") => self.t("Comp time", "Zeitausgleich"),
+            Some("training") => self.t("Training", "Weiterbildung"),
+            Some("other") => self.t("Other", "Sonstiges"),
+            _ => t.name.clone(),
+        }
     }
 }
 
@@ -244,6 +257,91 @@ pub fn entries_table(report: &Report, lookup: &Lookup, tz: Tz, now: i64, f: &For
     }
 }
 
+/// One row per work day with target, worked time and absences. Rejected
+/// absences are left out. `holidays` are the localized names of the days off.
+pub fn days_table(
+    days: &[WorkDay],
+    absences: &[Absence],
+    types: &[AbsenceType],
+    holidays: &HashMap<NaiveDate, String>,
+    f: &Formats,
+) -> Table {
+    let texts = Texts { de: f.german, f: *f };
+    let headers = vec![
+        texts.t("Date", "Datum"),
+        texts.t("Target hours", "Sollstunden"),
+        texts.t("Worked hours", "Arbeitsstunden"),
+        texts.t("Absence hours", "Abwesenheitsstunden"),
+        texts.t("Absence", "Abwesenheit"),
+        texts.t("Half day", "Halber Tag"),
+        texts.t("Status", "Status"),
+        texts.t("Holiday", "Feiertag"),
+    ];
+    let rows = days
+        .iter()
+        .map(|d| {
+            let on_day: Vec<&Absence> = absences
+                .iter()
+                .filter(|a| {
+                    a.status != AbsenceStatus::Rejected && a.start_date <= d.date && d.date <= a.end_date
+                })
+                .collect();
+            let join = |value: &dyn Fn(&Absence) -> String| {
+                on_day.iter().map(|a| value(a)).collect::<Vec<_>>().join(", ")
+            };
+            let names = join(&|a| {
+                types
+                    .iter()
+                    .find(|t| t.id == a.type_id)
+                    .map(|t| texts.absence_type(t))
+                    .unwrap_or_default()
+            });
+            let half_days = if on_day.iter().any(|a| a.half_day.is_some() || a.times().is_some()) {
+                join(&|a| match (a.half_day, a.times()) {
+                    (Some(HalfDay::Am), _) => texts.t("Morning", "Vormittag"),
+                    (Some(HalfDay::Pm), _) => texts.t("Afternoon", "Nachmittag"),
+                    (None, Some((start, end))) => {
+                        // The times of this day: whole between the first and last of several.
+                        let from = (d.date == a.start_date).then_some(start);
+                        let to = (d.date == a.end_date).then_some(end);
+                        match (from, to) {
+                            (None, None) => texts.t("Full day", "Ganzer Tag"),
+                            _ => format!(
+                                "{}–{}",
+                                from.map_or_else(|| "00:00".into(), |t| t.format("%H:%M").to_string()),
+                                to.map_or_else(|| "24:00".into(), |t| t.format("%H:%M").to_string())
+                            ),
+                        }
+                    }
+                    (None, None) => texts.t("Full day", "Ganzer Tag"),
+                })
+            } else {
+                String::new()
+            };
+            let status = join(&|a| match a.status {
+                AbsenceStatus::Requested => texts.t("Requested", "Beantragt"),
+                AbsenceStatus::Approved => texts.t("Approved", "Genehmigt"),
+                AbsenceStatus::Rejected => texts.t("Rejected", "Abgelehnt"),
+            });
+            vec![
+                Cell::Date(d.date),
+                Cell::Hours(hours(d.target_ms)),
+                Cell::Hours(hours(d.net_ms)),
+                Cell::Hours(hours(d.absence_ms)),
+                Cell::Text(names),
+                Cell::Text(half_days),
+                Cell::Text(status),
+                Cell::Text(holidays.get(&d.date).cloned().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    Table {
+        name: texts.t("Days", "Tage"),
+        headers,
+        rows,
+    }
+}
+
 /// Text that a spreadsheet would run as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a carriage return) gets a
 /// leading apostrophe, so that a note or a name written by somebody else is shown, not executed.
 pub fn spreadsheet_safe(text: &str) -> std::borrow::Cow<'_, str> {
@@ -365,6 +463,91 @@ mod tests {
             csv.contains("\r\n'@SUM(1+1)\r\n") && csv.contains("\r\n'+1\r\n") && csv.contains("\r\n'-2\r\n")
         );
         assert!(csv.contains("\r\nfine = fine\r\n"));
+    }
+
+    #[test]
+    fn days_table_lists_absences_in_english_and_german() {
+        let date: NaiveDate = "2026-10-05".parse().unwrap();
+        let day = |date| WorkDay {
+            date,
+            worked_ms: 0,
+            break_taken_ms: 0,
+            break_required_ms: 0,
+            break_deducted_ms: 0,
+            net_ms: 3 * 3_600_000,
+            target_ms: 4 * 3_600_000,
+            scheduled_ms: 8 * 3_600_000,
+            absence_ms: 4 * 3_600_000,
+            delta_ms: 0,
+            adjustment_ms: 0,
+            first_start: None,
+            last_end: None,
+            holiday: None,
+            absence_type_ids: vec![],
+            warnings: vec![],
+        };
+        let kind = AbsenceType {
+            id: "v".into(),
+            key: Some("vacation".into()),
+            name: "Vacation".into(),
+            color: "#000000".into(),
+            reduces_target: true,
+            affects_vacation: true,
+        };
+        let absence = |status, half_day| Absence {
+            id: "a".into(),
+            user_id: "u".into(),
+            type_id: "v".into(),
+            start_date: date,
+            end_date: date,
+            half_day,
+            start_time: None,
+            end_time: None,
+            status,
+            note: String::new(),
+            decided_by: None,
+            decision_note: String::new(),
+        };
+        let absences = [
+            absence(AbsenceStatus::Requested, Some(HalfDay::Pm)),
+            absence(AbsenceStatus::Rejected, None),
+        ];
+        let next = date.succ_opt().unwrap();
+        let holidays = HashMap::from([(next, "Feast".to_string())]);
+        let formats = |lang, region| {
+            Formats::new(
+                lang,
+                system_formats(region),
+                DateFormat::Ymd,
+                TimeFormat::Auto,
+                NumberFormat::Point,
+                WeekStart::Monday,
+            )
+        };
+        let table = |f: &Formats| {
+            to_csv(
+                &days_table(
+                    &[day(date), day(next)],
+                    &absences,
+                    std::slice::from_ref(&kind),
+                    &holidays,
+                    f,
+                ),
+                f,
+            )
+        };
+        assert_eq!(
+            table(&formats("en", "en-US")),
+            "\u{feff}Date,Target hours,Worked hours,Absence hours,Absence,Half day,Status,Holiday\r\n\
+             2026-10-05,4.00,3.00,4.00,Vacation,Afternoon,Requested,\r\n\
+             2026-10-06,4.00,3.00,4.00,,,,Feast\r\n"
+        );
+        let de = table(&formats("de", "de-DE"));
+        assert!(
+            de.contains("Datum,Sollstunden,Arbeitsstunden,Abwesenheitsstunden,"),
+            "{de}"
+        );
+        assert!(de.contains("Urlaub,Nachmittag,Beantragt,"), "{de}");
     }
 
     #[test]
