@@ -7,7 +7,7 @@ RUN mvn -q -B dependency:go-offline
 COPY listener/src src
 RUN mvn -q -B package -DskipTests
 
-FROM quay.io/keycloak/keycloak:26.8.2-3@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+FROM quay.io/keycloak/keycloak:26.8.3-0@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
 COPY --from=listener /build/target/zeima-keycloak-listener.jar /opt/keycloak/providers/
 # The theme and the realm are part of the image, so it also runs where nothing can be mounted
 # (Kubernetes, the air-gapped bundle). The compose files mount the same files over them, which
