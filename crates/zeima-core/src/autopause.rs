@@ -152,6 +152,12 @@ impl Detector {
         // The process did not run between two polls: the system slept.
         if let Some(prev) = previous {
             if obs.now - prev > self.suspend_gap_ms {
+                // Woke up without the user (maintenance, modern standby): stay away.
+                if obs.locked == Some(true) || idle >= self.idle_threshold_ms {
+                    let since = self.away.map_or(prev, |(s, _)| s).min(prev).min(back_at);
+                    self.away = Some((since, AwayCause::Suspended));
+                    return None;
+                }
                 let from = self.away.take().map_or(prev, |(since, _)| since.min(prev));
                 return Some(AwayPeriod {
                     from,
@@ -333,6 +339,18 @@ mod tests {
         let p = d.feed(obs(t0 + 3 * POLL, 1_000, false)).unwrap();
         assert_eq!(p.cause, AwayCause::Locked);
         assert_eq!(p.from, t0 + POLL - 3_000);
+    }
+
+    #[test]
+    fn waking_without_the_user_stays_away() {
+        let mut d = Detector::new(10, POLL);
+        let t0 = at("2026-06-01", "17:00");
+        d.feed(obs(t0, 0, false));
+        let wake = t0 + 45 * MINUTE_MS;
+        assert_eq!(d.feed(obs(wake, wake - t0, false)), None);
+        assert!(d.is_away());
+        let p = d.feed(obs(wake + POLL, 0, false)).unwrap();
+        assert_eq!((p.from, p.to), (t0, wake + POLL));
     }
 
     #[test]

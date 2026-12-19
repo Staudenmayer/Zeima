@@ -376,6 +376,22 @@ impl Core {
             .await
     }
 
+    /// [`Core::heartbeat`] that also records when the user was last active,
+    /// never before the running entry started. Both stay on this device.
+    pub async fn heartbeat_at(&self, active_at: i64) -> Result<()> {
+        let running = fetch_running(self.pool(), &self.ctx().workspace_id, &self.ctx().user_id).await?;
+        let at = running.map_or(active_at, |e| active_at.max(e.start_at));
+        self.set_meta("timer_active_at", &at.to_string()).await?;
+        self.heartbeat().await
+    }
+
+    pub async fn last_active(&self) -> Result<Option<i64>> {
+        Ok(self
+            .get_meta("timer_active_at")
+            .await?
+            .and_then(|v| v.parse().ok()))
+    }
+
     pub async fn last_heartbeat(&self) -> Result<Option<i64>> {
         Ok(self
             .get_meta("timer_heartbeat_at")
