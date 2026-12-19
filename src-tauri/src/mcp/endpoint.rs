@@ -80,6 +80,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// As long as a real `instance::tag`, so that the socket path still fits
+    /// under the long temp folder of macOS. The end of an id is its random part.
+    fn unique_tag() -> String {
+        let id = zeima_core::ids::new_id().replace('-', "");
+        id[id.len() - 8..].to_string()
+    }
+
     #[test]
     fn a_short_data_dir_holds_the_socket_itself() {
         let dir = Path::new("/tmp/zeima-short");
@@ -88,7 +95,7 @@ mod tests {
 
     #[test]
     fn a_long_data_dir_falls_back_to_a_private_folder_under_temp() {
-        let tag = format!("t{}", zeima_core::ids::new_id().replace('-', ""));
+        let tag = unique_tag();
         let long = std::env::temp_dir().join("x".repeat(120));
         std::fs::create_dir_all(&long).unwrap();
         let ep = endpoint(&long, Some(&tag)).unwrap();
@@ -107,7 +114,7 @@ mod tests {
 
     #[test]
     fn the_private_folder_is_named_after_this_process_uid_even_without_a_data_folder() {
-        let tag = format!("t{}", zeima_core::ids::new_id().replace('-', ""));
+        let tag = unique_tag();
         let missing = std::env::temp_dir().join("z".repeat(120)).join("not-created");
         let ep = endpoint(&missing, Some(&tag)).unwrap();
         // SAFETY: getuid cannot fail.
@@ -119,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_folder_open_to_others_is_refused() {
-        let tag = format!("t{}", zeima_core::ids::new_id().replace('-', ""));
+        let tag = unique_tag();
         let long = std::env::temp_dir().join("y".repeat(120));
         std::fs::create_dir_all(&long).unwrap();
         let ep = endpoint(&long, Some(&tag)).unwrap();
