@@ -34,6 +34,8 @@ pub struct Activity {
     /// The screen is locked or nobody has touched the machine for a few minutes
     /// (for presence: colleagues see "away").
     idle: std::sync::atomic::AtomicBool,
+    /// When the user was last active; frozen while away (0: not known yet).
+    last_active: std::sync::atomic::AtomicI64,
     /// The shortest auto-pause idle time an organization's policy suggests (0: none).
     policy_idle_minutes: std::sync::atomic::AtomicU32,
 }
@@ -60,6 +62,10 @@ impl Activity {
 
     pub fn is_idle(&self) -> bool {
         self.idle.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn last_active(&self) -> Option<i64> {
+        Some(self.last_active.load(std::sync::atomic::Ordering::Relaxed)).filter(|&at| at > 0)
     }
 
     pub fn morning_pending(&self) -> bool {
@@ -146,7 +152,14 @@ pub fn spawn(app: AppHandle) {
                     idle_ms: snapshot.idle_ms,
                     locked: snapshot.locked,
                 };
-                if let Some(period) = detector.feed(observation) {
+                let period = detector.feed(observation);
+                if !detector.is_away() {
+                    app.state::<Activity>().last_active.store(
+                        now - snapshot.idle_ms.unwrap_or(0).max(0),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if let Some(period) = period {
                     tauri::async_runtime::block_on(on_return(&app, period, &cfg));
                 }
                 polls = polls.wrapping_add(1);

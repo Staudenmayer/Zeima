@@ -50,10 +50,15 @@ pub fn spawn(app: AppHandle) {
             }
             // Every workspace with a running timer keeps its heartbeat (crash recovery).
             let mut running = false;
+            let last_active = app.state::<crate::activity::Activity>().last_active();
             for core in crate::workspaces::all_cores(&state).await {
                 if let Ok(TimerState::Running { .. }) = core.timer_state().await {
                     running = true;
-                    if let Err(err) = core.heartbeat().await {
+                    let beat = match last_active {
+                        Some(at) => core.heartbeat_at(at).await,
+                        None => core.heartbeat().await,
+                    };
+                    if let Err(err) = beat {
                         eprintln!("heartbeat failed: {err}");
                     }
                 }
