@@ -9,12 +9,15 @@ import { connectApproval, isApprovalWindow } from './plugins/approval.ts'
 import { installErrorHandler, reportError } from './plugins/errors.ts'
 import { isTouchUi, prepareTouchDocument } from './mobile/platform.ts'
 import { useTouchRoutes } from './mobile/routes.ts'
+import { touchErrorText } from './mobile/lib/errorText.ts'
+import { setErrorTexts } from './lib/ipc.ts'
 import './style.css'
 
 
 if (isTouchUi) {
   prepareTouchDocument()
   useTouchRoutes(router)
+  setErrorTexts(touchErrorText)
 }
 
 const app = createApp(App).use(createPinia()).use(router).use(i18n)

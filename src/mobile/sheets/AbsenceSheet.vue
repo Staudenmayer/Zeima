@@ -45,6 +45,11 @@ watch(
     if (form.value.endDate < start) form.value.endDate = start
   },
 )
+// Types can arrive with a sync while the sheet is open.
+watch(
+  () => work.absenceTypes[0]?.id,
+  (id) => id && !form.value.typeId && (form.value.typeId = id),
+)
 const fullDay = computed({
   get: () => form.value.fullDay,
   // Each side starts afresh: no half day with times, no times with a whole day.
@@ -77,7 +82,7 @@ async function remove() {
 </script>
 
 <template>
-  <BottomSheet v-model:open="open" :title="absence ? t('absences.edit') : t('absences.add')">
+  <BottomSheet v-model:open="open" :title="absence ? t('absences.edit') : t('absences.add')" :error="error">
     <form class="grid gap-4" @submit.prevent="save">
       <div v-if="absence && absence.status !== 'approved'" class="t-card !p-3 text-sm" role="status" :style="absence.status === 'rejected' ? { borderColor: 'var(--t-danger)' } : {}">
         <p class="font-semibold">{{ t(`absences.status.${absence.status}`) }}</p>
@@ -85,7 +90,8 @@ async function remove() {
           {{ absence.decisionNote ? t('absences.rejectedWhy', { reason: absence.decisionNote }) : t('absences.rejectedNoReason') }}
         </p>
       </div>
-      <div>
+      <p v-if="!work.absenceTypes.length" class="t-card text-sm" role="note">{{ t('touch.form.noAbsenceTypes') }}</p>
+      <div v-else>
         <div class="t-mut mb-2 text-sm">{{ t('absences.type') }}</div>
         <ChipGroup v-model="form.typeId" :label="t('absences.type')" :options="work.absenceTypes.map((x) => ({ value: x.id, label: work.absenceTypeName(x), color: x.color }))" :aria-invalid="typeError || undefined" :aria-describedby="typeError ? 'absence-type-error' : undefined" />
         <p v-if="typeError" id="absence-type-error" class="t-error" role="alert">{{ t('touch.form.typeRequired') }}</p>
@@ -107,11 +113,10 @@ async function remove() {
         <span class="t-mut mb-1 block text-sm">{{ t('entry.note') }}</span>
         <textarea v-model="form.note" class="t-input !min-h-20 py-3" rows="2" />
       </label>
-      <p v-if="error" class="text-sm" role="alert" style="color: var(--t-danger)">{{ error }}</p>
     </form>
     <template #footer>
       <button v-if="absence" type="button" class="t-btn t-btn-danger" @click="confirming = true">{{ t('common.delete') }}</button>
-      <button type="button" class="t-btn" :disabled="saving" @click="save">{{ t('common.save') }}</button>
+      <button type="button" class="t-btn" :disabled="saving || (!form.typeId && !work.absenceTypes.length)" @click="save">{{ t('common.save') }}</button>
     </template>
   </BottomSheet>
   <ConfirmSheet v-model:open="confirming" :title="t('absences.deleteConfirm')" :confirm-label="t('common.delete')" danger @confirm="remove" />

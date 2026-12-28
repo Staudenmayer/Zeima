@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TaskItem, TaskStatus } from '@/bindings'
 import { useTaskForm } from '@/composables/useTaskForm'
-import { errorMessage } from '@/lib/ipc'
+import { AppError, errorMessage } from '@/lib/ipc'
 import { STATUSES } from '@/lib/tasks'
 import { hoursToMinutes, minutesToHours } from '@/lib/time'
 import { useActivitiesStore } from '@/stores/activities'
@@ -31,6 +31,7 @@ const tasks = useTasksStore()
 const { form, archivedOn, reset, save: saveForm } = useTaskForm(
   () => props.task,
   () => ({ status: props.status }),
+  { keepOnFailure: true },
 )
 
 const estimate = ref('')
@@ -39,6 +40,9 @@ const error = ref('')
 const confirming = ref(false)
 const titleMissing = ref(false)
 const titleError = computed(() => titleMissing.value && !form.value.title.trim())
+/** The backend refused the activity (in progress needs one). */
+const activityError = ref('')
+watch(() => [form.value.activityId, form.value.status], () => (activityError.value = ''))
 
 watch(
   open,
@@ -46,6 +50,7 @@ watch(
     if (!on) return
     reset()
     error.value = ''
+    activityError.value = ''
     titleMissing.value = false
     const m = form.value.estimateMinutes
     estimate.value = m ? minutesToHours(m, settings.durationFormat, settings.decimalComma) : ''
@@ -55,6 +60,11 @@ watch(
 
 const estimateMinutes = computed(() => (estimate.value.trim() ? hoursToMinutes(estimate.value, settings.durationFormat) : 0))
 const estimateBad = computed(() => estimateMinutes.value === null || estimateMinutes.value < 0)
+// As the number keypad can type it: no colon.
+const estimateExample = computed(() => {
+  const example = settings.durationFormat === 'hm' ? '2.30' : '2.5'
+  return settings.decimalComma ? example.replace('.', ',') : example
+})
 const usableTags = computed(() => tags.usableFor(form.value.projectId ?? null))
 function toggleTag(id: string) {
   const ids = form.value.tagIds ?? []
@@ -64,11 +74,15 @@ function toggleTag(id: string) {
 async function attempt(action: () => Promise<boolean>) {
   saving.value = true
   error.value = ''
+  activityError.value = ''
   try {
     // `false`: cancelled in the timer conflict sheet; the form stays.
     if (await action()) open.value = false
   } catch (err) {
-    error.value = errorMessage(err)
+    if (err instanceof AppError && err.field === 'activityId') {
+      activityError.value = errorMessage(err)
+      void showInvalid()
+    } else error.value = errorMessage(err)
   }
   saving.value = false
 }
@@ -82,7 +96,7 @@ const remove = () => attempt(async () => (await tasks.remove(props.task!.id), tr
 </script>
 
 <template>
-  <BottomSheet v-model:open="open" :title="task ? t('tasks.edit') : t('tasks.new')" :width="560">
+  <BottomSheet v-model:open="open" :title="task ? t('tasks.edit') : t('tasks.new')" :width="560" :error="error">
     <form class="grid gap-4" @submit.prevent="save">
       <label class="block">
         <span class="t-mut mb-1 block text-sm">{{ t('tasks.titleLabel') }}</span>
@@ -106,8 +120,11 @@ const remove = () => attempt(async () => (await tasks.remove(props.task!.id), tr
           clearable
           :label="t('tasks.activity')"
           :options="activities.active.map((a) => ({ value: a.id, label: a.name }))"
+          :aria-invalid="activityError ? true : undefined"
+          :aria-describedby="activityError ? 'task-activity-error' : undefined"
           @update:model-value="form.activityId = $event"
         />
+        <p v-if="activityError" id="task-activity-error" class="t-error" role="alert">{{ activityError }}</p>
       </div>
       <div>
         <div class="t-mut mb-2 text-sm">{{ t('tasks.status') }}</div>
@@ -117,8 +134,8 @@ const remove = () => attempt(async () => (await tasks.remove(props.task!.id), tr
         <DateField v-model="form.dueDate" :label="t('tasks.dueDate')" clearable />
         <label class="block min-w-0">
           <span class="t-mut mb-1 block text-sm">{{ t('tasks.estimate') }}</span>
-          <input v-model="estimate" class="t-input t-mono" inputmode="decimal" :placeholder="settings.durationFormat === 'hm' ? '2.30' : '2.5'" :aria-invalid="estimateBad" :aria-describedby="estimateBad ? 'task-estimate-error' : undefined" />
-          <span v-if="estimateBad" id="task-estimate-error" class="t-error block" role="alert">{{ t('touch.tasks.estimateInvalid') }}</span>
+          <input v-model="estimate" class="t-input t-mono" inputmode="decimal" :placeholder="estimateExample" :aria-invalid="estimateBad" :aria-describedby="estimateBad ? 'task-estimate-error' : undefined" />
+          <span v-if="estimateBad" id="task-estimate-error" class="t-error block" role="alert">{{ t('touch.tasks.estimateInvalid', { example: estimateExample }) }}</span>
         </label>
       </div>
       <div v-if="usableTags.length">
@@ -142,7 +159,6 @@ const remove = () => attempt(async () => (await tasks.remove(props.task!.id), tr
         <textarea v-model="form.note" class="t-input !min-h-24 py-3" rows="3" :placeholder="t('entry.notePlaceholder')" />
       </label>
       <ToggleRow v-if="task" v-model="archivedOn" :label="t('tasks.archived')" :hint="t('tasks.archivedHint')" />
-      <p v-if="error" class="text-sm" role="alert" style="color: var(--t-danger)">{{ error }}</p>
     </form>
     <template #footer>
       <button v-if="task" type="button" class="t-btn t-btn-danger" :disabled="saving" @click="confirming = true">{{ t('common.delete') }}</button>

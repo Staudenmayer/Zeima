@@ -86,4 +86,20 @@ describe('back stack', () => {
     await Promise.resolve()
     expect([done, depth()]).toEqual([true, 0])
   })
+
+  it('closes every layer at once, for leaving the page', async () => {
+    const { stack, flush, depth } = setup()
+    const a = vi.fn()
+    const b = vi.fn()
+    const release = stack.push(a)
+    stack.push(b)
+    flush()
+    stack.closeAll()
+    flush()
+    expect([a.mock.calls.length, b.mock.calls.length, stack.size, depth()]).toEqual([1, 1, 0, 0])
+    // A layer closed this way releases itself afterwards without effect.
+    release()
+    flush()
+    expect(depth()).toBe(0)
+  })
 })

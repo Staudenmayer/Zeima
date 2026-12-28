@@ -197,6 +197,13 @@ const found = computed(() => {
     .filter((p) => p.id !== me.value && !form.value.attendees.includes(p.id) && nameOf(p.id).toLowerCase().includes(q))
     .slice(0, 6)
 })
+// The suggestions open below the field: bring the field to the top, so they are not behind the footer or keyboard.
+const people = ref<HTMLElement | null>(null)
+watch(
+  found,
+  (list) => list.length && people.value?.scrollIntoView({ block: 'start' }),
+  { flush: 'post' },
+)
 function addPerson(id: string) {
   form.value.attendees = [...form.value.attendees, id]
   query.value = ''
@@ -382,7 +389,7 @@ const sheetTitle = computed(() => (editing.value ? t(meeting.value ? 'meetings.e
         <input v-model="form.url" class="t-input" type="url" inputmode="url" placeholder="https://" />
       </label>
 
-      <div>
+      <div ref="people">
         <label class="block">
           <span class="t-mut mb-1 block text-sm">{{ t('meetings.attendees') }} · {{ form.attendees.length ? t('meetings.invited', { n: form.attendees.length }) : t('meetings.onlyYou') }}</span>
           <input v-model="query" class="t-input" autocomplete="off" :placeholder="t('meetings.searchPeople')" />

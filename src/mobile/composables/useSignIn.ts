@@ -28,10 +28,15 @@ let starting = false
 let shown = ''
 /** How many sign-in forms are on screen; without one, an error is a toast. */
 let panels = 0
+const TOAST = 'sign-in-error'
 
 /** For the component that shows `error`. */
 export function useSignInPanel() {
-  onMounted(() => panels++)
+  onMounted(() => {
+    panels++
+    // The form says it now.
+    toast.dismiss(TOAST)
+  })
   onBeforeUnmount(() => panels--)
 }
 
@@ -50,6 +55,7 @@ export function useSignIn() {
 
   async function finished() {
     if (!account.status.signedIn) return
+    toast.dismiss(TOAST)
     pending.value = false
     error.value = ''
     await account.loadSync()
@@ -63,7 +69,10 @@ export function useSignIn() {
     shown = `${err.code}\n${err.message}`
     pending.value = false
     error.value = signInMessage(new AppError(err))
-    if (error.value && !panels) toast.error(error.value)
+    // Stays until closed: after a cold start it came and went before the person looked.
+    if (error.value && !panels) {
+      toast.error(error.value, { id: TOAST, duration: Infinity, action: { label: i18n.global.t('common.close'), onClick: () => {} } })
+    }
   }
   function read() {
     const { signedIn, signInError: err } = account.status

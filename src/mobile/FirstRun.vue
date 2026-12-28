@@ -3,7 +3,7 @@
      but for the settings that may reload the window. -->
 <script setup lang="ts">
 import { Check, Plus } from '@lucide/vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { commands } from '@/bindings'
 import { nextColor } from '@/lib/colors'
@@ -21,6 +21,8 @@ import SignInPanel from './account/SignInPanel.vue'
 import CountryFields from './components/CountryFields.vue'
 import { backStack } from './composables/backStack'
 import { run } from './composables/toast'
+import { setupShowing } from './composables/openSheets'
+import { markSetupSeen, setupSeen } from './lib/setupSeen'
 import { scheduleDays, scheduleHours, scheduleOn, validHours } from './lib/schedule'
 
 const { t } = useI18n()
@@ -35,6 +37,8 @@ const open = ref(false)
 const step = ref(0)
 const STEPS = ['region', 'activities', 'account'] as const
 const saving = ref(false)
+watch(open, (on) => (setupShowing.value = on))
+onBeforeUnmount(() => (setupShowing.value = false))
 
 const language = ref('')
 const profileId = ref('AT')
@@ -46,7 +50,9 @@ const custom = ref('')
 watch(
   [() => work.needsOnboarding, () => setup.requested],
   async ([first, again]) => {
-    if (open.value || (!first && !again)) return
+    // A saved country means this installation is set up, whichever workspace is shown later.
+    if (work.jurisdiction) markSetupSeen()
+    if (open.value || (!again && (!first || setupSeen()))) return
     open.value = true
     step.value = 0
     picked.value = []
@@ -90,6 +96,7 @@ function close() {
 }
 const markDone = async () => {
   await call(commands.jurisdictionSet(profileId.value, region.value))
+  markSetupSeen()
   await work.load()
 }
 

@@ -112,7 +112,7 @@ const breakdowns = computed(() => [
 const last = computed(() => addDays(range.value.to, -1))
 const current = computed(() => today.value >= range.value.from && today.value < range.value.to)
 const weekName = computed(() => t('touch.weekNumber', { n: isoWeek(toDateInput(addDays(range.value.from, 3))).week }))
-const title = computed(() => (mode.value === 'month' ? format.monthYear(range.value.from) : `${format.shortDate(range.value.from)} – ${format.longDate(last.value)}`))
+const title = computed(() => (mode.value === 'month' ? format.monthYear(range.value.from) : format.dateRange(range.value.from, last.value)))
 const sub = computed(() => (mode.value === 'month' ? `${format.shortDate(range.value.from)} – ${format.shortDate(last.value)}` : weekName.value))
 const heading = computed(() => {
   if (mode.value === 'month') return current.value ? t('reports.periods.thisMonth') : format.monthYear(range.value.from)
@@ -138,7 +138,9 @@ async function exportAs(fmt: ExportFormat) {
   exporting.value = true
   exportError.value = ''
   try {
-    const stem = `${t('nav.reports').toLowerCase()}-${toDateInput(range.value.from)}-${toDateInput(last.value)}`
+    // The three CSVs would otherwise be offered under one name.
+    const kind = { xlsx: '', csvEntries: 'entries', csvSummary: 'summary', csvDays: 'days' }[fmt]
+    const stem = `${t('nav.reports').toLowerCase()}-${toDateInput(range.value.from)}-${toDateInput(last.value)}${kind && `-${t(`touch.reports.file.${kind}`)}`}`
     const path = await call(commands.reportExport(query('project'), fmt, stem))
     if (!path) return
     exportOpen.value = false

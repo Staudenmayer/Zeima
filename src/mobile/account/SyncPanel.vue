@@ -9,6 +9,7 @@ import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
 import ConfirmSheet from '../components/ConfirmSheet.vue'
 import { run } from '../composables/toast'
+import { syncErrorDetail } from '../lib/errorText'
 import SignInPanel from './SignInPanel.vue'
 
 const { t, locale } = useI18n()
@@ -26,6 +27,8 @@ const summary = computed(() => (account.syncSummary ? t(account.syncSummary.key,
 const lastSynced = computed(() =>
   account.sync?.lastSyncedAt ? new Date(account.sync.lastSyncedAt).toLocaleString(locale.value, { dateStyle: 'medium', timeStyle: 'short', hour12: settings.hour12 }) : null,
 )
+
+const errorDetail = computed(() => (account.sync?.lastError ? syncErrorDetail(account.sync.lastError, account.sync.lastErrorKind) : ''))
 
 async function busyRun(action: () => Promise<unknown>) {
   busy.value = true
@@ -68,7 +71,7 @@ async function toggle(c: ConflictView) {
         <p class="t-mut text-sm">{{ t('account.pending', { n: account.sync.pending }) }}</p>
         <p v-if="account.plan" class="t-mut text-sm">{{ t('account.plan', { plan: account.plan.plan }) }}</p>
         <p v-if="account.sync.lastError" class="text-sm break-words" style="color: var(--t-danger)">
-          {{ t(`sync.syncError.${account.sync.lastErrorKind ?? 'server'}`) }} {{ account.sync.lastError }}
+          {{ t(`sync.syncError.${account.sync.lastErrorKind ?? 'server'}`) }} {{ errorDetail }}
         </p>
       </div>
       <button type="button" class="t-btn" :disabled="busy || account.sync.syncing" @click="busyRun(account.syncNow)">{{ t('account.syncNow') }}</button>

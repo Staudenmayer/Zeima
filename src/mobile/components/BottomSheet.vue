@@ -9,7 +9,7 @@ import { useIsTablet } from '../composables/useLayout'
 import { openSheets } from '../composables/openSheets'
 
 const open = defineModel<boolean>('open', { required: true })
-withDefaults(defineProps<{ title: string; description?: string; width?: number }>(), { description: '', width: 520 })
+withDefaults(defineProps<{ title: string; description?: string; width?: number; error?: string }>(), { description: '', width: 520, error: '' })
 const tablet = useIsTablet()
 const drag = ref(0)
 
@@ -73,6 +73,8 @@ function up(e: PointerEvent) {
           </div>
         </div>
         <div class="t-sheet-body"><slot /></div>
+        <!-- Outside the scrolling body: an error must be seen wherever the person scrolled. -->
+        <p v-if="error" class="t-sheet-error" role="alert">{{ error }}</p>
         <div v-if="$slots.footer" class="t-sheet-foot"><slot name="footer" /></div>
       </DialogContent>
     </DialogPortal>
@@ -138,6 +140,15 @@ function up(e: PointerEvent) {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 8px 20px 16px;
+}
+.t-sheet-error {
+  flex: none;
+  max-height: 30dvh;
+  overflow-y: auto;
+  padding: 8px 20px 0;
+  color: var(--t-danger);
+  font-size: 14px;
+  overflow-wrap: anywhere;
 }
 .t-sheet-foot {
   display: flex;

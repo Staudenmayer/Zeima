@@ -28,8 +28,12 @@ export function useTouchNav() {
     // A sheet closing right now releases its history entry only after the next render.
     await nextTick()
     await backStack().settled()
+    if (path === router.currentRoute.value.path) return
+    // A settings sub-page still has its history entry.
+    backStack().closeAll()
+    await nextTick()
+    await backStack().settled()
     const current = router.currentRoute.value.path
-    if (path === current) return
     if (current === '/') await router.push(path)
     else if (path === '/' && window.history.state?.back === '/') router.back()
     else await router.replace(path)

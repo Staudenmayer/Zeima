@@ -35,9 +35,10 @@ async function create() {
   if (!typed.value || !canCreate.value) return
   await run(async () => {
     const tag = await tags.create({ name: typed.value, color: nextColor(tags.all.map((t) => t.color)), projectId: null, groupName: null })
-    await tags.load()
+    // Picked before reloading: should that fail, trying again must not create a second one.
     selected.value = [...selected.value, tag.id]
     query.value = ''
+    await tags.load()
   })
 }
 </script>

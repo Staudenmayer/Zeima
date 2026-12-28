@@ -10,6 +10,7 @@ import AppHeader from './components/AppHeader.vue'
 import AppNav from './components/AppNav.vue'
 import RunningBar from './components/RunningBar.vue'
 import { openStart, sheets } from './composables/sheets'
+import { setupShowing } from './composables/openSheets'
 import { askForNotifications } from './composables/notificationPermission'
 import { useKeyboardInset } from './composables/useKeyboardInset'
 import { useIsTablet } from './composables/useLayout'
@@ -65,8 +66,8 @@ watch(
 
 <template>
   <div class="touch-ui t-shell" :class="{ 't-shell-tablet': tablet }">
-    <AppNav v-if="tablet" />
-    <div class="t-column">
+    <AppNav v-if="tablet" :inert="setupShowing || undefined" />
+    <div class="t-column" :inert="setupShowing || undefined">
       <AppHeader />
       <div class="relative min-h-0 flex-1">
         <main ref="scroller" class="t-main" :style="{ '--t-float': `${floatingHeight}px` }">

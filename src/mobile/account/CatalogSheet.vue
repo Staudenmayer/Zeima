@@ -31,6 +31,8 @@ const saving = ref(false)
 const nameMissing = ref(false)
 const nameError = computed(() => nameMissing.value && !name.value.trim())
 const confirming = ref(false)
+/** Created already, although reloading the list failed: saving again updates it. */
+let createdId: string | null = null
 
 const list = computed(() => ({ projects: projects.all, activities: activities.all, tags: tags.all })[props.kind])
 const archived = computed(() => {
@@ -45,6 +47,7 @@ watch(
     if (!on) return
     const item = props.item
     nameMissing.value = false
+    createdId = null
     name.value = item?.name ?? ''
     color.value = item?.color ?? nextColor(list.value.map((x) => x.color))
     alias.value = item && 'alias' in item ? (item.alias ?? '') : ''
@@ -55,12 +58,13 @@ watch(
 
 async function store(archive: boolean) {
   const base = { name: name.value.trim(), color: color.value }
+  const id = props.item?.id ?? createdId
   if (props.kind === 'activities') {
     const input = { ...base, archived: archive }
-    if (props.item) await activities.update(props.item.id, input)
-    const added = props.item ? null : await activities.create(input)
+    if (id) await activities.update(id, input)
+    else createdId = (await activities.create(input)).id
     await activities.load()
-    if (added) emit('created', added.id)
+    if (createdId) emit('created', createdId)
   } else if (props.kind === 'projects') {
     const old = props.item as Project | null
     const status = archive ? ('archived' as const) : old && old.status !== 'archived' ? old.status : ('active' as const)
@@ -72,13 +76,14 @@ async function store(archive: boolean) {
       alias: alias.value.trim() || null,
       status,
     }
-    if (old) await projects.update(old.id, input)
-    const added = old ? null : await projects.create(input)
+    if (id) await projects.update(id, input)
+    else createdId = (await projects.create(input)).id
     await projects.load()
-    if (added) emit('created', added.id)
+    if (createdId) emit('created', createdId)
   } else {
     const input = { ...base, projectId: projectId.value || null, groupName: (props.item as Tag | null)?.groupName ?? null }
-    await (props.item ? tags.update(props.item.id, input) : tags.create(input))
+    if (id) await tags.update(id, input)
+    else createdId = (await tags.create(input)).id
     await tags.load()
   }
 }

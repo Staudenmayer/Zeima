@@ -143,7 +143,7 @@ function addMeeting() {
 const thisWeek = computed(() => today.value >= range.value.from && today.value < range.value.to)
 const byDay = computed(() => scope.value === 'day' && tablet.value)
 const shift = (step: number) => (day.value = addDays(day.value, step * (byDay.value ? 1 : 7)))
-const title = computed(() => (byDay.value ? format.day(day.value) : `${format.shortDate(range.value.from)} – ${format.longDate(week.value[6].from)}`))
+const title = computed(() => (byDay.value ? format.day(day.value) : format.dateRange(range.value.from, week.value[6].from)))
 const sub = computed(() => {
   const number = t('touch.weekNumber', { n: isoWeek(toDateInput(week.value[3].from)).week })
   return `${number} · ${settings.formatDuration(totalMs(byDay.value ? dayRange(day.value) : range.value))}`

@@ -6,7 +6,7 @@ let status: AccountStatus
 let event: (e: { payload: { error?: CmdError } | null }) => void
 let visible: () => void
 
-vi.mock('vue-sonner', () => ({ toast: { error: (m: string) => toasted(m) } }))
+vi.mock('vue-sonner', () => ({ toast: { error: (m: string) => toasted(m), dismiss: () => {} } }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: async (_: string, f: typeof event) => ((event = f), () => {}) }))
 vi.mock('@/bindings', () => {
   const ok = async (data: unknown) => ({ status: 'ok', data })

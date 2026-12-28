@@ -58,6 +58,11 @@ export function createBackStack(history: HistoryLike, defer: (fn: () => void) =>
         schedule()
       }
     },
+    /** Closes every layer, before leaving the page: navigating first would be undone by their entries. */
+    closeAll() {
+      while (stack.length) stack.pop()!.close()
+      schedule()
+    },
     /** For `popstate`. */
     onPop(state: unknown) {
       if (going) {
