@@ -509,6 +509,7 @@ server/
 | Client | Type | Purpose |
 |---|---|---|
 | `zeima-desktop` | public, Auth Code + PKCE | Desktop login in the system browser. Redirect via loopback `http://127.0.0.1:<port>/callback` (RFC 8252), with `time://auth/callback` (tauri deep-link) as fallback. Scopes `openid profile email offline_access` so users stay signed in for weeks; sessions can be revoked in Keycloak. |
+| `zeima-mobile` | public, Auth Code + PKCE (S256 required) | Android and iOS login in the system browser. The only redirect is the private-use scheme `com.zeima.zeima:/oauth/callback` (RFC 8252, exact match), no post logout redirect. Same scopes and mappers as `zeima-desktop`; a separate client so it can be disabled on its own. The server names it as `mobileClientId` in discovery only while `ALLOWED_CLIENTS` contains it. |
 | `zeima-api` | confidential, bearer-only (audience) | Audience mapper adds `aud: zeima-api` to desktop tokens |
 | `zeima-api-admin` | confidential, service account | API → Keycloak Admin REST API (manage users, groups, orgs, invitations). Only scoped `realm-management` roles: `manage-users`, `view-users`, `query-groups`, `manage-organizations`, `manage-identity-providers`. The company directory (LDAP/AD) additionally needs `manage-realm`, which is **not** given by default. |
 | `zeima-swagger` | public, PKCE | Swagger UI "Authorize" (dev/staging; optional in prod) |

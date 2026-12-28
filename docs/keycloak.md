@@ -1,7 +1,8 @@
 # Keycloak: realm and theme
 
 The realm lives in `deploy/keycloak/realm-zeima.json` (realm `zeima`, clients
-`zeima-desktop`, `zeima-api`, `zeima-api-admin`, `zeima-swagger`, `zeima-web`).
+`zeima-desktop`, `zeima-mobile`, `zeima-api`, `zeima-api-admin`, `zeima-swagger`,
+`zeima-web`).
 Values that differ per installation are `${NAME:default}` placeholders that
 Keycloak fills from its environment when it imports the file (SMTP, URLs,
 the admin client secret; see `deploy/docker-compose.yml`).
@@ -13,6 +14,15 @@ running installation with `deploy/keycloak/apply.sh`, which runs
 [keycloak-config-cli](https://github.com/adorsys/keycloak-config-cli). Run it
 with the same `ZEIMA_*` values the Keycloak container has. CI does this against
 the self-hosted stack and then signs in (job `selfhosted`).
+
+## App clients
+
+The desktop app signs in as `zeima-desktop` (loopback redirect), the Android and
+iOS apps as `zeima-mobile` (redirect `com.zeima.zeima:/oauth/callback`, nothing
+else). Both are public clients with PKCE, and the API accepts only the clients in
+its `ALLOWED_CLIENTS` (default `zeima-desktop,zeima-mobile`). To keep the mobile
+apps out, remove `zeima-mobile` from that list (discovery then stops naming it),
+or disable the client in Keycloak.
 
 ## Theme
 

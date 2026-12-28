@@ -306,6 +306,10 @@
                       "type": "string",
                       "description": "Public OAuth client the desktop app signs in with"
                     },
+                    "mobileClientId": {
+                      "type": "string",
+                      "description": "Public OAuth client the Android and iOS apps sign in with; absent when this server does not accept it"
+                    },
                     "apiVersions": {
                       "type": "array",
                       "items": {

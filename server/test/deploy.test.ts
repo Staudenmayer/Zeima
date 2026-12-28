@@ -24,6 +24,29 @@ describe('the realm placeholders', () => {
   })
 })
 
+describe('the realm\'s app clients', () => {
+  const clients = (JSON.parse(realm) as { clients: Record<string, any>[] }).clients
+  const client = (id: string) => clients.find((c) => c.clientId === id)!
+  const desktop = client('zeima-desktop')
+  const mobile = client('zeima-mobile')
+
+  it('give the mobile app exactly one redirect, PKCE, and no post logout redirect', () => {
+    expect(mobile.publicClient).toBe(true)
+    expect(mobile.redirectUris).toEqual(['com.zeima.zeima:/oauth/callback'])
+    expect(mobile.attributes['pkce.code.challenge.method']).toBe('S256')
+    expect(mobile.attributes['post.logout.redirect.uris']).toBe('-')
+  })
+
+  it('give the mobile app the same flows, scopes and mappers as the desktop app', () => {
+    const shared = ({ clientId, name, description, redirectUris, attributes, ...rest }: Record<string, any>) => ({
+      ...rest,
+      attributes: { ...attributes, 'post.logout.redirect.uris': undefined },
+    })
+    expect(shared(mobile)).toEqual(shared(desktop))
+    expect(desktop.redirectUris).toEqual(['http://127.0.0.1', 'http://127.0.0.1/callback'])
+  })
+})
+
 describe.skipIf(!haveHelm)('the Helm chart', () => {
   const render = (sets: string[] = [], strings: string[] = []) =>
     execFileSync(
