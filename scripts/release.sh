@@ -37,6 +37,7 @@ if [[ -z "$version" ]]; then
   exit 1
 fi
 tag="v$version"
+node scripts/version.mjs android-code "$version" >/dev/null || exit 1 # the version must have a place in Android's order
 
 # ------------------------------------------------------------------- helpers
 problems=0
@@ -117,6 +118,7 @@ else
     if "$@" >/tmp/zeima-release-check.log 2>&1; then ok "$name"; else bad "$name (output: tail /tmp/zeima-release-check.log)"; tail -n 15 /tmp/zeima-release-check.log >&2; fi
   }
   run_check "versions agree" node scripts/version.mjs check
+  run_check "version script" node --test scripts/version.test.mjs
   run_check "rust: cargo fmt" cargo fmt --all --check
   run_check "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
   run_check "rust: tests" cargo test --workspace --all-features

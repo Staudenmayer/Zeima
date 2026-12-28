@@ -1,5 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "version": "1.0.0-alpha.10",
   "app": {
     "windows": [
       {
@@ -10,7 +11,8 @@
   },
   "bundle": {
     "android": {
-      "minSdkVersion": 26
+      "minSdkVersion": 26,
+      "versionCode": 100001010
     }
   },
   "plugins": {
