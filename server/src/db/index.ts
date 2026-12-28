@@ -11,6 +11,7 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import postgres from 'postgres'
 import type { AuthUser } from '../plugins/auth.ts'
 import * as schema from './schema.ts'
+import { seedMissingAbsenceTypes } from '../sync/absence-types.ts'
 
 export { schema }
 export type Db = PostgresJsDatabase<typeof schema>
@@ -73,6 +74,8 @@ export async function migrateDb(db: Db) {
     await tx.execute(sql`select pg_advisory_xact_lock(${MIGRATION_LOCK})`)
     await migrate(db, { migrationsFolder: MIGRATIONS })
   })
+  // Data every installation needs that SQL migrations do not make: skipped where it was done.
+  await seedMissingAbsenceTypes(db)
 }
 
 /** How long a request's transaction may sit idle before PostgreSQL ends it. */

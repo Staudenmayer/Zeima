@@ -10,6 +10,7 @@ import type { KeycloakAdmin } from '../../keycloak/admin.ts'
 import { isLockTimeout, lockOrgWorkspaces, lockRows, lockXact } from '../../db/locks.ts'
 import { HttpProblem } from '../../plugins/errors.ts'
 import { covers } from '../../plugins/permissions.ts'
+import { ABSENCE_TYPES_SEEDED, seedAbsenceTypes } from '../../sync/absence-types.ts'
 import { forgetMembership, permissionsOfRole, roleOf } from './roles.ts'
 
 export interface MemberRow {
@@ -63,7 +64,10 @@ export async function lockJob(tx: Db, orgId: string, jobId: string): Promise<boo
   return found.length > 0
 }
 
-/** The workspace the organization's shared data lives in (one per organization). Throws `OrganizationGone`. */
+/**
+ * The workspace the organization's shared data lives in (one per organization), with its built-in absence types.
+ * Throws `OrganizationGone`.
+ */
 export async function ensureOrgWorkspace(db: Db, orgId: string, name: string): Promise<string> {
   const now = Date.now()
   // Inserted from the organization's row, under a share lock: a deletion under way is waited for, and then nothing is
@@ -73,8 +77,10 @@ export async function ensureOrgWorkspace(db: Db, orgId: string, name: string): P
     select ${randomUUID()}::uuid, 'org', id, ${name}, ${now}::bigint, ${now}::bigint, ${`${String(now).padStart(15, '0')}-000000-server`}, id
     from organization where id = ${orgId} for key share
     on conflict do nothing`)
-  const [row] = await db.select({ id: schema.workspace.id }).from(schema.workspace).where(and(eq(schema.workspace.orgId, orgId), eq(schema.workspace.kind, 'org')))
+  const [row] = await db.select({ id: schema.workspace.id, settings: schema.workspace.settings }).from(schema.workspace).where(and(eq(schema.workspace.orgId, orgId), eq(schema.workspace.kind, 'org')))
   if (!row) throw new OrganizationGone()
+  // Looked at here first, so the usual call takes no lock.
+  if (!(row.settings as Record<string, unknown>)[ABSENCE_TYPES_SEEDED]) await seedAbsenceTypes(db, row.id)
   return row.id
 }
 

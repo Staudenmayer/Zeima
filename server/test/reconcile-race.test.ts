@@ -42,7 +42,7 @@ describe.skipIf(!(await reachable()))('a member who joins while the organization
     expect(result.rejectedMembers).toBe(1)
     const members = (await db.db.select().from(schema.kcOrgMember).where(eq(schema.kcOrgMember.orgId, org))).map((m) => m.userId).sort()
     expect(members).toEqual([owner, stay, joiner].sort())
-    const sync = (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).map((r) => (r.fields as { userId: { v: string } }).userId.v)
+    const sync = (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).filter((r) => r.tableName !== 'absence_type').map((r) => (r.fields as { userId: { v: string } }).userId.v)
     expect(sync.sort()).toEqual([leaver, joiner].sort())
   })
 })
