@@ -1,6 +1,13 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// On mobile the library is the app (`mobile_entry_point`); this binary is unused.
+#[cfg(mobile)]
+fn main() {
+    zeima_lib::run()
+}
+
+#[cfg(desktop)]
 fn main() {
     // `zeima --mcp-stdio`: the byte bridge an AI client starts. Before anything Tauri/WebKit is touched, and it
     // never prints to stdout (that is the MCP stream).

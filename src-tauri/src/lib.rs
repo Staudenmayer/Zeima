@@ -1,6 +1,13 @@
 mod account;
+// The activity watcher does not run on mobile (see `run`).
+#[cfg_attr(mobile, allow(dead_code))]
 mod activity;
+#[cfg(desktop)]
 mod addon_secrets;
+#[cfg(desktop)]
+mod addons;
+#[cfg(mobile)]
+#[path = "mobile/addons.rs"]
 mod addons;
 mod approvals;
 mod background;
@@ -8,55 +15,97 @@ mod backup;
 mod billing;
 mod budget;
 mod commands;
+#[cfg(desktop)]
+mod commands_addons;
+#[cfg(mobile)]
+#[path = "mobile/commands_addons.rs"]
 mod commands_addons;
 mod commands_import;
+#[cfg(desktop)]
+mod commands_mcp;
+#[cfg(mobile)]
+#[path = "mobile/commands_mcp.rs"]
 mod commands_mcp;
 mod commands_report;
 mod commands_work;
 mod events;
 mod extras;
+mod http;
+#[cfg_attr(mobile, allow(dead_code))]
 mod instance;
 mod license;
+#[cfg(desktop)]
+mod mcp;
+#[cfg(mobile)]
+#[path = "mobile/mcp.rs"]
 mod mcp;
 mod meeting_follow;
 mod meeting_prompt;
+// Without the add-on host only the account uses it.
+#[cfg_attr(mobile, allow(dead_code))]
 mod oauth;
 mod org;
+#[cfg_attr(mobile, allow(dead_code))]
 mod os;
 mod presence;
+#[cfg(desktop)]
+mod registry;
+#[cfg(mobile)]
+#[path = "mobile/registry.rs"]
 mod registry;
 mod secrets;
 mod settings;
+#[cfg(desktop)]
 mod shortcuts;
+#[cfg(mobile)]
+#[path = "mobile/sign_in.rs"]
+mod sign_in;
 mod state;
 mod sync;
+#[cfg(desktop)]
+mod tray;
+#[cfg(mobile)]
+#[path = "mobile/tray.rs"]
 mod tray;
 mod trust;
+#[cfg(desktop)]
 mod updates;
+#[cfg(mobile)]
+#[path = "mobile/updates.rs"]
+mod updates;
+#[cfg(desktop)]
+mod windows;
+#[cfg(mobile)]
+#[path = "mobile/windows.rs"]
 mod windows;
 mod workspaces;
 
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
+#[cfg(desktop)]
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(desktop)]
 use tauri_plugin_window_state::StateFlags;
 use zeima_core::clock::SystemClock;
 use zeima_core::Core;
 
 use crate::state::AppState;
 
+#[cfg(desktop)]
 pub use mcp::bridge::mcp_bridge_main;
 
+#[cfg(desktop)]
 /// Passed by autostart so the app starts in the tray without a window.
 const MINIMIZED_ARG: &str = "--minimized";
 
+#[cfg(desktop)]
 /// The arguments of a second start (first is the executable) ask for no window.
 fn second_start_is_minimized(args: &[String]) -> bool {
     args.iter().skip(1).any(|a| a == MINIMIZED_ARG)
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod second_start_tests {
     use super::second_start_is_minimized;
 
@@ -277,8 +326,10 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         ])
 }
 
+#[cfg(desktop)]
 const BINDINGS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/bindings.ts");
 
+#[cfg(desktop)]
 fn export_bindings(builder: &tauri_specta::Builder<tauri::Wry>) {
     builder
         .export(
@@ -288,12 +339,9 @@ fn export_bindings(builder: &tauri_specta::Builder<tauri::Wry>) {
         .expect("failed to export typescript bindings");
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let builder = specta_builder();
-    #[cfg(debug_assertions)]
-    export_bindings(&builder);
-
+/// The builder with the plugins only this kind of device has.
+#[cfg(desktop)]
+fn platform_builder() -> tauri::Builder<tauri::Wry> {
     let mut app_builder = tauri::Builder::default();
     // A test instance (ZEIMA_DATA_DIR) neither stops others nor is stopped.
     if !instance::is_secondary() {
@@ -320,16 +368,76 @@ pub fn run() {
                 .build(),
         )
         .plugin(shortcuts::plugin())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+}
+
+#[cfg(mobile)]
+fn platform_builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        // Rust deals with the addresses. The page has no `deep-link:*` permission, but the plugin also sends each
+        // one as an event, which the page may listen to (`core:event:allow-listen`), so it does see the
+        // sign-in's answer; the code in it is useless without the verifier, which only Rust has.
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(own_pages_only())
+        .manage(sign_in::SignIn::default())
+}
+
+/// The webview shows the app's own pages only: nothing else takes its place.
+#[cfg(mobile)]
+fn own_pages_only() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    use tauri::Manager;
+
+    tauri::plugin::Builder::new("own-pages-only")
+        .on_navigation(|webview, url| {
+            let config = webview.app_handle().config();
+            let https = config.app.windows.iter().any(|w| w.use_https_scheme);
+            let dev = config.build.dev_url.as_ref().filter(|_| cfg!(debug_assertions));
+            trust::is_own_page(url, cfg!(target_os = "android"), https, dev)
+        })
+        .build()
+}
+
+/// Tray, window behaviour and the add-on registry.
+#[cfg(desktop)]
+fn desktop_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    tray::create(app.handle())?;
+    if let (Some(label), Some(window)) = (instance::label(), app.get_webview_window("main")) {
+        let _ = window.set_title(&format!("Zeima ({label})"));
+    }
+    windows::hide_main_on_close(app.handle());
+    if !std::env::args().any(|a| a == MINIMIZED_ARG) {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move { windows::show_main(&handle, None).await });
+    }
+    registry::spawn(app.handle().clone());
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = specta_builder();
+    #[cfg(all(debug_assertions, desktop))]
+    export_bindings(&builder);
+
+    platform_builder()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            // Before anything makes a request.
+            #[cfg(target_os = "android")]
+            http::init_platform_verifier()?;
             builder.mount_events(app);
 
             let data_dir = instance::data_dir(app.handle())?;
             zeima_core::fsperm::private_dir(&data_dir)?;
+            // Keychain items outlive an uninstall on iOS: a new install does not take over the old session.
+            #[cfg(target_os = "ios")]
+            if !data_dir.join("zeima.db").exists() {
+                sign_in::forget_leftover_session();
+            }
             let core = tauri::async_runtime::block_on(Core::open(
                 &data_dir.join("zeima.db"),
                 Arc::new(SystemClock),
@@ -338,6 +446,7 @@ pub fn run() {
             // Before anything computes days: zone and week start from the settings.
             tauri::async_runtime::block_on(settings::apply_regional(&core, &settings));
             let work_settings = tauri::async_runtime::block_on(core.work_settings())?;
+            #[cfg(desktop)]
             if let Err(err) = shortcuts::apply(app.handle(), &settings) {
                 eprintln!("shortcuts not registered: {err}");
             }
@@ -349,36 +458,51 @@ pub fn run() {
             });
             app.manage(activity::Activity::default());
             app.manage(addons::Addons::default());
-            addons::start(app.handle());
-            mcp::start(app.handle())?;
+            #[cfg(mobile)]
+            sign_in::setup(app.handle());
+            #[cfg(desktop)]
+            {
+                addons::start(app.handle());
+                mcp::start(app.handle())?;
+            }
             workspaces::restore(app.handle());
-
-            tray::create(app.handle())?;
-            if let (Some(label), Some(window)) = (instance::label(), app.get_webview_window("main")) {
-                let _ = window.set_title(&format!("Zeima ({label})"));
-            }
-            windows::hide_main_on_close(app.handle());
-            if !std::env::args().any(|a| a == MINIMIZED_ARG) {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move { windows::show_main(&handle, None).await });
-            }
-            registry::spawn(app.handle().clone());
+            #[cfg(desktop)]
+            desktop_setup(app)?;
             extras::spawn(app.handle().clone());
             background::spawn(app.handle().clone());
             sync::spawn_listener(app.handle().clone());
             sync::spawn_push_watcher(app.handle().clone());
             presence::spawn(app.handle().clone());
             meeting_follow::spawn(app.handle().clone());
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { activity::on_startup(&handle).await });
+            // On mobile the system suspends and ends the app at will: a timer just keeps running from
+            // its stored start, so neither the "forgotten timer" check nor the idle watcher may pause it.
+            #[cfg(desktop)]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move { activity::on_startup(&handle).await });
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { backup::on_startup(&handle).await });
+            #[cfg(desktop)]
             activity::spawn(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            #[cfg(mobile)]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                sign_in::opened(app, urls.iter().map(ToString::to_string));
+            }
+            // Back in the foreground: the app was suspended, so show and sync what is true now.
+            #[cfg(mobile)]
+            if let tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resumed,
+                ..
+            } = &event
+            {
+                background::resume(app);
+            }
             // Quitting (the tray's Quit) first sends what is still unsent.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 if sync::before_exit(app, code.unwrap_or(0)) {
@@ -388,7 +512,7 @@ pub fn run() {
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     /// `cargo test` keeps `src/bindings.ts` up to date without starting the
     /// app; CI fails if the committed file differs.

@@ -4,6 +4,7 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, Manager, State};
+#[cfg(desktop)]
 use tauri_plugin_autostart::ManagerExt;
 use tauri_specta::Event;
 use zeima_core::locale::RegionalFormats;
@@ -17,10 +18,12 @@ use zeima_core::summary::{Range, Summary};
 use crate::activity::Activity;
 use crate::events::{DataChanged, DataKind, PromptsChanged, TimerChanged};
 use crate::settings::{self, AppSettings};
+#[cfg(desktop)]
+use crate::shortcuts;
 use crate::state::AppState;
-use crate::{budget, shortcuts, tray, windows};
+use crate::{budget, tray, windows};
 
-#[derive(Debug, Serialize, Type)]
+#[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CmdError {
     /// Stable code: not_found, validation, conflict, database, …
@@ -55,6 +58,12 @@ impl CmdError {
             message: message.to_string(),
             field: None,
         }
+    }
+
+    /// The answer of a desktop-only command on a phone or tablet.
+    #[cfg(mobile)]
+    pub fn unavailable() -> Self {
+        Self::other("unavailable", "not available on this device")
     }
 }
 
@@ -539,6 +548,7 @@ pub async fn timer_resume(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 }
 
 /// Pauses a running timer or resumes a paused one; does nothing when idle.
+#[cfg_attr(mobile, allow(dead_code))]
 pub async fn toggle_pause(app: &AppHandle) -> zeima_core::Result<()> {
     let state = app.state::<AppState>();
     match state.data().timer_state().await? {
@@ -564,21 +574,11 @@ pub async fn settings_get(state: State<'_, AppState>) -> CmdResult<AppSettings> 
     Ok(state.settings())
 }
 
-/// Validates and applies shortcuts and autostart before saving, so an
-/// invalid shortcut never gets stored.
-#[tauri::command]
-#[specta::specta]
-pub async fn settings_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> CmdResult<AppSettings> {
-    let previous = state.settings();
-    if let Some(tz) = &settings.timezone {
-        zeima_core::model::validate_tz(tz).map_err(CmdError::from)?;
-    }
-    if let Err(message) = shortcuts::apply(&app, &settings) {
-        let _ = shortcuts::apply(&app, &previous);
+/// Global shortcuts and autostart.
+#[cfg(desktop)]
+fn apply_to_system(app: &AppHandle, settings: &AppSettings, previous: &AppSettings) -> CmdResult<()> {
+    if let Err(message) = shortcuts::apply(app, settings) {
+        let _ = shortcuts::apply(app, previous);
         return Err(CmdError {
             code: "validation".into(),
             message,
@@ -595,7 +595,26 @@ pub async fn settings_set(
         };
         result.map_err(|e| CmdError::other("autostart", e))?;
     }
+    Ok(())
+}
 
+/// Validates and applies shortcuts and autostart before saving, so an
+/// invalid shortcut never gets stored.
+#[tauri::command]
+#[specta::specta]
+pub async fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> CmdResult<AppSettings> {
+    let previous = state.settings();
+    if let Some(tz) = &settings.timezone {
+        zeima_core::model::validate_tz(tz).map_err(CmdError::from)?;
+    }
+    #[cfg(desktop)]
+    apply_to_system(&app, &settings, &previous)?;
+    #[cfg(mobile)]
+    let _ = previous;
     settings::save(&state.core, &settings).await?;
     // The settings that follow the user to other devices.
     state
@@ -636,20 +655,42 @@ pub async fn window_show_main(app: AppHandle, route: Option<String>) -> CmdResul
 #[tauri::command]
 #[specta::specta]
 pub async fn window_print(window: tauri::WebviewWindow) -> CmdResult<()> {
-    window.print().map_err(|e| CmdError::other("print", e))
+    #[cfg(desktop)]
+    return window.print().map_err(|e| CmdError::other("print", e));
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Err(CmdError::unavailable())
+    }
 }
 
 /// Opens the quick-switch palette (e.g. to pick an activity from a prompt).
 #[tauri::command]
 #[specta::specta]
 pub async fn quickswitch_show(app: AppHandle) -> CmdResult<()> {
-    windows::show_quickswitch(&app);
-    Ok(())
+    #[cfg(desktop)]
+    {
+        windows::show_quickswitch(&app);
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(CmdError::unavailable())
+    }
 }
 
 #[tauri::command]
 #[specta::specta]
 pub async fn quickswitch_hide(app: AppHandle) -> CmdResult<()> {
-    windows::hide_quickswitch(&app);
-    Ok(())
+    #[cfg(desktop)]
+    {
+        windows::hide_quickswitch(&app);
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(CmdError::unavailable())
+    }
 }

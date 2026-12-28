@@ -1,13 +1,16 @@
 //! Cost centers, reports, exports and backups.
 
 use std::collections::HashMap;
+#[cfg(desktop)]
 use std::path::PathBuf;
 
 use chrono::Datelike;
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::{AppHandle, Manager, State};
+#[cfg(desktop)]
+use tauri::Manager;
+use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use zeima_core::export::{days_table, entries_table, summary_table, to_csv, Cell, Lookup, Table};
 use zeima_core::model::{CostCenter, CostCenterAssignment, CostCenterAssignmentInput, CostCenterInput};
@@ -118,7 +121,55 @@ pub enum ExportFormat {
     CsvDays,
 }
 
+/// Asks where to save and writes there; returns the place, or `None` when cancelled.
+#[cfg(desktop)]
+pub(crate) async fn save_as(
+    app: &AppHandle,
+    file_name: &str,
+    filter: (&str, &str),
+    bytes: &[u8],
+) -> CmdResult<Option<String>> {
+    let Some(path) = ask_save_path(app, file_name, filter).await else {
+        return Ok(None);
+    };
+    write_file(&path, bytes)?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// As on desktop, but the dialog answers with a `content://` address, which only the fs plugin opens.
+#[cfg(mobile)]
+pub(crate) async fn save_as(
+    app: &AppHandle,
+    file_name: &str,
+    filter: (&str, &str),
+    bytes: &[u8],
+) -> CmdResult<Option<String>> {
+    use std::io::Write;
+    use tauri_plugin_fs::FsExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name(file_name)
+        .add_filter(filter.0, &[filter.1])
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let mut options = tauri_plugin_fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let shown = path.to_string();
+    app.fs()
+        .open(path, options)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| CmdError::other("io", e))?;
+    Ok(Some(shown))
+}
+
 /// Asks where to save; `None` when the user cancels.
+#[cfg(desktop)]
 pub(crate) async fn ask_save_path(app: &AppHandle, file_name: &str, filter: (&str, &str)) -> Option<PathBuf> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app
@@ -135,6 +186,7 @@ pub(crate) async fn ask_save_path(app: &AppHandle, file_name: &str, filter: (&st
     rx.await.ok().flatten().and_then(|p| p.into_path().ok())
 }
 
+#[cfg(desktop)]
 pub(crate) fn write_file(path: &PathBuf, bytes: &[u8]) -> CmdResult<()> {
     std::fs::write(path, bytes).map_err(|e| CmdError::other("io", e))
 }
@@ -202,11 +254,7 @@ pub async fn report_export(
                 .into_bytes(),
         ),
     };
-    let Some(path) = ask_save_path(&app, &format!("{file_stem}.{ext}"), (filter, ext)).await else {
-        return Ok(None);
-    };
-    write_file(&path, &bytes)?;
-    Ok(Some(path.display().to_string()))
+    save_as(&app, &format!("{file_stem}.{ext}"), (filter, ext), &bytes).await
 }
 
 fn to_xlsx(tables: &[Table], date_format: &str) -> CmdResult<Vec<u8>> {
@@ -256,11 +304,7 @@ pub async fn data_export_json(app: AppHandle, state: State<'_, AppState>) -> Cmd
     let json = state.core.export_json().await?;
     let bytes = serde_json::to_vec_pretty(&json).map_err(|e| CmdError::other("json", e))?;
     let name = format!("time-export-{}.json", state.core.today()?);
-    let Some(path) = ask_save_path(&app, &name, ("JSON", "json")).await else {
-        return Ok(None);
-    };
-    write_file(&path, &bytes)?;
-    Ok(Some(path.display().to_string()))
+    save_as(&app, &name, ("JSON", "json"), &bytes).await
 }
 
 // --------------------------------------------------------------------------
@@ -297,9 +341,18 @@ pub async fn backup_now(app: AppHandle) -> CmdResult<BackupInfo> {
 #[tauri::command]
 #[specta::specta]
 pub async fn backup_open_dir(app: AppHandle) -> CmdResult<()> {
-    use tauri_plugin_opener::OpenerExt;
-    let dir = backup::dir(&app).map_err(|e| CmdError::other("io", e))?;
-    app.opener()
-        .open_path(dir.display().to_string(), None::<&str>)
-        .map_err(|e| CmdError::other("opener", e))
+    // The app's private folder cannot be opened by another app.
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(CmdError::unavailable())
+    }
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let dir = backup::dir(&app).map_err(|e| CmdError::other("io", e))?;
+        app.opener()
+            .open_path(dir.display().to_string(), None::<&str>)
+            .map_err(|e| CmdError::other("opener", e))
+    }
 }

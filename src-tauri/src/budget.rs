@@ -7,7 +7,12 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::state::AppState;
-use crate::tray::format_elapsed;
+
+/// `h:mm`, e.g. `0:05` or `12:30`.
+pub fn format_elapsed(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    format!("{}:{:02}", minutes / 60, minutes % 60)
+}
 
 /// `local_meta` key: project id → `"<period start>|<level>"` last notified.
 const META_KEY: &str = "budget_notified";

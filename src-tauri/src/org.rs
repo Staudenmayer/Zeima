@@ -177,11 +177,7 @@ pub(crate) fn call(
     token: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = crate::http::bearer_agent(HTTP_TIMEOUT);
     let auth = format!("Bearer {token}");
     let json = |b: Option<&str>| b.unwrap_or("{}").to_string();
     let mut response = match method {
@@ -275,6 +271,15 @@ pub async fn org_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_phone_keeps_the_token_off_plain_http_and_redirects() {
+        for method in ["GET", "DELETE", "POST", "PUT", "PATCH"] {
+            crate::http::tests::check_bearer_call(|url| {
+                super::call(method, url, "t", None).is_ok_and(|(status, _)| status == 200)
+            });
+        }
+    }
+
     use super::{allowed, confirmation};
 
     #[test]

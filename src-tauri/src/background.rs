@@ -23,6 +23,9 @@ const BACKUP_EVERY: u32 = 120;
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(INTERVAL);
+        // A suspended app must not replay every tick it missed.
+        #[cfg(mobile)]
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks: u32 = 0;
         loop {
             ticker.tick().await;
@@ -71,7 +74,29 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
+/// The app is in the foreground again after being suspended: days may have ended, the zone may have
+/// changed and other devices may have written. Elapsed time comes from the stored start, so reloading
+/// is all the timer needs.
+#[cfg(mobile)]
+pub fn resume(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Too early right after start, before setup has finished.
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        crate::settings::apply_regional(&state.core, &state.settings()).await;
+        close_days(&app).await;
+        let kinds = [DataKind::Entry, DataKind::Work, DataKind::Away];
+        crate::commands::changed(&app, &kinds).await;
+        if let Err(err) = crate::sync::run(&app).await {
+            eprintln!("sync failed: {err}");
+        }
+    });
+}
+
 /// The main window got the focus: addons that ask for it sync now.
+#[cfg(desktop)]
 pub fn focus_sync(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

@@ -804,19 +804,25 @@ pub async fn meeting_export_ics(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<Option<String>> {
+    #[cfg(desktop)]
     use tauri_plugin_dialog::DialogExt;
     let ics = state.data().meeting_ics(&id).await?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .add_filter("iCalendar", &["ics"])
-        .set_file_name("meeting.ics")
-        .save_file(move |path| {
-            let _ = tx.send(path);
-        });
-    let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
-        return Ok(None);
-    };
-    std::fs::write(&path, ics).map_err(|e| CmdError::other("io", e))?;
-    Ok(Some(path.display().to_string()))
+    #[cfg(mobile)]
+    return crate::commands_report::save_as(&app, "meeting.ics", ("iCalendar", "ics"), ics.as_bytes()).await;
+    #[cfg(desktop)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .file()
+            .add_filter("iCalendar", &["ics"])
+            .set_file_name("meeting.ics")
+            .save_file(move |path| {
+                let _ = tx.send(path);
+            });
+        let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        std::fs::write(&path, ics).map_err(|e| CmdError::other("io", e))?;
+        Ok(Some(path.display().to_string()))
+    }
 }

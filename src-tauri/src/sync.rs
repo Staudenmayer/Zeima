@@ -87,11 +87,7 @@ fn lock_async() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn get_json(url: &str, token: &str) -> Result<serde_json::Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = crate::http::bearer_agent(HTTP_TIMEOUT);
     let mut response = agent
         .get(url)
         .header("Authorization", &format!("Bearer {token}"))
@@ -129,11 +125,7 @@ impl From<HttpFailure> for String {
 }
 
 fn post_json(url: &str, token: &str, body: &serde_json::Value) -> Result<serde_json::Value, HttpFailure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = crate::http::bearer_agent(HTTP_TIMEOUT);
     let mut response = agent
         .post(url)
         .header("Authorization", &format!("Bearer {token}"))
@@ -969,9 +961,7 @@ async fn listen_once(app: &AppHandle) -> Result<(), String> {
             .parse()
             .map_err(|_| "invalid token".to_string())?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (mut socket, _) = crate::http::connect_websocket(request).await?;
     // Connected, with a fresh token: catch up on whatever happened while this
     // device was not listening (the start, a restored or refreshed sign-in, a
     // dropped connection). A failed run shows in the sync status.
@@ -1073,6 +1063,7 @@ static LISTENER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Right after a sign-in: syncs now and lets the "changes available" channel
 /// connect without waiting out its pause.
+#[cfg_attr(mobile, allow(dead_code))]
 pub fn after_sign_in(app: &AppHandle) {
     LISTENER_WAKE.notify_one();
     let app = app.clone();
@@ -1127,6 +1118,13 @@ pub fn spawn_push_watcher(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_phone_keeps_the_token_off_plain_http_and_redirects() {
+        let body = serde_json::json!({});
+        crate::http::tests::check_bearer_call(|url| super::get_json(url, "t").is_ok());
+        crate::http::tests::check_bearer_call(|url| super::post_json(url, "t", &body).is_ok());
+    }
+
     use super::*;
 
     #[test]

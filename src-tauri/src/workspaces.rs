@@ -95,6 +95,7 @@ pub async fn cores_of(personal: &Arc<Core>) -> Vec<Arc<Core>> {
 /// The organizations' workspaces whose data belongs to the signed-in account `identity`
 /// (`<issuer origin>|<user id>`): the app acts in them as that user and they were listed for that very sign-in.
 /// What add-ons may be given; [`cores_of`] is the app's own view, which outlives a sign-out.
+#[cfg_attr(mobile, allow(dead_code))]
 pub async fn identity_cores(personal: &Arc<Core>, identity: &str) -> Vec<Arc<Core>> {
     let Some((_, user)) = identity.split_once('|') else {
         return Vec::new();
@@ -145,6 +146,7 @@ pub async fn stop_other_timers(state: &AppState) -> zeima_core::Result<bool> {
 }
 
 /// Like [`stop_other_timers`] for a timer started in `keep`, which need not be the active workspace.
+#[cfg_attr(mobile, allow(dead_code))]
 pub async fn stop_other_timers_of(state: &AppState, keep: &Core) -> zeima_core::Result<bool> {
     stop_timers_but(state, &keep.ctx().workspace_id).await
 }
