@@ -110,6 +110,10 @@ bun run --cwd server dev                 # API server
 bun run --cwd server test                # server tests
 ```
 
+Shortcuts: `bun run dev:desktop` runs the desktop app; `bun run dev:android` runs it
+on a connected device or starts an emulator (see `scripts/android-dev.sh`).
+`bun run dev:android:tablet` runs it on a tablet emulator instead (not both at once).
+
 `src/bindings.ts` is generated from Rust; do not edit it.
 
 The server tests that run the core as WebAssembly need it built first with
