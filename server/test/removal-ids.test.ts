@@ -267,6 +267,7 @@ describe.skipIf(!(await reachable()))('organizations: removal, rejoin, row ids, 
       return writing
     }
     const dropOrg = (o: O) => async (tx: Db) => {
+      await tx.execute(sql`delete from sync_row where workspace_id in (select id from workspace where org_id = ${o.org})`)
       await tx.execute(sql`delete from workspace where org_id = ${o.org}`)
       await tx.delete(schema.organization).where(eq(schema.organization.id, o.org))
     }

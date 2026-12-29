@@ -353,7 +353,7 @@ describe.skipIf(!(await reachable()))('sync under concurrency', () => {
         expect(removed.statusCode, removed.body).toBe(204)
         for (const r of results) expect([200, 403, 503], r.body).toContain(r.statusCode)
         // Their times stay for auditing: one row per push that was accepted before the removal.
-        expect((await db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, o.ws))).length).toBe(results.filter((r) => r.statusCode === 200).length)
+        expect((await db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, o.ws))).filter((r) => r.tableName !== 'absence_type').length).toBe(results.filter((r) => r.statusCode === 200).length)
         await expectUsageExact()
         expect((await push(app, o.memberHeaders, o.ws, [upsert(randomUUID(), 99, { userId: o.member, startAt: 1, endAt: 2 }, 'time_entry')])).statusCode).toBeOneOf([403, 404])
       }
@@ -429,7 +429,7 @@ describe.skipIf(!(await reachable()))('sync under concurrency', () => {
       }
       expect((await pushed).statusCode).toBe(200)
       expect((await removal).statusCode).toBe(204)
-      expect((await db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, o.ws))).length).toBe(1)
+      expect((await db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, o.ws))).filter((r) => r.tableName !== 'absence_type').length).toBe(1)
     }, 30_000)
 
     it('is deleted while a check with a leaver and a turned-away newcomer waits, without a deadlock', async () => {

@@ -27,6 +27,9 @@ are marked as pre-releases.
 By hand (what the script does): `node scripts/version.mjs set 1.2.3`,
 `git commit -am "chore: release 1.2.3"`, `git tag v1.2.3 && git push --follow-tags`.
 
+A pre-release suffix must be `alpha.N`, `beta.N` or `rc.N`: the script also sets
+the Android version (below) and refuses other suffixes.
+
 ## The auto-updater
 
 The app checks `latest.json` of the newest release (endpoint in
@@ -68,6 +71,48 @@ time (raw Ed25519 public keys, base64url, comma-separated); debug builds also
 trust the public development key. A release build with no key cannot verify
 plans, so it behaves as Free. Set it as a repository variable and pass it to
 the build step (see `server/README.md`, "Plans and sync").
+
+## Android
+
+The release workflow does not build Android; the APK is built by hand.
+
+`versionName` is the app version. `versionCode` must rise with every release,
+pre-releases included, so `version.mjs set` writes both into
+`src-tauri/tauri.android.conf.json` (the Tauri CLI passes them to Gradle through
+`gen/android/app/tauri.properties`). The code is `MMmmppssss`: major, minor,
+patch and a stage of 1000+N for `alpha.N`, 4000+N for `beta.N`, 7000+N for
+`rc.N` and 9999 for the release (`1.0.0-alpha.10` is `100001010`).
+
+Prerequisites: the JDK that comes with Android Studio, Android SDK 36, NDK 29
+and the Rust Android targets (`rustup target add aarch64-linux-android`).
+
+```sh
+export JAVA_HOME=<android-studio>/jbr ANDROID_HOME=~/Android/Sdk
+export NDK_HOME=$ANDROID_HOME/ndk/<29.x>
+export ZEIMA_ENTITLEMENT_KEYS=<the repository variable>   # without it every plan counts as Free and nothing syncs
+export ZEIMA_ADDON_VENDOR_KEYS=<the repository variable>  # optional
+bunx tauri android build --apk --target aarch64 --split-per-abi
+```
+
+The keys are compiled in as for the desktop builds (`gh variable get <name>`
+shows the value).
+
+**Signing.** The release APK comes out unsigned; sign it with `zipalign` and
+`apksigner` (SDK build tools). Keep the key outside the repository, with a
+backup, and use the same one for every release: Android only updates an app
+signed with the same key, so with another one users must uninstall first and
+lose their local data.
+
+**Dependency verification.** Gradle checks every download against
+`gen/android/gradle/verification-metadata.xml`. After updating dependencies, run
+this in `src-tauri/gen/android` (after one APK build, with the same variables
+set) and review the diff:
+
+```sh
+./gradlew --write-verification-metadata sha256 assembleUniversalRelease -x rustBuildUniversalRelease
+```
+
+The file holds `aapt2` hashes for Linux only, so for now build on Linux.
 
 ## Addon publisher keys
 

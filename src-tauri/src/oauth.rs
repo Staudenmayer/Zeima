@@ -154,9 +154,7 @@ pub fn http_post_form() -> PostForm {
 }
 
 fn base_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
+    crate::http::config(HTTP_TIMEOUT)
         // A token endpoint answers; it never needs to send the code or the refresh token somewhere else.
         .max_redirects(0)
 }
@@ -434,13 +432,22 @@ async fn wait_for_code(listener: &TcpListener, state: &str, pages: &Pages) -> Re
 // Token endpoint
 // --------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_in: Option<i64>,
+}
+
+/// Without the tokens.
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -526,6 +533,635 @@ fn refresh(
         form.push(("scope".into(), provider.scopes.join(" ")));
     }
     token_request(post, provider, form)
+}
+
+// --------------------------------------------------------------------------
+// Redirect back into the app (phones)
+// --------------------------------------------------------------------------
+
+/// Where the browser sends the sign-in on a phone: a private-use scheme (RFC 8252 §7.1), matched exactly.
+#[cfg_attr(desktop, allow(dead_code))]
+pub const MOBILE_REDIRECT: &str = "com.zeima.zeima:/oauth/callback";
+/// How long a started sign-in stays valid.
+#[cfg_attr(desktop, allow(dead_code))]
+const PENDING_MAX_AGE_MS: i64 = 15 * 60 * 1000;
+
+/// What a started sign-in needs to finish, possibly in a later process. It holds the PKCE verifier, so it
+/// is kept in the secret store and has no `Debug`.
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    v: u32,
+    state: String,
+    verifier: String,
+    redirect: String,
+    server_url: String,
+    issuer: String,
+    client_id: String,
+    token_url: String,
+    created_at: i64,
+}
+
+/// The query of a callback: only the exact redirect address, and no parameter twice.
+#[cfg_attr(desktop, allow(dead_code))]
+fn callback_params(url: &str) -> Option<HashMap<String, String>> {
+    let query = url.strip_prefix(MOBILE_REDIRECT)?.strip_prefix('?')?;
+    if query.contains('#') {
+        return None;
+    }
+    let mut params = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()).into_owned() {
+        if params.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+/// An authorization URL that shows nothing (`prompt=none`), to see whether the sign-in service knows the
+/// client and its redirect. State and verifier are thrown away.
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn probe_url(provider: &OAuthProvider) -> Result<String, String> {
+    let url = authorize_url(provider, MOBILE_REDIRECT, &random_token(16), &random_token(48))?;
+    let mut url = url::Url::parse(&url).map_err(|e| e.to_string())?;
+    url.query_pairs_mut().append_pair("prompt", "none");
+    Ok(url.into())
+}
+
+/// The one sign-in that may be waiting for the browser.
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(Default)]
+pub struct RedirectFlow {
+    /// Counts starts and cancels; only the latest one may store a token. Held while the pending entry
+    /// is read or written.
+    generation: Mutex<u64>,
+}
+
+/// What [`RedirectFlow::complete`] needs besides the callback address.
+#[cfg_attr(desktop, allow(dead_code))]
+pub struct Completion<'a> {
+    pub addon_id: &'a str,
+    pub provider_id: &'a str,
+    /// The server chosen now; a sign-in started for another one is dropped.
+    pub server_url: Option<&'a str>,
+    pub secrets: &'a dyn SecretStore,
+    pub post: &'a PostForm,
+    pub cache: &'a TokenCache,
+    pub now: i64,
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+fn pending_name(addon_id: &str) -> String {
+    entry_name(addon_id, "oauth-pending")
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+impl RedirectFlow {
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts a sign-in, replacing any earlier one, unless one was started or forgotten since `asked` (a
+    /// [`Self::generation`]): `Err("cancelled")`. Returns the address to open in the browser and the new
+    /// generation. Blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        &self,
+        addon_id: &str,
+        provider: &OAuthProvider,
+        server_url: &str,
+        issuer: &str,
+        secrets: &dyn SecretStore,
+        now: i64,
+        asked: u64,
+    ) -> Result<(String, u64), String> {
+        let pending = Pending {
+            v: 1,
+            state: random_token(16),
+            verifier: random_token(48),
+            redirect: MOBILE_REDIRECT.into(),
+            server_url: server_url.into(),
+            issuer: issuer.into(),
+            client_id: provider.client_id.clone(),
+            token_url: provider.token_url.clone(),
+            created_at: now,
+        };
+        let url = authorize_url(provider, &pending.redirect, &pending.state, &pending.verifier)?;
+        let value = serde_json::to_string(&pending).map_err(|e| e.to_string())?;
+        let mut generation = self.lock();
+        if *generation != asked {
+            return Err("cancelled".into());
+        }
+        *generation += 1;
+        secrets.set(&pending_name(addon_id), &value)?;
+        Ok((url, *generation))
+    }
+
+    /// How often a sign-in was started or forgotten.
+    pub fn generation(&self) -> u64 {
+        *self.lock()
+    }
+
+    /// Forgets a started sign-in; one that is being exchanged right now stores nothing. Blocks.
+    pub fn cancel(&self, addon_id: &str, secrets: &dyn SecretStore) -> Result<(), String> {
+        let mut generation = self.lock();
+        *generation += 1;
+        secrets.delete(&pending_name(addon_id))
+    }
+
+    /// Like [`Self::cancel`], but only if the waiting sign-in is still the one of `own`. Blocks.
+    pub fn cancel_own(&self, addon_id: &str, own: u64, secrets: &dyn SecretStore) -> Result<(), String> {
+        let mut generation = self.lock();
+        if *generation != own {
+            return Ok(());
+        }
+        *generation += 1;
+        secrets.delete(&pending_name(addon_id))
+    }
+
+    /// Finishes the sign-in with the address the browser was sent to. `Ok(false)`: not an answer to the
+    /// waiting sign-in (anyone can send the app such an address), which stays. Once the state matches,
+    /// the sign-in is used up, however it ends. `before_store` gets the token and the issuer and can
+    /// refuse. Errors never contain the address, the code or a token. Blocks.
+    pub fn complete(
+        &self,
+        url: &str,
+        with: Completion<'_>,
+        before_store: impl FnOnce(&TokenResponse, &str) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(params) = callback_params(url) else {
+            return Ok(false);
+        };
+        let name = pending_name(with.addon_id);
+        // Before the pending entry is read: a sign-out from here on is noticed.
+        let revocations = with.cache.revocations(with.addon_id, with.provider_id);
+        let (pending, generation) = {
+            let generation = self.lock();
+            let Some(stored) = with.secrets.get(&name)? else {
+                return Ok(false);
+            };
+            let Some(pending) = serde_json::from_str::<Pending>(&stored).ok().filter(|p| p.v == 1) else {
+                with.secrets.delete(&name)?;
+                return Ok(false);
+            };
+            if params.get("state") != Some(&pending.state) {
+                return Ok(false);
+            }
+            // Single use, before anything is sent anywhere.
+            with.secrets.delete(&name)?;
+            (pending, *generation)
+        };
+        let age = with.now - pending.created_at;
+        if !(-60_000..=PENDING_MAX_AGE_MS).contains(&age) {
+            return Err("the sign-in took too long, please try again".into());
+        }
+        if with.server_url != Some(pending.server_url.as_str()) {
+            return Err("cancelled".into());
+        }
+        // Required (RFC 9207): the sign-in service of this app always names itself, also with an error.
+        if params.get("iss") != Some(&pending.issuer) {
+            return Err("the answer came from another sign-in service".into());
+        }
+        if let Some(error) = params.get("error") {
+            return Err(match params.get("error_description") {
+                Some(d) => format!("{error}: {d}"),
+                None => error.clone(),
+            });
+        }
+        let code = params.get("code").ok_or("no code")?;
+        let provider = OAuthProvider {
+            id: with.provider_id.into(),
+            name: "Zeima".into(),
+            auth_url: String::new(),
+            token_url: pending.token_url.clone(),
+            client_id: pending.client_id.clone(),
+            client_secret: None,
+            scopes: Vec::new(),
+            auth_params: Default::default(),
+            redirect_host: None,
+            configurable: None,
+        };
+        let token = exchange_code(with.post, &provider, code, &pending.verifier, &pending.redirect)
+            .map_err(|e| e.to_string())?;
+        let refresh_token = token
+            .refresh_token
+            .as_deref()
+            .ok_or("the provider sent no refresh token (scope offline_access)")?;
+        let _no_refresh = with.cache.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = self.lock();
+        if *latest != generation || with.cache.revocations(with.addon_id, with.provider_id) != revocations {
+            return Err("cancelled".into());
+        }
+        before_store(&token, &pending.issuer)?;
+        with.secrets.set(
+            &entry_name(with.addon_id, &secret_name(with.provider_id)),
+            refresh_token,
+        )?;
+        with.cache.put(with.addon_id, &provider, &token, with.now);
+        Ok(true)
+    }
+
+    /// Like [`Self::complete`], but a failure of a sign-in that was started again or forgotten meanwhile
+    /// is `Ok(false)`: it must not end the waiting for the newer one.
+    pub fn complete_latest(
+        &self,
+        url: &str,
+        with: Completion<'_>,
+        before_store: impl FnOnce(&TokenResponse, &str) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let asked = self.generation();
+        let result = self.complete(url, with, before_store);
+        if result.is_err() && self.generation() != asked {
+            return Ok(false);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use crate::secrets::MemorySecrets;
+
+    const APP: &str = "zeima-account";
+    const SERVER: &str = "https://zeima.example.com";
+    const ISSUER: &str = "https://id.example.com/realms/zeima";
+    const ANSWER: &str = r#"{"access_token":"at-secret","refresh_token":"rt-secret","expires_in":300}"#;
+    const PENDING: &str = "addon:zeima-account:oauth-pending";
+    const GRANT: &str = "addon:zeima-account:oauth:zeima";
+
+    fn provider() -> OAuthProvider {
+        OAuthProvider {
+            id: "zeima".into(),
+            name: "Zeima".into(),
+            auth_url: format!("{ISSUER}/auth"),
+            token_url: format!("{ISSUER}/token"),
+            client_id: "zeima-mobile".into(),
+            client_secret: None,
+            scopes: vec!["openid".into()],
+            auth_params: Default::default(),
+            redirect_host: None,
+            configurable: None,
+        }
+    }
+
+    type Sent = Arc<Mutex<Vec<HashMap<String, String>>>>;
+
+    struct Setup {
+        flow: RedirectFlow,
+        secrets: MemorySecrets,
+        cache: TokenCache,
+        post: PostForm,
+        sent: Sent,
+    }
+
+    fn setup() -> Setup {
+        let sent: Sent = Default::default();
+        let log = sent.clone();
+        let post: PostForm = Arc::new(move |url, form| {
+            assert_eq!(url, "https://id.example.com/realms/zeima/token");
+            log.lock().unwrap().push(form.iter().cloned().collect());
+            Ok((200, ANSWER.to_string()))
+        });
+        Setup {
+            flow: Default::default(),
+            secrets: Default::default(),
+            cache: Default::default(),
+            post,
+            sent,
+        }
+    }
+
+    impl Setup {
+        fn begin(&self, now: i64) -> HashMap<String, String> {
+            let asked = self.flow.generation();
+            let (url, _) = self
+                .flow
+                .begin(APP, &provider(), SERVER, ISSUER, &self.secrets, now, asked)
+                .unwrap();
+            url::Url::parse(&url)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect()
+        }
+
+        fn complete_at(&self, url: &str, server: &str, now: i64) -> Result<bool, String> {
+            let with = Completion {
+                addon_id: APP,
+                provider_id: "zeima",
+                server_url: Some(server),
+                secrets: &self.secrets,
+                post: &self.post,
+                cache: &self.cache,
+                now,
+            };
+            self.flow.complete(url, with, |_, issuer| {
+                assert_eq!(issuer, ISSUER);
+                Ok(())
+            })
+        }
+
+        fn complete(&self, url: &str) -> Result<bool, String> {
+            self.complete_at(url, SERVER, 1_000)
+        }
+
+        fn pending(&self) -> bool {
+            self.secrets.get(PENDING).unwrap().is_some()
+        }
+
+        fn grant(&self) -> Option<String> {
+            self.secrets.get(GRANT).unwrap()
+        }
+
+        fn nothing_happened(&self) {
+            assert!(self.sent.lock().unwrap().is_empty());
+            assert_eq!(self.grant(), None);
+        }
+    }
+
+    const ISS: &str = "&iss=https%3A%2F%2Fid.example.com%2Frealms%2Fzeima";
+
+    fn callback(state: &str) -> String {
+        format!("{MOBILE_REDIRECT}?code=the-code&state={state}{ISS}")
+    }
+
+    #[test]
+    fn the_callback_is_exchanged_once_with_the_verifier() {
+        let s = setup();
+        let q = s.begin(0);
+        assert_eq!(q["redirect_uri"], MOBILE_REDIRECT);
+        assert_eq!(q["client_id"], "zeima-mobile");
+        assert_eq!(q["code_challenge_method"], "S256");
+        let url = callback(&q["state"]) + "&session_state=x";
+        assert_eq!(s.complete(&url), Ok(true));
+        assert_eq!(s.grant().as_deref(), Some("rt-secret"));
+        assert!(!s.pending());
+        {
+            let sent = s.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["code"], "the-code");
+            assert_eq!(sent[0]["redirect_uri"], MOBILE_REDIRECT);
+            assert_eq!(challenge(&sent[0]["code_verifier"]), q["code_challenge"]);
+        }
+        // Replay (or the system handing the app its launch address again).
+        assert_eq!(s.complete(&url), Ok(false));
+        assert_eq!(s.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_missing_or_duplicate_state_is_ignored_and_the_real_one_still_works() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        for url in [
+            callback("other"),
+            callback(""),
+            format!("{MOBILE_REDIRECT}?code=the-code"),
+            format!("{MOBILE_REDIRECT}?error=access_denied"),
+            format!("{}&state={state}", callback(&state)),
+            format!("{}&state=other", callback(&state)),
+            format!("{MOBILE_REDIRECT}?code=evil&code=the-code&state={state}"),
+        ] {
+            assert_eq!(s.complete(&url), Ok(false), "{url}");
+            assert!(s.pending(), "{url}");
+        }
+        s.nothing_happened();
+        assert_eq!(s.complete(&callback(&state)), Ok(true));
+    }
+
+    #[test]
+    fn only_the_exact_redirect_address_counts() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        let query = format!("code=the-code&state={state}");
+        for url in [
+            format!("com.zeima.zeima:/oauth/callback/?{query}"),
+            format!("com.zeima.zeima:/oauth/callbackx?{query}"),
+            format!("com.zeima.zeima:/oauth/other?{query}"),
+            format!("com.zeima.zeima:/x/../oauth/callback?{query}"),
+            format!("com.zeima.zeima://host/oauth/callback?{query}"),
+            format!("com.zeima.zeima:///oauth/callback?{query}"),
+            format!("com.zeima.zeima:oauth/callback?{query}"),
+            format!("com.evil.app:/oauth/callback?{query}"),
+            format!("https://zeima.example.com/oauth/callback?{query}"),
+            format!("com.zeima.zeima:/oauth/callback?{query}#fragment"),
+            "com.zeima.zeima:/oauth/callback".to_string(),
+        ] {
+            assert_eq!(s.complete(&url), Ok(false), "{url}");
+        }
+        assert!(s.pending());
+        s.nothing_happened();
+    }
+
+    #[test]
+    fn a_sign_in_expires_after_a_quarter_of_an_hour() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        let err = s.complete_at(&callback(&state), SERVER, PENDING_MAX_AGE_MS + 1);
+        assert!(err.unwrap_err().contains("too long"));
+        assert!(!s.pending());
+        s.nothing_happened();
+        let state = s.begin(0)["state"].clone();
+        assert_eq!(
+            s.complete_at(&callback(&state), SERVER, PENDING_MAX_AGE_MS),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_changed_server_drops_the_sign_in() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        let got = s.complete_at(&callback(&state), "https://other.example.com", 0);
+        assert_eq!(got, Err("cancelled".into()));
+        assert!(!s.pending());
+        s.nothing_happened();
+    }
+
+    #[test]
+    fn a_wrong_or_missing_issuer_is_refused_before_any_token_request() {
+        let s = setup();
+        for iss in [
+            "",
+            "&iss=",
+            "&iss=https%3A%2F%2Fevil.example%2Frealms%2Fzeima",
+            "&iss=https%3A%2F%2Fid.example.com%2Frealms%2Fzeima%2F",
+        ] {
+            for answer in ["code=the-code", "error=access_denied"] {
+                let state = s.begin(0)["state"].clone();
+                let url = format!("{MOBILE_REDIRECT}?{answer}&state={state}{iss}");
+                let err = s.complete(&url).unwrap_err();
+                assert!(err.contains("another sign-in service"), "{url}: {err}");
+                assert!(!s.pending(), "{url}");
+            }
+        }
+        s.nothing_happened();
+    }
+
+    #[test]
+    fn a_denial_stores_nothing() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        let url = format!("{MOBILE_REDIRECT}?error=access_denied&state={state}{ISS}");
+        assert_eq!(s.complete(&url), Err("access_denied".into()));
+        assert!(!s.pending());
+        s.nothing_happened();
+    }
+
+    /// The person cancels or signs out while the server is still being asked.
+    #[test]
+    fn a_sign_in_overtaken_before_it_began_stores_nothing() {
+        let s = setup();
+        let asked = s.flow.generation();
+        s.flow.cancel(APP, &s.secrets).unwrap();
+        let got = s
+            .flow
+            .begin(APP, &provider(), SERVER, ISSUER, &s.secrets, 0, asked);
+        assert_eq!(got.map(|_| ()), Err("cancelled".into()));
+        assert!(!s.pending());
+    }
+
+    #[test]
+    fn a_browser_that_does_not_open_forgets_only_its_own_sign_in() {
+        let s = setup();
+        let asked = s.flow.generation();
+        let (_, first) = s
+            .flow
+            .begin(APP, &provider(), SERVER, ISSUER, &s.secrets, 0, asked)
+            .unwrap();
+        s.begin(0);
+        s.flow.cancel_own(APP, first, &s.secrets).unwrap();
+        assert!(s.pending());
+        let latest = s.flow.generation();
+        s.flow.cancel_own(APP, latest, &s.secrets).unwrap();
+        assert!(!s.pending());
+    }
+
+    #[test]
+    fn only_the_latest_of_two_sign_ins_completes() {
+        let s = setup();
+        let first = s.begin(0)["state"].clone();
+        let second = s.begin(0)["state"].clone();
+        assert_ne!(first, second);
+        assert_eq!(s.complete(&callback(&first)), Ok(false));
+        s.nothing_happened();
+        assert_eq!(s.complete(&callback(&second)), Ok(true));
+    }
+
+    #[test]
+    fn cancelling_forgets_the_sign_in() {
+        let s = setup();
+        let state = s.begin(0)["state"].clone();
+        s.flow.cancel(APP, &s.secrets).unwrap();
+        assert!(!s.pending());
+        assert_eq!(s.complete(&callback(&state)), Ok(false));
+        s.nothing_happened();
+    }
+
+    /// Cancel, a new sign-in or a sign-out while the code is being exchanged: nothing is stored.
+    #[test]
+    fn what_happens_during_the_exchange_wins() {
+        for what in ["cancel", "again", "sign-out"] {
+            let s = Arc::new(setup());
+            let state = s.begin(0)["state"].clone();
+            let during = s.clone();
+            let post: PostForm = Arc::new(move |_, _| {
+                match what {
+                    "cancel" => during.flow.cancel(APP, &during.secrets).unwrap(),
+                    "again" => drop(during.begin(0)),
+                    _ => during.cache.revoke(APP, "zeima", &during.secrets).unwrap(),
+                }
+                Ok((200, ANSWER.to_string()))
+            });
+            let with = Completion {
+                addon_id: APP,
+                provider_id: "zeima",
+                server_url: Some(SERVER),
+                secrets: &s.secrets,
+                post: &post,
+                cache: &s.cache,
+                now: 0,
+            };
+            let got = s.flow.complete(&callback(&state), with, |_, _| panic!("{what}"));
+            assert_eq!(got, Err("cancelled".into()), "{what}");
+            assert_eq!(s.grant(), None, "{what}");
+        }
+    }
+
+    /// What is left of a sign-in that was started again or cancelled is not reported to the app.
+    #[test]
+    fn a_replaced_sign_in_reports_no_failure() {
+        for (what, status, expected) in [
+            ("again", 200, Ok(false)),
+            ("again", 400, Ok(false)),
+            ("cancel", 200, Ok(false)),
+            ("nothing", 200, Ok(true)),
+            ("nothing", 400, Err(())),
+        ] {
+            let s = Arc::new(setup());
+            let state = s.begin(0)["state"].clone();
+            let during = s.clone();
+            let post: PostForm = Arc::new(move |_, _| {
+                match what {
+                    "again" => drop(during.begin(0)),
+                    "cancel" => during.flow.cancel(APP, &during.secrets).unwrap(),
+                    _ => {}
+                }
+                Ok((status, ANSWER.to_string()))
+            });
+            let with = Completion {
+                addon_id: APP,
+                provider_id: "zeima",
+                server_url: Some(SERVER),
+                secrets: &s.secrets,
+                post: &post,
+                cache: &s.cache,
+                now: 0,
+            };
+            let got = s.flow.complete_latest(&callback(&state), with, |_, _| Ok(()));
+            assert_eq!(got.map_err(drop), expected, "{what} {status}");
+            assert_eq!(s.pending(), what == "again", "{what} {status}");
+        }
+    }
+
+    #[test]
+    fn a_failed_exchange_leaks_nothing_and_the_verifier_is_never_printed() {
+        let s = setup();
+        let q = s.begin(0);
+        let stored = s.secrets.get(PENDING).unwrap().unwrap();
+        let verifier = serde_json::from_str::<Pending>(&stored).unwrap().verifier;
+        let post: PostForm = Arc::new(|_, _| Ok((400, r#"{"error":"invalid_grant"}"#.to_string())));
+        let with = Completion {
+            addon_id: APP,
+            provider_id: "zeima",
+            server_url: Some(SERVER),
+            secrets: &s.secrets,
+            post: &post,
+            cache: &s.cache,
+            now: 0,
+        };
+        let err = s
+            .flow
+            .complete(&callback(&q["state"]), with, |_, _| Ok(()))
+            .unwrap_err();
+        for secret in ["the-code", verifier.as_str(), q["state"].as_str()] {
+            assert!(!err.contains(secret), "{err}");
+        }
+        assert!(!s.pending());
+        let token: TokenResponse = serde_json::from_str(ANSWER).unwrap();
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[test]
+    fn the_probe_asks_without_showing_anything() {
+        let url = url::Url::parse(&probe_url(&provider()).unwrap()).unwrap();
+        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["prompt"], "none");
+        assert_eq!(q["redirect_uri"], MOBILE_REDIRECT);
+        assert_eq!(q["code_challenge_method"], "S256");
+    }
 }
 
 // --------------------------------------------------------------------------

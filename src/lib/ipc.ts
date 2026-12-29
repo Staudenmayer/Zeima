@@ -50,7 +50,14 @@ const SERVER_WORDS: Record<string, string> = {
   'a role with this name exists': 'errors.roleNameTaken',
 }
 
+type ErrorTexts = (err: unknown) => string | null
+let ownTexts: ErrorTexts | null = null
+/** The touch UI's own wording for some errors (mobile/lib/errorText.ts). The desktop registers none. */
+export const setErrorTexts = (texts: ErrorTexts | null) => (ownTexts = texts)
+
 export function errorMessage(err: unknown): string {
+  const own = ownTexts?.(err)
+  if (own != null) return own
   if (err instanceof AppError && err.code === 'addon_other_account') return i18n.global.t('addons.paused.body')
   if (err instanceof AppError && err.field) return `${err.field}: ${err.message}`
   if (err instanceof Error) {

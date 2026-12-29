@@ -44,4 +44,30 @@ describe('useTaskForm', () => {
     expect(commands.taskCreate.mock.calls[0]![0]).toMatchObject({ title: 'New', status: 'todo' })
     expect(commands.taskSetStatus).toHaveBeenCalledWith('n', 'progress', null)
   })
+
+  it('keepOnFailure: creates nothing in progress without an activity', async () => {
+    const f = useTaskForm(() => null, () => ({ status: 'progress' }), { keepOnFailure: true })
+    f.reset()
+    f.form.value.title = 'New'
+    await expect(f.save()).rejects.toMatchObject({ field: 'activityId' })
+    expect(commands.taskCreate).not.toHaveBeenCalled()
+  })
+
+  it('keepOnFailure: after a failed second call, saving again keeps one task', async () => {
+    commands.taskCreate.mockReturnValue(ok(task({ id: 'n' })))
+    commands.taskSetStatus.mockResolvedValue({ status: 'error', error: { code: 'validation', field: null, message: 'no' } })
+    commands.taskUpdate.mockReturnValue(ok(task({ id: 'n' })))
+    const f = useTaskForm(() => null, () => ({ status: 'progress' }), { keepOnFailure: true })
+    f.reset()
+    Object.assign(f.form.value, { title: 'New', activityId: 'a' })
+    await expect(f.save()).rejects.toThrow('no')
+    expect(await f.save()).toBe(true)
+    expect(commands.taskCreate).toHaveBeenCalledTimes(1)
+    expect(commands.taskUpdate.mock.calls[0]).toMatchObject(['n', { title: 'New', status: 'progress' }, null])
+    // A fresh form creates again.
+    f.reset()
+    Object.assign(f.form.value, { title: 'Other', status: 'todo' })
+    await f.save()
+    expect(commands.taskCreate).toHaveBeenCalledTimes(2)
+  })
 })

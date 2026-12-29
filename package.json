@@ -13,7 +13,10 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:desktop": "tauri dev",
+    "dev:android": "scripts/android-dev.sh",
+    "dev:android:tablet": "scripts/android-dev.sh --tablet"
   },
   "dependencies": {
     "@fontsource/roboto": "^5.3.0",

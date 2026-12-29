@@ -229,7 +229,7 @@ Pauses are first-class records, not holes in entries, so auto-pause decisions ca
 **Absence** — `user_id, type_id, start_date, end_date, half_day (am|pm|null), start_time/end_time (HH:MM|null: timed), status (requested|approved|rejected), note`
 **AbsenceType** — `name, counts_as_work (bool), affects_vacation (bool), color` (vacation, sick, comp-time/Zeitausgleich, training, business trip)
 **Holiday** — `date, name, region, source (profile|custom)`. Generated from the active country profile's holiday rules (§5.13), plus user/org custom entries.
-In organization workspaces, rows every device names itself (work settings, schedules, the country selection, built-in absence types) have ids derived from the workspace, the person (`org` for the organization's own) and the start date or key; the server refuses others (`server/src/sync/ids.ts`).
+In organization workspaces, rows every device names itself (work settings, schedules, the country selection, built-in absence types) have ids derived from the workspace, the person (`org` for the organization's own) and the start date or key; the server refuses others (`server/src/sync/ids.ts`). The server makes an organization's five built-in absence types (vacation, sick, comp_time, training, other) once, for new and existing organizations; apps make them only in the personal workspace. A name already used by a type of the organization's own (English or German) is left out, and one deleted before is not made again (`server/src/sync/absence-types.ts`).
 
 **JurisdictionSelection** — `workspace_id | group_id | user_id, profile_id (e.g. "AT"), region (e.g. "AT-9"), overrides_json, valid_from`. The most specific selection wins (user → group → workspace).
 **WorkLocation** — `user_id, date, location (office|home|remote|travel|off), office_id NULL, note` (planned and actual)
@@ -509,6 +509,7 @@ server/
 | Client | Type | Purpose |
 |---|---|---|
 | `zeima-desktop` | public, Auth Code + PKCE | Desktop login in the system browser. Redirect via loopback `http://127.0.0.1:<port>/callback` (RFC 8252), with `time://auth/callback` (tauri deep-link) as fallback. Scopes `openid profile email offline_access` so users stay signed in for weeks; sessions can be revoked in Keycloak. |
+| `zeima-mobile` | public, Auth Code + PKCE (S256 required) | Android and iOS login in the system browser. The only redirect is the private-use scheme `com.zeima.zeima:/oauth/callback` (RFC 8252, exact match), no post logout redirect. Same scopes and mappers as `zeima-desktop`; a separate client so it can be disabled on its own. The server names it as `mobileClientId` in discovery only while `ALLOWED_CLIENTS` contains it. |
 | `zeima-api` | confidential, bearer-only (audience) | Audience mapper adds `aud: zeima-api` to desktop tokens |
 | `zeima-api-admin` | confidential, service account | API → Keycloak Admin REST API (manage users, groups, orgs, invitations). Only scoped `realm-management` roles: `manage-users`, `view-users`, `query-groups`, `manage-organizations`, `manage-identity-providers`. The company directory (LDAP/AD) additionally needs `manage-realm`, which is **not** given by default. |
 | `zeima-swagger` | public, PKCE | Swagger UI "Authorize" (dev/staging; optional in prod) |

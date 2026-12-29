@@ -147,6 +147,56 @@
       ]
     },
     {
+      "clientId": "zeima-mobile",
+      "name": "Zeima mobile app",
+      "description": "Sign-in from the Android and iOS apps in the system browser (RFC 8252 private-use scheme, exact redirect).",
+      "enabled": true,
+      "publicClient": true,
+      "defaultClientScopes": ["basic", "profile", "email", "roles", "web-origins"],
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "redirectUris": [
+        "com.zeima.zeima:/oauth/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "-",
+        "use.refresh.tokens": "true",
+        "client.offline.session.idle.timeout": "2592000"
+      },
+      "optionalClientScopes": ["offline_access", "organization"],
+      "protocolMappers": [
+        {
+          "name": "audience zeima-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "zeima-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "clientId": "zeima-api",
       "name": "Zeima API",
       "description": "Audience of access tokens for the API. No sign-in of its own.",

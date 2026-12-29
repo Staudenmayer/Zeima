@@ -227,6 +227,18 @@ impl Core {
         }
     }
 
+    /// The same handle with its clock standing at `now_ms` (never in the future): for an action that happened a
+    /// moment ago. Sync stamps still sort after everything written so far.
+    pub fn at(&self, now_ms: i64) -> Core {
+        let real = self.clock.now_ms();
+        let _ = self.hlc.lock().unwrap_or_else(|e| e.into_inner()).tick(real);
+        let mut core = self.scoped(&self.ctx.workspace_id, &self.ctx.user_id);
+        // `scoped` marks the handle as shared.
+        core.ctx = self.ctx.clone();
+        core.clock = Arc::new(crate::clock::ManualClock::new(now_ms.min(real)));
+        core
+    }
+
     /// A handle that sets the schedule, vacation entitlement and overtime corrections of `user_id` in this
     /// organization workspace. Those are the organization's records about a person: on a plain shared handle they
     /// cannot be changed (the server refuses them from anyone without the right to manage members). Only meaningful
@@ -438,6 +450,21 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(remote, now);
+    }
+
+    /// [`Core::observe_hlc`] for the newest stamp stored here. For a process that was only just started to write
+    /// one thing: its hybrid clock starts at zero, and the device clock may be behind the one that wrote the rows.
+    pub async fn observe_stored_hlc(&self) -> Result<()> {
+        let newest: Option<String> = sqlx::query_scalar(
+            "SELECT MAX(hlc) FROM (SELECT MAX(hlc) AS hlc FROM time_entry UNION ALL SELECT MAX(hlc) FROM pause
+             UNION ALL SELECT MAX(hlc) FROM task UNION ALL SELECT MAX(hlc) FROM change_log)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if let Some(newest) = newest {
+            self.observe_hlc(&newest);
+        }
+        Ok(())
     }
 
     /// IANA zone stamped on new entries when none is given (the OS zone).

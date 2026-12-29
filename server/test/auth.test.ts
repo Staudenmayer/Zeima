@@ -108,6 +108,10 @@ describe('bearer authentication', () => {
     expect(res.json().code).toBe('client_not_allowed')
   })
 
+  it('accepts tokens of the mobile app', async () => {
+    expect((await me(await bearer({ azp: 'zeima-mobile' }))).statusCode).toBe(200)
+  })
+
   it('leaves public routes alone', async () => {
     const res = await app.inject({ method: 'GET', url: '/healthz', headers: { authorization: 'Bearer garbage' } })
     expect(res.statusCode).toBe(200)

@@ -282,7 +282,7 @@ describe.skipIf(!(await reachable()))('provisioning', () => {
     const rowsOf = async (ws: string) => ({
       entries: (await db.db.select().from(schema.timeEntry).where(eq(schema.timeEntry.workspaceId, ws))).map((r) => r.userId).sort(),
       pauses: (await db.db.select().from(schema.pause).where(eq(schema.pause.workspaceId, ws))).map((r) => r.userId).sort(),
-      sync: (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).map((r) => (r.fields as { userId: { v: string } }).userId.v).sort(),
+      sync: (await db.db.select().from(schema.syncRow).where(eq(schema.syncRow.workspaceId, ws))).filter((r) => r.tableName !== 'absence_type').map((r) => (r.fields as { userId: { v: string } }).userId.v).sort(),
     })
 
     it('keeps a person\'s times in the organization when SCIM removes them', async () => {

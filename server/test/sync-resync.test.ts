@@ -267,7 +267,7 @@ describe.skipIf(!(await reachable()))('pulling after visibility changed', () => 
     await push(o.owner, o.ws, 'project', randomUUID(), { name: 'A' })
     const first = await pull(member, 0)
     expect(first.resync).toBeUndefined()
-    expect(first.rows.length).toBe(1)
+    expect(first.rows.filter((r) => r.table !== 'absence_type').length).toBe(1)
     await db.update(schema.kcOrgMember).set({ role: 'admin' }).where(and(eq(schema.kcOrgMember.orgId, o.org), eq(schema.kcOrgMember.userId, member.user)))
     const next = await pull(member, first.cursor)
     expect(next).toMatchObject({ rows: [], cursor: first.cursor, more: false })

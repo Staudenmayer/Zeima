@@ -21,10 +21,23 @@ pub struct PickedFile {
     pub text: String,
 }
 
+fn too_big() -> CmdError {
+    CmdError::other("validation", "this file is too big for a time export")
+}
+
+fn not_text() -> CmdError {
+    CmdError::other("validation", "the file is not text (a CSV export is expected)")
+}
+
 /// Lets the person choose an export file and reads it.
 #[tauri::command]
 #[specta::specta]
 pub async fn import_pick(app: AppHandle) -> CmdResult<Option<PickedFile>> {
+    pick(app).await
+}
+
+#[cfg(desktop)]
+async fn pick(app: AppHandle) -> CmdResult<Option<PickedFile>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -39,19 +52,46 @@ pub async fn import_pick(app: AppHandle) -> CmdResult<Option<PickedFile>> {
         .map_err(|e| CmdError::other("io", e))?
         .len();
     if size > MAX_BYTES {
-        return Err(CmdError::other(
-            "validation",
-            "this file is too big for a time export",
-        ));
+        return Err(too_big());
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| CmdError::other("validation", "the file is not text (a CSV export is expected)"))?;
+    let text = std::fs::read_to_string(&path).map_err(|_| not_text())?;
     Ok(Some(PickedFile {
         name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         text,
+    }))
+}
+
+/// The dialog answers with a `content://` address, which only the fs plugin opens. No file-type filter:
+/// providers disagree on the type of a CSV file and would grey it out.
+#[cfg(mobile)]
+async fn pick(app: AppHandle) -> CmdResult<Option<PickedFile>> {
+    use std::io::Read;
+    use tauri_plugin_fs::FsExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let Some(path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let mut options = tauri_plugin_fs::OpenOptions::new();
+    options.read(true);
+    let mut bytes = Vec::new();
+    app.fs()
+        .open(path, options)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| CmdError::other("io", e))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_big());
+    }
+    Ok(Some(PickedFile {
+        // The address does not carry the file's name.
+        name: "import.csv".into(),
+        text: String::from_utf8(bytes).map_err(|_| not_text())?,
     }))
 }
 

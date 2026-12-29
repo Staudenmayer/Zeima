@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, Wry};
 
 use zeima_core::model::{RecentActivity, StartTimer, TimeEntry, TimerState};
 
+use crate::budget::format_elapsed;
 use crate::commands;
 use crate::events::DataKind;
 use crate::state::AppState;
@@ -480,12 +481,6 @@ async fn handle_async(app: &AppHandle, id: &str) -> zeima_core::Result<()> {
     }
     commands::changed(app, &[DataKind::Entry]).await;
     Ok(())
-}
-
-/// `h:mm`, e.g. `0:05` or `12:30`.
-pub fn format_elapsed(ms: i64) -> String {
-    let minutes = ms.max(0) / 60_000;
-    format!("{}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Copy of `base` with a filled status dot (white ring) in the bottom-right.

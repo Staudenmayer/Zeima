@@ -26,11 +26,7 @@ fn call(
     token: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = crate::http::bearer_agent(HTTP_TIMEOUT);
     let auth = format!("Bearer {token}");
     let mut response = if method == "POST" {
         agent
@@ -149,4 +145,14 @@ pub async fn billing_open_portal(app: AppHandle) -> CmdResult<()> {
         .and_then(|s| s.portal_url)
         .ok_or_else(|| err("server", "there is no subscription to manage"))?;
     crate::trust::open_link(&app, &url).map_err(|e| err("browser", e))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_phone_keeps_the_token_off_plain_http_and_redirects() {
+        for method in ["GET", "POST"] {
+            crate::http::tests::check_bearer_call(|url| super::call(method, url, "t", None).is_ok());
+        }
+    }
 }

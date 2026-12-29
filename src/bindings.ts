@@ -458,6 +458,11 @@ export type AccountStatus = {
 	serverUrl: string | null,
 	signedIn: boolean,
 	user: AccountUser | null,
+	/**
+	 *  Phones only: why the last sign-in failed, for when the `account-changed` event found nobody
+	 *  listening (the app was started by the browser's answer).
+	 */
+	signInError?: CmdError | null,
 };
 
 export type AccountUser = {

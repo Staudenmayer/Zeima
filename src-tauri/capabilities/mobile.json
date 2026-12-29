@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "Android and iOS only, on top of main.json: asking for the notification permission (src/mobile/composables/notificationPermission.ts).",
+  "platforms": ["android", "iOS"],
+  "windows": ["main"],
+  "permissions": ["notification:allow-is-permission-granted", "notification:allow-request-permission"]
+}

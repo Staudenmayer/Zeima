@@ -31,5 +31,10 @@ ed25519-dalek = "3.0.0"
 sha2 = "0.11"
 url = "2"
 
+# Needs the database: asked for by name without it, cargo says so instead of running no tests.
+[[test]]
+name = "timer_at"
+required-features = ["db"]
+
 [dev-dependencies]
 tokio = { workspace = true }

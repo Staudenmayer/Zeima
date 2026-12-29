@@ -224,11 +224,7 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned + Send + 'static>(
 }
 
 fn download(url: &str, token: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .into();
+    let agent = crate::http::agent(std::time::Duration::from_secs(120));
     let mut response = agent
         .get(url)
         .header("Authorization", &format!("Bearer {token}"))

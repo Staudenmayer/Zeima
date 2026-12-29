@@ -36,6 +36,9 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
       .map((r) => r.rowId)
       .sort()
 
+  /** The organization's built-in absence types (test/absence-types.test.ts). */
+  const builtIn = (rowId: string) => ['vacation', 'sick', 'comp_time', 'training', 'other'].some((key) => orgRowId('absence_type', ws, { key }) === rowId)
+
   beforeAll(async () => {
     db = await createTestDatabase()
     app = await testApp({ db: db.db })
@@ -79,7 +82,7 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
     ])
     expect(await results(OWNER, [upsert('cost_center', CC, 20, { code: '100' })])).toEqual([{ status: 'applied' }])
     // Everyone in the organization reads them; outsiders cannot push at all.
-    for (const who of [ANNA, BEN, MANAGER]) expect(await pulledIds(who)).toEqual([P, T, CC, id(13), id(51)].sort())
+    for (const who of [ANNA, BEN, MANAGER]) expect((await pulledIds(who)).filter((r) => !builtIn(r))).toEqual([P, T, CC, id(13), id(51)].sort())
     expect((await push(OUTSIDER, [])).statusCode).toBe(404)
   })
 
@@ -164,7 +167,7 @@ describe.skipIf(!(await reachable()))('organization workspace', () => {
 
     it('are seen as far as the role reaches', async () => {
       const shared = [id(10), id(11), id(12), id(13), id(30), id(31), id(33), id(51)]
-      const rows = async (who: string) => (await pulledIds(who)).filter((r) => !shared.includes(r))
+      const rows = async (who: string) => (await pulledIds(who)).filter((r) => !shared.includes(r) && !builtIn(r))
       expect(await rows(ANNA)).toEqual([E_ANNA])
       expect(await rows(BEN)).toEqual([E_BEN])
       expect(await rows(OWNER)).toEqual([E_ANNA, E_BEN].sort())

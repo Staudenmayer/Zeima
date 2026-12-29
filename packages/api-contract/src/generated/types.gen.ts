@@ -120,6 +120,10 @@ export type GetWellKnownZeimaServerResponses = {
          */
         clientId: string;
         /**
+         * Public OAuth client the Android and iOS apps sign in with; absent when this server does not accept it
+         */
+        mobileClientId?: string;
+        /**
          * API versions this server speaks (/v<n>)
          */
         apiVersions: Array<number>;

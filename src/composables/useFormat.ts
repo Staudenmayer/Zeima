@@ -61,6 +61,11 @@ export function useFormat() {
     }
   }
 
+  const shortDate = (ms: number) => (automatic.value ? fmt(ms, { day: 'numeric', month: 'short' }) : numeric(ms))
+  /** Like `shortDate`, with the year. */
+  const mediumDate = (ms: number) =>
+    automatic.value ? fmt(ms, { day: 'numeric', month: 'short', year: 'numeric' }) : numeric(ms)
+
   return {
     // 14:05 / 2:05 PM (no leading zero in 12-hour times).
     time: (ms: number) =>
@@ -70,7 +75,9 @@ export function useFormat() {
       automatic.value
         ? fmt(ms, { weekday: 'long', day: 'numeric', month: 'long' })
         : `${fmt(ms, { weekday: 'long' })}, ${numeric(ms)}`,
-    shortDate: (ms: number) => (automatic.value ? fmt(ms, { day: 'numeric', month: 'short' }) : numeric(ms)),
+    shortDate,
+    /** `Dec 27 – Jan 2, 2027`: the first and last day of a period, both in the short form. */
+    dateRange: (from: number, last: number) => `${shortDate(from)} – ${mediumDate(last)}`,
     longDate: (ms: number) =>
       automatic.value ? fmt(ms, { day: 'numeric', month: 'long', year: 'numeric' }) : numeric(ms),
     /** Always numeric, in the date order in effect (also for "automatic"). */

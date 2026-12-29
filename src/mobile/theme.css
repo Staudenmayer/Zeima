@@ -1,0 +1,181 @@
+/* Touch UI: the prototype's colours and shared parts. Everything is scoped to `.touch-ui`
+   (the shell and the sheets, which are teleported) or `html.touch`. */
+@layer components {
+  .touch-ui {
+    --t-bg: #ffffff;
+    --t-fg: #0f172a;
+    --t-mut: #475569;
+    --t-card: #f4f6fa;
+    --t-bd: #dbe3ee;
+    --t-pri: #2563eb;
+    --t-onpri: #ffffff;
+    --t-danger: #b91c1c;
+    --t-ok: #15803d;
+    --t-rail: #f4f6fa;
+    --t-raised: #ffffff;
+    --t-tint: rgb(37 99 235 / 0.16);
+    --t-shadow: 0 6px 18px rgb(15 23 42 / 0.28);
+    --safe-t: var(--android-safe-top, env(safe-area-inset-top, 0px));
+    --safe-b: var(--android-safe-bottom, env(safe-area-inset-bottom, 0px));
+    --safe-l: var(--android-safe-left, env(safe-area-inset-left, 0px));
+    --safe-r: var(--android-safe-right, env(safe-area-inset-right, 0px));
+    /* The shared (shadcn) components take the same colours. */
+    --background: var(--t-bg);
+    --foreground: var(--t-fg);
+    --muted: var(--t-card);
+    --muted-foreground: var(--t-mut);
+    --border: var(--t-bd);
+    --primary: var(--t-pri);
+    --primary-foreground: var(--t-onpri);
+    --destructive: var(--t-danger);
+    color: var(--t-fg);
+    font-size: 15px;
+    line-height: 22px;
+  }
+  .dark .touch-ui {
+    --t-bg: #0b1220;
+    --t-fg: #f1f5f9;
+    --t-mut: #a5b2c6;
+    --t-card: #141d2f;
+    --t-bd: #26324a;
+    --t-pri: #60a5fa;
+    --t-onpri: #0b1220;
+    --t-danger: #f87171;
+    --t-ok: #4ade80;
+    --t-rail: #0f1829;
+    --t-raised: #26324a;
+    --t-tint: rgb(96 165 250 / 0.22);
+    color-scheme: dark;
+  }
+  html.touch,
+  html.touch body {
+    background: #ffffff;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html.touch.dark,
+  html.touch.dark body {
+    background: #0b1220;
+  }
+  .touch-ui button:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+  .touch-ui input,
+  .touch-ui textarea,
+  .touch-ui select {
+    font-size: 16px;
+  }
+  .touch-ui :focus-visible {
+    outline: 2px solid var(--t-pri);
+    outline-offset: 2px;
+  }
+  .t-mono {
+    font-family: 'Roboto Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  .t-mut {
+    color: var(--t-mut);
+  }
+  .t-h2 {
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 600;
+  }
+  .t-input {
+    width: 100%;
+    min-height: 52px;
+    padding: 0 16px;
+    border: 1px solid var(--t-bd);
+    border-radius: 14px;
+    background: var(--t-bg);
+    color: var(--t-fg);
+  }
+  .t-input[aria-invalid='true'] {
+    border-color: var(--t-danger);
+  }
+  .t-error {
+    margin-top: 4px;
+    font-size: 14px;
+    color: var(--t-danger);
+  }
+  .t-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 56px;
+    padding: 0 20px;
+    border-radius: 16px;
+    font-weight: 600;
+    background: var(--t-pri);
+    color: var(--t-onpri);
+  }
+  .t-btn-plain {
+    background: transparent;
+    color: var(--t-fg);
+    border: 1px solid var(--t-bd);
+  }
+  .t-btn-danger {
+    background: transparent;
+    color: var(--t-danger);
+    border: 1px solid var(--t-bd);
+  }
+  .t-btn:disabled {
+    opacity: 0.45;
+  }
+  .t-icon-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+  }
+  .t-card {
+    border: 1px solid var(--t-bd);
+    border-radius: 16px;
+    padding: 16px;
+  }
+  .t-panel {
+    background: var(--t-card);
+    border-radius: 24px;
+    padding: 20px 24px;
+  }
+  .t-track {
+    height: 8px;
+    border-radius: 99px;
+    background: var(--t-card);
+    overflow: hidden;
+  }
+  .t-panel .t-track {
+    background: var(--t-bg);
+  }
+  .t-track > span {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+    background: var(--t-pri);
+  }
+  .t-dot {
+    flex: none;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .touch-ui *,
+    .touch-ui {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+/* Outside the layer: the toast's own styles are unlayered and would win. */
+html.touch [data-sonner-toast] [data-button] {
+  min-height: 44px;
+  padding: 0 16px;
+  background: #2563eb;
+  color: #fff;
+}

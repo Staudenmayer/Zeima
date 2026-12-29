@@ -54,7 +54,7 @@ fn check_scheme(label: &str, url: &Url, local: bool) -> Result<(), String> {
     let host = url.host_str().unwrap_or_default();
     match url.scheme() {
         "https" => Ok(()),
-        "http" if local && is_loopback(host) => Ok(()),
+        "http" if local && is_loopback(host) && crate::account::plain_http_allowed() => Ok(()),
         _ => Err(format!("the {label} address the server gave does not use https")),
     }
 }
@@ -103,6 +103,19 @@ pub fn check_oidc(server_url: &str, issuer: &str, oidc: &OidcConfig) -> Result<(
     Ok(())
 }
 
+/// Whether the phone's webview may load this: the app's own origin (Android serves it as
+/// `http(s)://tauri.localhost`, iOS as `tauri://localhost`) or, where given, the development server.
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn is_own_page(url: &Url, android: bool, https_scheme: bool, dev_url: Option<&Url>) -> bool {
+    let (scheme, host) = match (android, https_scheme) {
+        (true, false) => ("http", "tauri.localhost"),
+        (true, true) => ("https", "tauri.localhost"),
+        (false, _) => ("tauri", "localhost"),
+    };
+    let own = url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none();
+    own || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+}
+
 /// A link the app may hand to the system: a web page (https, or http on this machine) or a mail address. Anything else
 /// (`file:`, the schemes other programs register) is refused, whoever supplied it.
 pub fn checked_link(raw: &str) -> Result<Url, String> {
@@ -112,6 +125,15 @@ pub fn checked_link(raw: &str) -> Result<Url, String> {
         "http" if url.host_str().is_some_and(is_loopback) => Ok(url),
         other => Err(format!("links of the kind \"{other}:\" are not opened")),
     }
+}
+
+/// Opens the sign-in page in a Custom Tab (a browser tab over the app) after `checked_link`.
+#[cfg(target_os = "android")]
+pub fn open_sign_in(app: &AppHandle, raw: &str) -> Result<(), String> {
+    let url = checked_link(raw)?;
+    app.opener()
+        .open_url(url.as_str(), Some("inAppBrowser"))
+        .map_err(|e| format!("could not open the browser: {e}"))
 }
 
 /// Opens a link in the browser after `checked_link`.
@@ -133,6 +155,7 @@ mod tests {
             client_id: "c".into(),
             api_versions: vec![1],
             min_client_version: None,
+            mobile_client_id: None,
         }
     }
     fn oidc(auth: &str, token: &str) -> OidcConfig {
@@ -269,6 +292,45 @@ mod tests {
             &oidc("http://localhost:8080/a", "http://localhost:8080/t")
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_phones_webview_loads_the_apps_own_pages_only() {
+        let url = |raw: &str| Url::parse(raw).unwrap();
+        let dev = url("http://localhost:1420");
+        let allowed = |raw: &str, android, https| is_own_page(&url(raw), android, https, None);
+        assert!(allowed("http://tauri.localhost/", true, false));
+        assert!(allowed("http://tauri.localhost/settings?a=1#b", true, false));
+        assert!(allowed("https://tauri.localhost/", true, true));
+        assert!(allowed("tauri://localhost/index.html", false, false));
+        for bad in [
+            "https://tauri.localhost/",
+            "http://tauri.localhost:8080/",
+            "http://tauri.localhost.evil.com/",
+            "http://localhost/",
+            "http://localhost:1420/",
+            "https://example.com/",
+            "tauri://localhost/",
+            "data:text/html,x",
+            "file:///sdcard/x.html",
+            "intent://x",
+        ] {
+            assert!(!allowed(bad, true, false), "{bad}");
+        }
+        assert!(!allowed("http://tauri.localhost/", false, false));
+        assert!(!allowed("https://localhost/", false, false));
+        assert!(is_own_page(
+            &url("http://localhost:1420/x"),
+            true,
+            false,
+            Some(&dev)
+        ));
+        assert!(!is_own_page(
+            &url("http://localhost:3000/"),
+            true,
+            false,
+            Some(&dev)
+        ));
     }
 
     #[test]
