@@ -1,5 +1,6 @@
 package com.zeima.zeima
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -14,15 +15,25 @@ import java.util.Locale
 class MainActivity : TauriActivity() {
   /** `top,right,bottom,left` of the system bars and cutouts, in CSS px. */
   @Volatile private var safeArea = "0,0,0,0"
+  private var page: WebView? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    TimerNotification.init(this)
+    TimerNative.attach()
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    // Taps that could not be saved when they were made.
+    TimerNotification.submit { TimerNotification.drain() }
   }
 
   // The app draws edge to edge. A WebView does not reliably report `env(safe-area-inset-*)` or make
   // room for the keyboard, so the page is told the insets and is resized above the keyboard here.
   override fun onWebViewCreate(webView: WebView) {
+    page = webView
     webView.addJavascriptInterface(Bridge(), "ZeimaAndroid")
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
@@ -37,6 +48,14 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
     ViewCompat.requestApplyInsets(content)
+  }
+
+  /** A tap on the timer notification: show the Timer page (a fresh start opens on it anyway). */
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (intent.action == TimerNotification.OPEN_TIMER) {
+      page?.evaluateJavascript("window.dispatchEvent(new Event('zeima-open-timer'))", null)
+    }
   }
 
   /** What the page may ask of the activity (see `src/mobile/androidBridge.ts`). */

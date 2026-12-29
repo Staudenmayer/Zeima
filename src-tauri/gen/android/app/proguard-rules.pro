@@ -22,3 +22,6 @@
 
 # Called from Rust through JNI only, so the shrinker would take it for unused.
 -keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+
+# The timer notification: Rust calls `render` and the native methods are looked up by name.
+-keep class com.zeima.zeima.TimerNative { public static void render(java.lang.String); public static void alert(java.lang.String); native <methods>; }

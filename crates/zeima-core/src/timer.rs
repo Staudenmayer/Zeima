@@ -7,7 +7,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite};
 
 use crate::db::{Core, WriteTx};
-use crate::model::{EntryInput, EntrySource, Pause, PauseKind, Project, StartTimer, TimerState};
+use crate::model::{EntryInput, EntrySource, Pause, PauseKind, Project, StartTimer, TimeEntry, TimerState};
 use crate::repo::{
     check_entry_activity, complete_task, fetch_entry, fetch_running, insert_entry, live_task_id,
     mark_started, new_entry, pause_if_progress, update_entry_row,
@@ -241,6 +241,32 @@ impl Core {
         start_entry(&mut tx, start).await?;
         // Dropped without commit: rolled back, and the queued events are never published.
         Ok(())
+    }
+
+    /// Whether `running` is what resuming the paused entry `earlier` created: a pause that remembers `earlier`
+    /// ended at the instant `running` started, and `running` is the same work. (Starting something else also ends a
+    /// pause at that instant.)
+    pub async fn resumed_from(&self, running: &TimeEntry, earlier: &str) -> Result<bool> {
+        let user = &self.ctx().user_id;
+        let workspace = &self.ctx().workspace_id;
+        let closed: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM pause WHERE workspace_id = ? AND user_id = ? AND resume_entry_id = ? AND end_at = ?
+             AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(workspace)
+        .bind(user)
+        .bind(earlier)
+        .bind(running.start_at)
+        .fetch_optional(self.pool())
+        .await?;
+        if closed.is_none() {
+            return Ok(false);
+        }
+        let before = fetch_entry(self.pool(), workspace, user, earlier).await?;
+        Ok(before.activity_id == running.activity_id
+            && before.project_id == running.project_id
+            && before.note == running.note
+            && before.task_id == running.task_id)
     }
 
     /// Stops tracking as an implicit side effect (idle stop, switching to another timer): the entry's task is

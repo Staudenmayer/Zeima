@@ -87,6 +87,8 @@ pub fn resume(app: &AppHandle) {
         };
         crate::settings::apply_regional(&state.core, &state.settings()).await;
         close_days(&app).await;
+        // Opening the app is the answer to "could not save" and the like.
+        crate::timer_notice::clear_problem();
         let kinds = [DataKind::Entry, DataKind::Work, DataKind::Away];
         crate::commands::changed(&app, &kinds).await;
         if let Err(err) = crate::sync::run(&app).await {

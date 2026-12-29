@@ -347,6 +347,9 @@ async fn adopt_synced_settings(app: &AppHandle) -> bool {
         kinds: vec![DataKind::Settings, DataKind::Entry, DataKind::Work],
     }
     .emit(app);
+    // The language may have changed: the timer notification is written in it.
+    #[cfg(mobile)]
+    crate::tray::refresh(app).await;
     true
 }
 
@@ -1054,6 +1057,9 @@ pub fn before_exit(app: &AppHandle, code: i32) -> bool {
             Err(_) => eprintln!("sync on quit took too long, quitting"),
             Ok(Ok(_)) => {}
         }
+        // The process does not end in the middle of a notification button's action. Never released.
+        #[cfg(mobile)]
+        std::mem::forget(crate::timer_notice::ACTION.lock().await);
         app.exit(code);
     });
     true

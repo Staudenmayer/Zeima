@@ -13,6 +13,7 @@ import { openStart, sheets } from './composables/sheets'
 import { setupShowing } from './composables/openSheets'
 import { askForNotifications } from './composables/notificationPermission'
 import { useKeyboardInset } from './composables/useKeyboardInset'
+import { useOpenTimer } from './composables/useOpenTimer'
 import { useIsTablet } from './composables/useLayout'
 import { useSignIn } from './composables/useSignIn'
 import { useTimerActions } from './composables/useTimerActions'
@@ -37,6 +38,7 @@ const { goTo } = useTouchNav()
 useKeyboardInset()
 // Listens from the start: a sign-in can finish on any page.
 useSignIn()
+useOpenTimer(goTo)
 
 const sheetOpen = computed(() => Boolean(sheets.start || sheets.entry || sheets.meeting || sheets.template || sheets.workspace || sheets.account || pendingConflict.value))
 const scroller = ref<HTMLElement | null>(null)

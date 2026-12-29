@@ -79,17 +79,40 @@ async fn all(state: &AppState) -> Vec<Arc<Core>> {
 
 /// [`all_cores`] starting from the personal core (the add-on host has no app state in tests).
 pub async fn cores_of(personal: &Arc<Core>) -> Vec<Arc<Core>> {
+    try_cores_of(personal)
+        .await
+        .unwrap_or_else(|_| vec![personal.clone()])
+}
+
+/// [`cores_of`] that says so when the workspaces cannot be read.
+async fn try_cores_of(personal: &Arc<Core>) -> zeima_core::Result<Vec<Arc<Core>>> {
     let mut cores = vec![personal.clone()];
-    if let Ok(Some(user)) = personal.get_meta(ACCOUNT_USER_KEY).await {
-        if let Ok(list) = personal.workspaces().await {
-            cores.extend(
-                list.into_iter()
-                    .filter(|w| w.kind == "org")
-                    .map(|w| Arc::new(personal.scoped(&w.id, &user))),
-            );
-        }
+    if let Some(user) = personal.get_meta(ACCOUNT_USER_KEY).await? {
+        cores.extend(
+            personal
+                .workspaces()
+                .await?
+                .into_iter()
+                .filter(|w| w.kind == "org")
+                .map(|w| Arc::new(personal.scoped(&w.id, &user))),
+        );
     }
-    cores
+    Ok(cores)
+}
+
+/// The stored active workspace id, or "" for the personal one.
+pub async fn stored_active(personal: &Core) -> zeima_core::Result<String> {
+    Ok(personal.get_meta(ACTIVE_KEY).await?.unwrap_or_default())
+}
+
+/// [`cores_of`], with `active` first (the order [`running_core`] looks in). A read error is passed on: a
+/// workspace that is missing from the list would look like one without a timer.
+pub async fn cores_active_first(personal: &Arc<Core>, active: &str) -> zeima_core::Result<Vec<Arc<Core>>> {
+    let mut cores = try_cores_of(personal).await?;
+    if let Some(i) = cores.iter().position(|c| c.ctx().workspace_id == active) {
+        cores[..=i].rotate_right(1);
+    }
+    Ok(cores)
 }
 
 /// The organizations' workspaces whose data belongs to the signed-in account `identity`

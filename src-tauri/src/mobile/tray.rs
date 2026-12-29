@@ -1,4 +1,4 @@
-//! Mobile stand-in for `tray.rs`: there is no tray.
+//! Mobile stand-in for `tray.rs`: there is no tray, but the running timer has a notification.
 
 use tauri::AppHandle;
 
@@ -14,4 +14,6 @@ pub enum Presence {
 
 pub fn set_presence(_app: &AppHandle, _presence: Presence) {}
 
-pub async fn refresh(_app: &AppHandle) {}
+pub async fn refresh(app: &AppHandle) {
+    crate::timer_notice::refresh(app).await;
+}

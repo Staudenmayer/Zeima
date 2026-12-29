@@ -62,6 +62,12 @@ mod shortcuts;
 mod sign_in;
 mod state;
 mod sync;
+// Only a phone drives it; the desktop compiles and tests it.
+#[cfg(target_os = "android")]
+#[path = "mobile/timer_android.rs"]
+mod timer_android;
+#[cfg_attr(desktop, allow(dead_code))]
+mod timer_notice;
 #[cfg(desktop)]
 mod tray;
 #[cfg(mobile)]
@@ -438,6 +444,10 @@ pub fn run() {
             if !data_dir.join("zeima.db").exists() {
                 sign_in::forget_leftover_session();
             }
+            // A button of the timer notification may be at work in this process, or about to: it finishes
+            // before the database is opened, or it waits and finds the app running.
+            #[cfg(mobile)]
+            let starting = tauri::async_runtime::block_on(timer_notice::ACTION.lock());
             let core = tauri::async_runtime::block_on(Core::open(
                 &data_dir.join("zeima.db"),
                 Arc::new(SystemClock),
@@ -456,6 +466,8 @@ pub fn run() {
                 settings: RwLock::new(settings),
                 work_settings: RwLock::new(work_settings),
             });
+            #[cfg(mobile)]
+            timer_notice::set_live(app.handle());
             app.manage(activity::Activity::default());
             app.manage(addons::Addons::default());
             #[cfg(mobile)]
@@ -485,6 +497,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { backup::on_startup(&handle).await });
             #[cfg(desktop)]
             activity::spawn(app.handle().clone());
+            // Actions may run from here on. The notification may be out of date: show what is true now.
+            #[cfg(mobile)]
+            {
+                drop(starting);
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move { timer_notice::refresh(&handle).await });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
