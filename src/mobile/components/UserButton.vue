@@ -45,12 +45,18 @@ const dot = computed(() =>
   <button
     type="button"
     class="relative grid flex-none place-items-center rounded-full font-semibold"
-    :style="{ width: `${size}px`, height: `${size}px`, background: 'var(--t-card)' }"
+    :class="tablet && 'border'"
+    :style="{
+      width: `${size}px`,
+      height: `${size}px`,
+      background: tablet ? 'var(--t-bg)' : 'var(--t-card)',
+      borderColor: 'var(--t-bd)',
+    }"
     :aria-label="$t('account.title')"
     @click="show"
   >
     <img v-if="org.myAvatar" :src="org.myAvatar" alt="" class="size-full rounded-full object-cover" />
     <span v-else class="text-sm">{{ initials }}</span>
-    <span v-if="dot" class="absolute right-0 bottom-0 size-3 rounded-full" :style="{ background: dot, boxShadow: '0 0 0 2px var(--t-bg)' }" />
+    <span v-if="dot" class="absolute right-0 bottom-0 size-3 rounded-full" :style="{ background: dot, boxShadow: `0 0 0 2px var(${tablet ? '--t-rail' : '--t-bg'})` }" />
   </button>
 </template>

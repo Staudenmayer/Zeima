@@ -65,7 +65,10 @@ onMounted(() => {
   gap: 4px;
   width: calc(96px + var(--safe-l));
   overflow-y: auto;
-  padding: calc(16px + var(--safe-t)) 0 calc(16px + var(--safe-b)) var(--safe-l);
+  /* The account button keeps the same 24px to the side and the bottom. The gesture handle
+     (inset up to 32px) sits mid-screen, not here; taller button bars are cleared fully. */
+  --rail-b: max(0px, min(var(--safe-b), (var(--safe-b) - 32px) * 99));
+  padding: calc(16px + var(--safe-t)) 0 calc(24px + var(--rail-b)) var(--safe-l);
   border-right: 1px solid var(--t-bd);
   background: var(--t-rail);
 }
